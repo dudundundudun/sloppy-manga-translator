@@ -52,6 +52,7 @@ setup_sources.json
 *.db-wal
 *.db-shm
 miko_studio.db
+tools/llama_cpp/
 
 # 6. Пользовательские и автозагружаемые шрифты
 fonts/*.ttf

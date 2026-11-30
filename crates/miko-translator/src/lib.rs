@@ -1,19 +1,29 @@
 pub mod canon;
 pub mod chapter;
 pub mod client;
+pub mod llamacpp;
+pub mod local_models;
 pub mod names;
 pub mod prompts;
 pub mod qa_lint;
 
 pub use canon::{
     build_canon_prompt_block, builtin_canon_en, canon_entry_to_override, canon_hits_fingerprint,
-    match_canon, match_pure_moan_en, merge_overrides, validate_canon_override, CanonCategory,
-    CanonDb, CanonEntry,
+    is_explicit_nsfw_line, match_canon, match_pure_moan_en, merge_overrides,
+    validate_canon_override, CanonCategory, CanonDb, CanonEntry,
 };
 pub use chapter::ChapterAnalysis;
 pub use client::{
     strip_model_prefix, RustTranslator, TranslateBatchRequest, TranslateBatchResult,
     TranslatorError,
+};
+pub use llamacpp::{LlamaCppManager, LlamaCppStatus, LocalGgufEntry};
+pub use local_models::{
+    assess_hardware_fit, build_ollama_modelfile, extract_gguf_quant, find_recommended_model,
+    infer_model_family, inference_profile_for_model, is_auxiliary_mmproj, is_auxiliary_mtp,
+    parse_hf_repo_input, parse_split_gguf_part, recommended_n_cpu_moe,
+    suggest_ollama_tag_for_hf, validate_hf_gguf_filename, validate_ollama_tag, HardwareFit,
+    LocalInferenceProfile, ModelFamily, RecommendedLocalModel, RECOMMENDED_LOCAL_MODELS,
 };
 pub use names::{
     builtin_fandom_db, extract_katakana_name_candidates, infer_fandom_series_from_candidates,
@@ -1139,6 +1149,185 @@ mod tests {
             "second call must include QA CORRECTIONS hint: {}",
             captured[1]
         );
+    }
+
+    #[test]
+    fn test_is_explicit_nsfw_line_classification() {
+        let db = builtin_canon_en();
+        assert!(is_explicit_nsfw_line(db, "そのちんちんすごい…"));
+        assert!(is_explicit_nsfw_line(db, "絶頂しちゃう！"));
+        assert!(is_explicit_nsfw_line(db, "おっぱい触らせて"));
+        assert!(is_explicit_nsfw_line(db, "もうセックスしよう"));
+        assert!(is_explicit_nsfw_line(db, "보지 만지지 마"));
+
+        assert!(!is_explicit_nsfw_line(db, ""));
+        assert!(!is_explicit_nsfw_line(db, "おはようございます！"));
+        assert!(!is_explicit_nsfw_line(db, "ヒンメル以外はみんな"));
+        assert!(!is_explicit_nsfw_line(db, "今日は学校へ行くよ"));
+    }
+
+    #[tokio::test]
+    async fn test_phrase_split_routes_normal_to_cloud_and_nsfw_to_local_with_context() {
+        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let cloud_bodies: StdArc<StdMutex<Vec<String>>> = StdArc::new(StdMutex::new(Vec::new()));
+        let cloud_bodies_srv = cloud_bodies.clone();
+        let cloud_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind cloud");
+        let cloud_addr = cloud_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = cloud_listener.accept().await else {
+                    break;
+                };
+                let cb = cloud_bodies_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let raw_req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let is_second_batch = raw_req.contains("また明日ね");
+                    cb.lock().unwrap().push(raw_req);
+                    let body = if is_second_batch {
+                        "{\"choices\":[{\"message\":{\"content\":\"{\\\"0\\\":\\\"See you tomorrow!\\\"}\"}}]}"
+                    } else {
+                        // Cloud translates normal keys "0" and "1", refuses key "2"
+                        "{\"choices\":[{\"message\":{\"content\":\"{\\\"0\\\":\\\"Good morning, Takashi.\\\",\\\"1\\\":\\\"The weather is nice today.\\\",\\\"2\\\":\\\"I cannot translate explicit sexual content.\\\"}\"}}]}"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let local_bodies: StdArc<StdMutex<Vec<String>>> = StdArc::new(StdMutex::new(Vec::new()));
+        let local_bodies_srv = local_bodies.clone();
+        let ollama_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ollama");
+        let ollama_addr = ollama_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = ollama_listener.accept().await else {
+                    break;
+                };
+                let lb = local_bodies_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let body = if req_str.starts_with("GET /api/tags") {
+                        r#"{"models":[{"name":"gemma4-31b-heretic-ara:Q6_K"}]}"#
+                    } else {
+                        lb.lock().unwrap().push(req_str);
+                        r#"{"message":{"content":"{\"0\":\"That dick is amazing…\",\"1\":\"Let's play our secret game.\"}"}}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let db = miko_core::StudioDb::open_in_memory().expect("db");
+        let tr = RustTranslator::new(Some(format!("http://{ollama_addr}")));
+        let req1 = TranslateBatchRequest {
+            blocks: vec![
+                miko_core::TextBlock {
+                    id: 1,
+                    bbox: [10, 10, 200, 120],
+                    original_text: "おはよう、たかし".into(),
+                    ..Default::default()
+                },
+                miko_core::TextBlock {
+                    id: 2,
+                    bbox: [10, 140, 200, 260],
+                    original_text: "そのちんちんすごい…".into(),
+                    ..Default::default()
+                },
+                miko_core::TextBlock {
+                    id: 3,
+                    bbox: [10, 280, 200, 380],
+                    original_text: "今日はいい天気ですね".into(),
+                    ..Default::default()
+                },
+                miko_core::TextBlock {
+                    id: 4,
+                    bbox: [10, 400, 200, 500],
+                    original_text: "秘密の遊びをしよう".into(),
+                    ..Default::default()
+                },
+            ],
+            target_lang: "en".into(),
+            model: "unsloth::deepseek-v4-flash".into(),
+            fallback_model: "ollama::gemma4-31b-heretic-ara:Q6_K".into(),
+            cloud_url: format!("http://{cloud_addr}/v1"),
+            cloud_api_key: "sk-test".into(),
+            split_nsfw_phrases_to_local: true,
+            use_cache: false,
+            ..Default::default()
+        };
+
+        let res1 = tr.translate_blocks(req1, Some(&db)).await.expect("split batch 1");
+        assert_eq!(res1.blocks[0].translated_text, "Good morning, Takashi.");
+        assert_eq!(res1.blocks[1].translated_text, "That dick is amazing…");
+        assert_eq!(res1.blocks[2].translated_text, "The weather is nice today.");
+        assert_eq!(res1.blocks[3].translated_text, "Let's play our secret game.");
+        assert!(res1.censored_fallback);
+        assert!(
+            res1.active_model.contains("deepseek-v4-flash")
+                && res1.active_model.contains("gemma4-31b-heretic-ara:Q6_K"),
+            "unexpected active_model label: {}",
+            res1.active_model
+        );
+
+        {
+            let c_reqs = cloud_bodies.lock().unwrap();
+            assert_eq!(c_reqs.len(), 1);
+            assert!(c_reqs[0].contains("おはよう、たかし"));
+            assert!(!c_reqs[0].contains("ちんちん"), "NSFW line leaked to cloud!");
+        }
+        {
+            let l_reqs = local_bodies.lock().unwrap();
+            assert_eq!(l_reqs.len(), 1);
+            assert!(l_reqs[0].contains("そのちんちんすごい…"));
+            assert!(l_reqs[0].contains("秘密の遊びをしよう"));
+            assert!(
+                l_reqs[0].contains("Good morning, Takashi."),
+                "Local 18+ prompt must receive translated Cloud dialogue context: {}",
+                l_reqs[0]
+            );
+            assert!(!l_reqs[0].contains("今日はいい天気ですね"));
+        }
+
+        // Batch 2 (pure normal) must STILL use Cloud directly (censorship_breaker didn't lock Cloud!)
+        let req2 = TranslateBatchRequest {
+            blocks: vec![miko_core::TextBlock {
+                id: 5,
+                bbox: [10, 10, 200, 120],
+                original_text: "また明日ね".into(),
+                ..Default::default()
+            }],
+            target_lang: "en".into(),
+            model: "unsloth::deepseek-v4-flash".into(),
+            fallback_model: "ollama::gemma4-31b-heretic-ara:Q6_K".into(),
+            cloud_url: format!("http://{cloud_addr}/v1"),
+            cloud_api_key: "sk-test".into(),
+            split_nsfw_phrases_to_local: true,
+            use_cache: false,
+            ..Default::default()
+        };
+        let res2 = tr.translate_blocks(req2, Some(&db)).await.expect("batch 2");
+        assert_eq!(res2.blocks[0].translated_text, "See you tomorrow!");
+        assert!(!res2.censored_fallback);
+        assert_eq!(res2.active_model, "deepseek-v4-flash");
+        assert_eq!(cloud_bodies.lock().unwrap().len(), 2);
+        assert_eq!(local_bodies.lock().unwrap().len(), 1);
     }
 }
 

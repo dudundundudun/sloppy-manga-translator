@@ -225,12 +225,19 @@ pub async fn get_model_storage(State(state): State<Arc<AppState>>) -> Json<Value
     let total_ollama_gb =
         ((total_ollama_bytes as f64) / (1024.0 * 1024.0 * 1024.0) * 100.0).round() / 100.0;
 
+    let gguf_models = state.translator.llamacpp().list_local_gguf_models();
+    let total_gguf_bytes: u64 = gguf_models.iter().map(|g| g.size_bytes).sum();
+    let total_gguf_gb =
+        ((total_gguf_bytes as f64) / (1024.0 * 1024.0 * 1024.0) * 100.0).round() / 100.0;
+    let llamacpp_status = state.translator.llamacpp().status().await;
+
     let cfg = state
         .config
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let (_, fb_bare) = miko_translator::strip_model_prefix(&cfg.local_fallback_model_multilang);
+    let (fb_pref, fb_bare) =
+        miko_translator::strip_model_prefix(&cfg.local_fallback_model_multilang);
     let fb_configured = if fb_bare.is_empty() || fb_bare.eq_ignore_ascii_case("auto") {
         None
     } else {
@@ -238,16 +245,22 @@ pub async fn get_model_storage(State(state): State<Arc<AppState>>) -> Json<Value
     };
     let fb_installed = match fb_configured {
         Some(ref pref) => {
-            let short = pref
-                .split('/')
-                .next_back()
-                .unwrap_or(pref)
-                .to_ascii_lowercase();
-            ollama_models.iter().any(|m| {
-                let n = m.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                n.eq_ignore_ascii_case(pref)
-                    || (!short.is_empty() && n.to_ascii_lowercase().contains(&short))
-            })
+            if matches!(fb_pref, Some("llamacpp")) {
+                gguf_models
+                    .iter()
+                    .any(|g| g.rel_path.eq_ignore_ascii_case(pref))
+            } else {
+                let short = pref
+                    .split('/')
+                    .next_back()
+                    .unwrap_or(pref)
+                    .to_ascii_lowercase();
+                ollama_models.iter().any(|m| {
+                    let n = m.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    n.eq_ignore_ascii_case(pref)
+                        || (!short.is_empty() && n.to_ascii_lowercase().contains(&short))
+                })
+            }
         }
         None => true,
     };
@@ -256,8 +269,11 @@ pub async fn get_model_storage(State(state): State<Arc<AppState>>) -> Json<Value
         "status": "ok",
         "runtime": "rust",
         "ollama_models": ollama_models,
+        "gguf_models": gguf_models,
+        "llamacpp_status": llamacpp_status,
         "local_weights": local_weights,
         "total_ollama_gb": total_ollama_gb,
+        "total_gguf_gb": total_gguf_gb,
         "total_local_mb": (total_local_mb * 10.0).round() / 10.0,
         "configured_fallback_model": fb_configured,
         "fallback_installed": fb_installed,
@@ -270,13 +286,42 @@ pub struct DeleteModelPayload {
     pub category: Option<String>,
 }
 
-pub async fn post_delete_model(Json(payload): Json<DeleteModelPayload>) -> Response {
-    let clean = payload
-        .model_id
-        .trim()
-        .strip_prefix("ollama::")
-        .unwrap_or(payload.model_id.trim());
-    let _ = payload.category;
+pub async fn post_delete_model(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<DeleteModelPayload>,
+) -> Response {
+    let raw_id = payload.model_id.trim();
+    if payload.category.as_deref() == Some("gguf") || raw_id.starts_with("llamacpp::") {
+        let rel = raw_id.strip_prefix("llamacpp::").unwrap_or(raw_id);
+        let Ok((primary, _, shards)) = state.translator.llamacpp().resolve_gguf_path(rel) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"detail": format!("GGUF файл '{rel}' не найден")})),
+            )
+                .into_response();
+        };
+        let st_info = state.translator.llamacpp().status().await;
+        if st_info
+            .active_model
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case(rel))
+        {
+            state.translator.stop_llamacpp_server().await;
+        }
+        let gguf_root = state.base_dir.join("models").join("gguf");
+        for p in shards {
+            let _ = fs::remove_file(&p);
+        }
+        let _ = fs::remove_file(&primary);
+        if let Some(parent) = primary.parent() {
+            if parent != gguf_root {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+        return Json(json!({"status": "ok", "deleted": rel})).into_response();
+    }
+
+    let clean = raw_id.strip_prefix("ollama::").unwrap_or(raw_id);
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(15))

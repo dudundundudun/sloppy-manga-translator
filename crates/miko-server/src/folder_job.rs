@@ -850,10 +850,14 @@ pub async fn process_chapter_folder_sync(
             let _ = save_manifest(&opts.output_dir, &manifest);
 
             chapter_brief_str = analysis.chapter_brief(600);
-            preflight_force_local = (analysis.nsfw_line_ratio >= 0.12
-                || analysis.nsfw_explicit_lines >= 8)
+            let is_local_selected = cur_cfg.selected_model.starts_with("ollama::")
+                || cur_cfg.selected_model.starts_with("llamacpp::");
+            let use_phrase_split = cur_cfg.preflight_nsfw_split
                 && !cur_cfg.cloud_only_no_local_fallback
-                && cur_cfg.preflight_nsfw_split;
+                && !is_local_selected;
+            // При включённом раздельном режиме НЕ переводим всю главу на локальную модель целиком:
+            // обычные реплики идут в Облако, а в локальную 18+ модель — только явные 18+ фразы и отказы.
+            preflight_force_local = false;
 
             let char_names_list: Vec<&str> = analysis
                 .name_lock
@@ -875,7 +879,12 @@ pub async fn process_chapter_folder_sync(
                 analysis.repeated_lines.len(),
                 analysis.nsfw_line_ratio
             );
-            let bypass_log_opt = if preflight_force_local {
+            let bypass_log_opt = if use_phrase_split && analysis.nsfw_explicit_lines > 0 {
+                Some(format!(
+                    "[Анализ] Раздельный режим 18+: явных 18+ фраз ({} из {}) → локальная модель, остальные → Облако",
+                    analysis.nsfw_explicit_lines, analysis.total_lines
+                ))
+            } else if preflight_force_local {
                 Some(format!(
                     "[Анализ] Высокая 18+ плотность ({:.0}%) — прямое включение локальной 18+ модели без холостых отказов облака",
                     analysis.nsfw_line_ratio * 100.0
@@ -1260,6 +1269,9 @@ pub async fn process_chapter_folder_sync(
                         qa_linter_mode: qa_mode,
                         canon_overrides: canon_overrides.clone(),
                         force_local_nsfw_bypass: preflight_force_local,
+                        split_nsfw_phrases_to_local: cur_cfg.preflight_nsfw_split,
+                        local_num_ctx: cur_cfg.local_num_ctx,
+                        llamacpp_n_cpu_moe: cur_cfg.llamacpp_n_cpu_moe,
                     },
                     Some(&state.db),
                 );

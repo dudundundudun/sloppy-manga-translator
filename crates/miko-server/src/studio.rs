@@ -379,6 +379,9 @@ async fn run_full_rgb_pipeline(
                 qa_linter_mode,
                 canon_overrides,
                 force_local_nsfw_bypass: false,
+                split_nsfw_phrases_to_local: cfg.preflight_nsfw_split,
+                local_num_ctx: cfg.local_num_ctx,
+                llamacpp_n_cpu_moe: cfg.llamacpp_n_cpu_moe,
             },
             Some(&state.db),
         )

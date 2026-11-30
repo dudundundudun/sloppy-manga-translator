@@ -1733,3 +1733,254 @@ async fn test_chapter_prepass_two_phase_with_mock_text_and_chapter_qa_canon_issu
     let _ = std::fs::remove_dir_all(&tmp_base);
     let _ = std::fs::remove_dir_all(&out_dir);
 }
+
+#[tokio::test]
+async fn test_llm_hub_settings_hf_llamacpp_and_model_storage() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp_base = std::env::temp_dir().join(format!("miko_llm_hub_test_{nonce}"));
+    let gguf_dir = tmp_base.join("models").join("gguf");
+    std::fs::create_dir_all(&gguf_dir).unwrap();
+    let dummy_gguf_name = "gemma-4-26B-A4B-it-heretic-ara.i1-Q6_K.gguf";
+    let dummy_gguf_path = gguf_dir.join(dummy_gguf_name);
+    {
+        let mut f = std::fs::File::create(&dummy_gguf_path).unwrap();
+        use std::io::Write;
+        f.write_all(&[0x47, 0x47, 0x55, 0x46, 0x03, 0x00, 0x00, 0x00])
+            .unwrap();
+        f.set_len(60 * 1024 * 1024).unwrap();
+    }
+
+    let mut state = AppState::init_in_memory(tmp_base.clone()).expect("init_in_memory");
+    std::sync::Arc::get_mut(&mut state)
+        .expect("unique Arc")
+        .persist_config = true;
+    let app = build_router(state.clone());
+
+    // 1. GET /health returns 2026 recommended_models, local runtime settings, and detects GGUF
+    let h_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .header("host", "127.0.0.1:8000")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(h_res.status(), StatusCode::OK);
+    let h_val: Value =
+        serde_json::from_slice(&to_bytes(h_res.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(h_val["local_num_ctx"], 4096);
+    assert_eq!(h_val["llamacpp_n_cpu_moe"], 0);
+    assert_eq!(h_val["has_hf_token"], false);
+    assert_eq!(h_val["masked_hf_token"], "");
+    let rec_models = h_val["recommended_models"]
+        .as_array()
+        .expect("recommended_models");
+    assert!(rec_models.len() >= 10);
+    let listed_models = h_val["models"].as_array().expect("models");
+    let expected_llama_id = format!("llamacpp::{dummy_gguf_name}");
+    assert!(
+        listed_models.iter().any(|m| m["id"] == expected_llama_id),
+        "models should list {expected_llama_id}: {listed_models:?}"
+    );
+
+    // 2. POST /settings updates and persists local_num_ctx, llamacpp_n_cpu_moe, hf_token
+    let set_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/settings")
+                .header("host", "127.0.0.1:8000")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "local_num_ctx": 6144,
+                        "llamacpp_n_cpu_moe": 14,
+                        "hf_token": "hf_super_secret_token_987654",
+                        "selected_model": expected_llama_id
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(set_res.status(), StatusCode::OK);
+    let set_val: Value =
+        serde_json::from_slice(&to_bytes(set_res.into_body(), 512 * 1024).await.unwrap()).unwrap();
+    assert_eq!(set_val["local_num_ctx"], 6144);
+    assert_eq!(set_val["llamacpp_n_cpu_moe"], 14);
+    assert_eq!(set_val["has_hf_token"], true);
+    let masked = set_val["masked_hf_token"].as_str().unwrap_or("");
+    assert!(
+        !masked.is_empty()
+            && !masked.contains("secret")
+            && masked != "hf_super_secret_token_987654",
+        "unexpected masked_hf_token: {masked:?}"
+    );
+
+    let disk_cfg: Value = serde_json::from_str(
+        &std::fs::read_to_string(tmp_base.join("config.json")).expect("config.json written"),
+    )
+    .unwrap();
+    assert_eq!(disk_cfg["local_num_ctx"], 6144);
+    assert_eq!(disk_cfg["llamacpp_n_cpu_moe"], 14);
+    assert_eq!(disk_cfg["hf_token"], "hf_super_secret_token_987654");
+
+    // Verify clear_hf_token resets hf_token
+    let clr_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/settings")
+                .header("host", "127.0.0.1:8000")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "clear_hf_token": true }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(clr_res.status(), StatusCode::OK);
+    let clr_val: Value =
+        serde_json::from_slice(&to_bytes(clr_res.into_body(), 512 * 1024).await.unwrap()).unwrap();
+    assert_eq!(clr_val["has_hf_token"], false);
+    assert_eq!(clr_val["masked_hf_token"], "");
+
+    // 3. CSRF origin protection blocks untrusted Origin on /hf/* and /llamacpp/*
+    for uri in ["/hf/inspect", "/hf/download", "/llamacpp/unload"] {
+        let csrf_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("host", "127.0.0.1:8000")
+                    .header("origin", "https://evil.example.com")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            csrf_res.status(),
+            StatusCode::FORBIDDEN,
+            "CSRF protection must block {uri}"
+        );
+    }
+
+    // Bad HF URL validation
+    let bad_hf = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/hf/inspect")
+                .header("host", "127.0.0.1:8000")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "repo_or_url": "https://evil.example.com/user/repo" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_hf.status(), StatusCode::BAD_REQUEST);
+
+    // 4. GET /llamacpp/status and GET /model_storage report GGUF inventory
+    let lc_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/llamacpp/status")
+                .header("host", "127.0.0.1:8000")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lc_res.status(), StatusCode::OK);
+    let lc_val: Value =
+        serde_json::from_slice(&to_bytes(lc_res.into_body(), 512 * 1024).await.unwrap()).unwrap();
+    assert_eq!(lc_val["gguf_count"], 1);
+    assert_eq!(lc_val["runtime"]["running"], false);
+
+    let st_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/model_storage")
+                .header("host", "127.0.0.1:8000")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_res.status(), StatusCode::OK);
+    let st_val: Value =
+        serde_json::from_slice(&to_bytes(st_res.into_body(), 512 * 1024).await.unwrap()).unwrap();
+    let gguf_arr = st_val["gguf_models"].as_array().expect("gguf_models");
+    assert_eq!(gguf_arr.len(), 1);
+    assert_eq!(gguf_arr[0]["quant"], "I1-Q6_K");
+    assert_eq!(gguf_arr[0]["is_moe"], true);
+
+    // 5. POST /llamacpp/unload & POST /delete_model (category=gguf)
+    let unl_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/llamacpp/unload")
+                .header("host", "127.0.0.1:8000")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unl_res.status(), StatusCode::OK);
+
+    let del_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/delete_model")
+                .header("host", "127.0.0.1:8000")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model_id": dummy_gguf_name,
+                        "category": "gguf"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), StatusCode::OK);
+    assert!(!dummy_gguf_path.exists());
+
+    let lc_after = app
+        .oneshot(
+            Request::builder()
+                .uri("/llamacpp/status")
+                .header("host", "127.0.0.1:8000")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let lc_after_val: Value =
+        serde_json::from_slice(&to_bytes(lc_after.into_body(), 512 * 1024).await.unwrap()).unwrap();
+    assert_eq!(lc_after_val["gguf_count"], 0);
+
+    let _ = std::fs::remove_dir_all(&tmp_base);
+}

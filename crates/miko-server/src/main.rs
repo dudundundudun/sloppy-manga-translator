@@ -510,6 +510,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 let _ = std::process::Command::new("ollama")
                     .arg("serve")
+                    .env("LLAMA_ARG_CTX_CHECKPOINTS", "0")
                     .creation_flags(CREATE_NO_WINDOW)
                     .spawn();
             }
@@ -537,6 +538,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     });
 
+    let shutdown_state = state.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             tokio::select! {
@@ -546,5 +548,6 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         })
         .await?;
 
+    shutdown_state.translator.stop_llamacpp_server().await;
     Ok(())
 }

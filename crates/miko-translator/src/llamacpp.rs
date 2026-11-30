@@ -1,0 +1,810 @@
+use crate::local_models::{
+    assess_hardware_fit, extract_gguf_quant, inference_profile_for_model, is_auxiliary_mmproj,
+    is_auxiliary_mtp, parse_split_gguf_part, recommended_n_cpu_moe,
+};
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
+
+/// Информация о локальном GGUF-файле (или наборе split-частей) в `models/gguf/`.
+#[derive(Debug, Clone, Serialize)]
+pub struct LocalGgufEntry {
+    pub id: String,
+    pub rel_path: String,
+    pub filename: String,
+    pub quant: String,
+    pub family: String,
+    pub size_bytes: u64,
+    pub size_gb: f64,
+    pub is_moe: bool,
+    pub recommended_n_cpu_moe: u32,
+    pub fit_tier: String,
+    pub fit_badge: String,
+    pub shard_count: usize,
+    pub shard_rel_paths: Vec<String>,
+}
+
+/// Текущее состояние встроенного турбо-движка `llama-server`.
+#[derive(Debug, Clone, Serialize)]
+pub struct LlamaCppStatus {
+    pub installed: bool,
+    pub binary_path: Option<String>,
+    pub running: bool,
+    pub active_model: Option<String>,
+    pub port: Option<u16>,
+    pub num_ctx: Option<u32>,
+    pub n_cpu_moe: Option<u32>,
+}
+
+struct RunningLlamaProcess {
+    child: Child,
+    model_path: PathBuf,
+    rel_model_name: String,
+    port: u16,
+    num_ctx: u32,
+    n_cpu_moe: u32,
+}
+
+impl Drop for RunningLlamaProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Управляет локальными GGUF-моделями и жизненным циклом фонового `llama-server`.
+pub struct LlamaCppManager {
+    base_dir: Option<PathBuf>,
+    running: Mutex<Option<RunningLlamaProcess>>,
+    http: reqwest::Client,
+}
+
+impl LlamaCppManager {
+    pub fn new(base_dir: Option<PathBuf>) -> Self {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            base_dir,
+            running: Mutex::new(None),
+            http,
+        }
+    }
+
+    pub fn base_dir(&self) -> Option<&Path> {
+        self.base_dir.as_deref()
+    }
+
+    pub fn gguf_dir(&self) -> Option<PathBuf> {
+        self.base_dir
+            .as_ref()
+            .map(|b| b.join("models").join("gguf"))
+    }
+
+    pub fn tools_dir(&self) -> Option<PathBuf> {
+        self.base_dir
+            .as_ref()
+            .map(|b| b.join("tools").join("llama_cpp"))
+    }
+
+    /// Ищет `llama-server.exe` в `tools/llama_cpp/` или в системном `PATH`.
+    pub fn find_binary(&self) -> Option<PathBuf> {
+        let exe_name = if cfg!(windows) {
+            "llama-server.exe"
+        } else {
+            "llama-server"
+        };
+        if let Some(tdir) = self.tools_dir() {
+            let local_bin = tdir.join(exe_name);
+            if local_bin.is_file() {
+                return Some(local_bin);
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            if let Ok(out) = Command::new("where")
+                .arg("llama-server")
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                if out.status.success() {
+                    if let Some(first) = String::from_utf8_lossy(&out.stdout).lines().next() {
+                        let p = PathBuf::from(first.trim());
+                        if p.is_file() {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if let Ok(out) = Command::new("which").arg("llama-server").output() {
+                if out.status.success() {
+                    if let Some(first) = String::from_utf8_lossy(&out.stdout).lines().next() {
+                        let p = PathBuf::from(first.trim());
+                        if p.is_file() {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn is_installed(&self) -> bool {
+        self.find_binary().is_some()
+    }
+
+    /// Сканирует `models/gguf/` (включая вложенные папки для split-GGUF) и группирует многотомные модели.
+    pub fn list_local_gguf_models(&self) -> Vec<LocalGgufEntry> {
+        let Some(gguf_root) = self.gguf_dir() else {
+            return Vec::new();
+        };
+        if !gguf_root.is_dir() {
+            return Vec::new();
+        }
+
+        let mut raw_files: Vec<(String, u64)> = Vec::new();
+        collect_gguf_files_depth2(&gguf_root, &gguf_root, 0, &mut raw_files);
+
+        struct GroupAccum {
+            primary_rel: String,
+            primary_leaf: String,
+            total_bytes: u64,
+            shards: Vec<(u32, String)>,
+        }
+
+        let mut groups: BTreeMap<String, GroupAccum> = BTreeMap::new();
+        for (rel, sz) in raw_files {
+            let leaf = Path::new(&rel)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&rel)
+                .to_string();
+            if is_auxiliary_mmproj(&leaf) || is_auxiliary_mtp(&leaf) {
+                continue;
+            }
+            if let Some((stem, part, _total)) = parse_split_gguf_part(&leaf) {
+                let parent_rel = Path::new(&rel)
+                    .parent()
+                    .and_then(|p| p.to_str())
+                    .unwrap_or("")
+                    .replace('\\', "/");
+                let group_key = if parent_rel.is_empty() {
+                    format!("split:{stem}")
+                } else {
+                    format!("split:{parent_rel}/{stem}")
+                };
+                let entry = groups.entry(group_key).or_insert_with(|| GroupAccum {
+                    primary_rel: rel.clone(),
+                    primary_leaf: leaf.clone(),
+                    total_bytes: 0,
+                    shards: Vec::new(),
+                });
+                entry.total_bytes = entry.total_bytes.saturating_add(sz);
+                if part == 1 {
+                    entry.primary_rel = rel.clone();
+                    entry.primary_leaf = leaf.clone();
+                }
+                entry.shards.push((part, rel));
+            } else {
+                groups.insert(
+                    format!("single:{rel}"),
+                    GroupAccum {
+                        primary_rel: rel.clone(),
+                        primary_leaf: leaf,
+                        total_bytes: sz,
+                        shards: vec![(1, rel)],
+                    },
+                );
+            }
+        }
+
+        let mut out: Vec<LocalGgufEntry> = groups
+            .into_values()
+            .filter(|g| g.total_bytes > 50 * 1024 * 1024)
+            .map(|mut g| {
+                g.shards.sort_by_key(|(p, _)| *p);
+                let shard_rel_paths: Vec<String> =
+                    g.shards.into_iter().map(|(_, r)| r).collect();
+                let quant = extract_gguf_quant(&g.primary_leaf);
+                let prof = inference_profile_for_model(&g.primary_rel, None);
+                let fit = assess_hardware_fit(g.total_bytes, &quant);
+                let n_moe = recommended_n_cpu_moe(&g.primary_rel, g.total_bytes, 0);
+                let size_gb =
+                    ((g.total_bytes as f64) / (1024.0 * 1024.0 * 1024.0) * 100.0).round() / 100.0;
+                LocalGgufEntry {
+                    id: format!("llamacpp::{}", g.primary_rel),
+                    rel_path: g.primary_rel,
+                    filename: g.primary_leaf,
+                    quant,
+                    family: prof.family.as_str().to_string(),
+                    size_bytes: g.total_bytes,
+                    size_gb,
+                    is_moe: prof.is_moe,
+                    recommended_n_cpu_moe: n_moe,
+                    fit_tier: fit.tier.to_string(),
+                    fit_badge: fit.badge.to_string(),
+                    shard_count: shard_rel_paths.len(),
+                    shard_rel_paths,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.filename.to_lowercase().cmp(&b.filename.to_lowercase()));
+        out
+    }
+
+    /// Проверяет и разрешает относительный путь к GGUF внутри `models/gguf/` (включая подсчёт split-шардов).
+    pub fn resolve_gguf_path(&self, model_ref: &str) -> Result<(PathBuf, u64, Vec<PathBuf>), String> {
+        let gguf_root = self
+            .gguf_dir()
+            .ok_or_else(|| "Папка models/gguf не настроена".to_string())?;
+        let clean = model_ref
+            .trim()
+            .strip_prefix("llamacpp::")
+            .unwrap_or(model_ref.trim())
+            .replace('\\', "/");
+        if clean.is_empty()
+            || clean.contains("..")
+            || clean.starts_with('/')
+            || clean.contains(':')
+            || clean.contains('\0')
+            || !clean.to_ascii_lowercase().ends_with(".gguf")
+        {
+            return Err(format!("Недопустимый путь к локальной GGUF-модели: '{model_ref}'"));
+        }
+
+        let candidate = gguf_root.join(&clean);
+        if !candidate.is_file() {
+            return Err(format!("GGUF-файл не найден: {}", candidate.display()));
+        }
+        let canon_root = fs::canonicalize(&gguf_root).unwrap_or(gguf_root.clone());
+        let canon_file = fs::canonicalize(&candidate)
+            .map_err(|e| format!("Ошибка пути к GGUF: {e}"))?;
+        if !canon_file.starts_with(&canon_root) {
+            return Err("Доступ к GGUF вне папки models/gguf запрещён".to_string());
+        }
+
+        let mut shards = vec![canon_file.clone()];
+        let mut total_bytes = fs::metadata(&canon_file).map(|m| m.len()).unwrap_or(0);
+        if let Some(leaf) = canon_file.file_name().and_then(|s| s.to_str()) {
+            if let Some((stem, _, _)) = parse_split_gguf_part(leaf) {
+                if let Some(parent) = canon_file.parent() {
+                    if let Ok(rd) = fs::read_dir(parent) {
+                        for ent in rd.flatten() {
+                            let p = ent.path();
+                            if p == canon_file || !p.is_file() {
+                                continue;
+                            }
+                            if let Some(other_leaf) = p.file_name().and_then(|s| s.to_str()) {
+                                if let Some((other_stem, _, _)) = parse_split_gguf_part(other_leaf)
+                                {
+                                    if other_stem.eq_ignore_ascii_case(&stem) {
+                                        total_bytes = total_bytes
+                                            .saturating_add(ent.metadata().map(|m| m.len()).unwrap_or(0));
+                                        shards.push(p);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok((canon_file, total_bytes, shards))
+    }
+
+    pub async fn status(&self) -> LlamaCppStatus {
+        let bin = self.find_binary();
+        let mut guard = self.running.lock().await;
+        if let Some(ref mut proc_info) = *guard {
+            if let Ok(Some(_)) = proc_info.child.try_wait() {
+                *guard = None;
+            }
+        }
+        if let Some(ref proc_info) = *guard {
+            LlamaCppStatus {
+                installed: bin.is_some(),
+                binary_path: bin.map(|p| p.to_string_lossy().to_string()),
+                running: true,
+                active_model: Some(proc_info.rel_model_name.clone()),
+                port: Some(proc_info.port),
+                num_ctx: Some(proc_info.num_ctx),
+                n_cpu_moe: Some(proc_info.n_cpu_moe),
+            }
+        } else {
+            LlamaCppStatus {
+                installed: bin.is_some(),
+                binary_path: bin.map(|p| p.to_string_lossy().to_string()),
+                running: false,
+                active_model: None,
+                port: None,
+                num_ctx: None,
+                n_cpu_moe: None,
+            }
+        }
+    }
+
+    /// Останавливает запущенный `llama-server` и освобождает VRAM/RAM.
+    pub async fn stop(&self) -> bool {
+        let mut guard = self.running.lock().await;
+        if let Some(proc_info) = guard.take() {
+            drop(proc_info);
+            return true;
+        }
+        false
+    }
+
+    /// Гарантирует, что `llama-server` запущен с нужным `.gguf` и параметрами, возвращая `http://127.0.0.1:<port>`.
+    pub async fn ensure_running(
+        &self,
+        model_ref: &str,
+        num_ctx_override: u32,
+        n_cpu_moe_override: u32,
+    ) -> Result<String, String> {
+        let bin_path = self.find_binary().ok_or_else(|| {
+            "Турбо-движок llama-server.exe не установлен. Нажмите «Установить llama.cpp» в настройках.".to_string()
+        })?;
+        let (model_path, total_bytes, _) = self.resolve_gguf_path(model_ref)?;
+        let prof = inference_profile_for_model(
+            model_ref,
+            if num_ctx_override >= 1024 {
+                Some(num_ctx_override)
+            } else {
+                None
+            },
+        );
+        let eff_ctx = prof.default_num_ctx;
+        let eff_moe = recommended_n_cpu_moe(model_ref, total_bytes, n_cpu_moe_override);
+
+        let mut guard = self.running.lock().await;
+        if let Some(ref mut existing) = *guard {
+            let still_alive = matches!(existing.child.try_wait(), Ok(None));
+            if still_alive
+                && existing.model_path == model_path
+                && existing.num_ctx == eff_ctx
+                && existing.n_cpu_moe == eff_moe
+            {
+                let base_url = format!("http://127.0.0.1:{}", existing.port);
+                if self.ping_health(&base_url).await {
+                    return Ok(base_url);
+                }
+            }
+            // Смена модели или умерший процесс: сначала полностью освобождаем память
+            *guard = None;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+
+        let rel_name = model_ref
+            .trim()
+            .strip_prefix("llamacpp::")
+            .unwrap_or(model_ref.trim())
+            .replace('\\', "/");
+
+        let log_path = self.base_dir.as_ref().map(|b| {
+            let logs = b.join("logs");
+            let _ = fs::create_dir_all(&logs);
+            logs.join("llama_server.log")
+        });
+
+        let threads = std::thread::available_parallelism()
+            .map(|n| (n.get() / 2).clamp(4, 8))
+            .unwrap_or(6);
+
+        let mut caps = LlamaSpawnCapabilities {
+            use_fit_flags: true,
+            use_reasoning_flag: true,
+            use_moe_cache: prof.is_moe && eff_moe > 0,
+        };
+        for attempt in 0..4 {
+            let port = pick_free_local_port()?;
+            let mut cmd = Command::new(&bin_path);
+            if let Some(bin_dir) = bin_path.parent() {
+                cmd.current_dir(bin_dir);
+            }
+            let args = build_llama_server_args(
+                &model_path,
+                total_bytes,
+                eff_ctx,
+                threads,
+                port,
+                prof.is_moe,
+                eff_moe,
+                caps,
+            );
+            cmd.args(&args);
+            cmd.stdin(Stdio::null());
+            if let Some(ref lp) = log_path {
+                if let Ok(lf) = File::create(lp) {
+                    let lf2 = lf.try_clone().ok();
+                    cmd.stdout(Stdio::from(lf));
+                    if let Some(lf_err) = lf2 {
+                        cmd.stderr(Stdio::from(lf_err));
+                    } else {
+                        cmd.stderr(Stdio::null());
+                    }
+                } else {
+                    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+                }
+            } else {
+                cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("Не удалось запустить llama-server: {e}"))?;
+
+            let base_url = format!("http://127.0.0.1:{port}");
+            let started = Instant::now();
+            let mut ready = false;
+            let mut retry_with_adjusted_caps = false;
+
+            while started.elapsed() < Duration::from_secs(120) {
+                if let Ok(Some(exit_st)) = child.try_wait() {
+                    let log_tail = log_path
+                        .as_deref()
+                        .and_then(|p| fs::read_to_string(p).ok())
+                        .unwrap_or_default();
+                    let low_log = log_tail.to_ascii_lowercase();
+                    let is_arg_err = low_log.contains("unknown argument")
+                        || low_log.contains("invalid argument")
+                        || low_log.contains("unrecognized")
+                        || low_log.contains("error while handling argument");
+                    if attempt < 3 && is_arg_err {
+                        if caps.use_moe_cache && low_log.contains("moe-cache-mib") {
+                            caps.use_moe_cache = false;
+                            retry_with_adjusted_caps = true;
+                            break;
+                        }
+                        if caps.use_reasoning_flag && low_log.contains("reasoning") {
+                            caps.use_reasoning_flag = false;
+                            retry_with_adjusted_caps = true;
+                            break;
+                        }
+                        if caps.use_fit_flags
+                            && (low_log.contains("fit")
+                                || low_log.contains("fitt")
+                                || low_log.contains("n-gpu-layers"))
+                        {
+                            caps.use_fit_flags = false;
+                            retry_with_adjusted_caps = true;
+                            break;
+                        }
+                    }
+                    let tail_snippet: String = log_tail
+                        .lines()
+                        .rev()
+                        .take(10)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    return Err(format!(
+                        "llama-server завершился при запуске ({exit_st}): {tail_snippet}"
+                    ));
+                }
+                if self.ping_health(&base_url).await {
+                    ready = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+
+            if retry_with_adjusted_caps {
+                continue;
+            }
+            if !ready {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Таймаут ожидания готовности llama-server (120 сек)".to_string());
+            }
+
+            *guard = Some(RunningLlamaProcess {
+                child,
+                model_path,
+                rel_model_name: rel_name,
+                port,
+                num_ctx: eff_ctx,
+                n_cpu_moe: eff_moe,
+            });
+            return Ok(base_url);
+        }
+
+        Err("Не удалось запустить llama-server".to_string())
+    }
+
+    async fn ping_health(&self, base_url: &str) -> bool {
+        let url = format!("{base_url}/health");
+        match self.http.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LlamaSpawnCapabilities {
+    pub use_fit_flags: bool,
+    pub use_reasoning_flag: bool,
+    pub use_moe_cache: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_llama_server_args(
+    model_path: &Path,
+    total_bytes: u64,
+    eff_ctx: u32,
+    threads: usize,
+    port: u16,
+    is_moe: bool,
+    eff_moe: u32,
+    caps: LlamaSpawnCapabilities,
+) -> Vec<std::ffi::OsString> {
+    use std::ffi::OsString;
+    let mut args: Vec<OsString> = Vec::with_capacity(28);
+    args.push(OsString::from("-m"));
+    args.push(model_path.as_os_str().to_os_string());
+
+    if caps.use_fit_flags {
+        // Оставляем -ngl auto + -fit on с запасом 2 ГБ VRAM под Windows и ONNX-движки студии.
+        let fit_ctx = eff_ctx.clamp(1024, 4096);
+        args.extend(
+            [
+                "-ngl",
+                "auto",
+                "-fit",
+                "on",
+                "-fitt",
+                "2048",
+                "--fit-ctx",
+                &fit_ctx.to_string(),
+            ]
+            .into_iter()
+            .map(OsString::from),
+        );
+    } else {
+        // Запасной режим для старых версий llama-server без --fit:
+        // плотные модели >13.5 ГБ НЕ пихаем целиком в 16 ГБ VRAM.
+        let safe_ngl = if is_moe || total_bytes <= 13_500_000_000 {
+            99
+        } else {
+            ((11_500_000_000_f64 / (total_bytes.max(1) as f64)) * 48.0)
+                .round()
+                .clamp(12.0, 44.0) as u32
+        };
+        args.push(OsString::from("-ngl"));
+        args.push(OsString::from(safe_ngl.to_string()));
+    }
+
+    args.extend(
+        [
+            "-fa",
+            "on",
+            "-np",
+            "1",
+            "--jinja",
+            "-c",
+            &eff_ctx.to_string(),
+            "--threads",
+            &threads.to_string(),
+            "--threads-batch",
+            &threads.to_string(),
+        ]
+        .into_iter()
+        .map(OsString::from),
+    );
+
+    if caps.use_reasoning_flag {
+        args.push(OsString::from("--reasoning"));
+        args.push(OsString::from("off"));
+    } else {
+        args.push(OsString::from("--chat-template-kwargs"));
+        args.push(OsString::from(r#"{"enable_thinking":false}"#));
+    }
+
+    args.extend(
+        ["--host", "127.0.0.1", "--port", &port.to_string()]
+            .into_iter()
+            .map(OsString::from),
+    );
+
+    if is_moe && eff_moe > 0 {
+        args.push(OsString::from("--n-cpu-moe"));
+        args.push(OsString::from(eff_moe.to_string()));
+        if caps.use_moe_cache {
+            args.push(OsString::from("--moe-cache-mib"));
+            args.push(OsString::from("2048"));
+        }
+    }
+
+    args
+}
+
+fn pick_free_local_port() -> Result<u16, String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("Не удалось выбрать локальный порт для llama-server: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Ошибка получения порта: {e}"))?
+        .port();
+    Ok(port)
+}
+
+fn collect_gguf_files_depth2(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<(String, u64)>,
+) {
+    if depth > 2 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            collect_gguf_files_depth2(root, &p, depth + 1, out);
+        } else if p.is_file() {
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if name.ends_with(".gguf") {
+                if let Ok(rel) = p.strip_prefix(root) {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
+                    out.push((rel_str, sz));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_list_and_resolve_gguf_splits_excluding_auxiliary() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("miko_llamacpp_test_{nonce}"));
+        let repo_dir = tmp.join("models").join("gguf").join("test_repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+
+        let p1 = repo_dir.join("gemma-4-26B-A4B-Q6_K-00001-of-00002.gguf");
+        let p2 = repo_dir.join("gemma-4-26B-A4B-Q6_K-00002-of-00002.gguf");
+        let ps = tmp.join("models").join("gguf").join("shisa-v2.1-Q6_K.gguf");
+        for (p, sz) in [(&p1, 35 * 1024 * 1024_u64), (&p2, 30 * 1024 * 1024_u64), (&ps, 55 * 1024 * 1024_u64)] {
+            let f = File::create(p).unwrap();
+            f.set_len(sz).unwrap();
+        }
+        fs::write(repo_dir.join("mmproj-model-f16.gguf"), vec![0u8; 64]).unwrap();
+        fs::write(repo_dir.join("model-mtp.gguf"), vec![0u8; 64]).unwrap();
+
+        let mgr = LlamaCppManager::new(Some(tmp.clone()));
+        let entries = mgr.list_local_gguf_models();
+        assert_eq!(entries.len(), 2, "expected 2 grouped entries, got: {entries:?}");
+
+        let split = entries
+            .iter()
+            .find(|e| e.shard_count == 2)
+            .expect("split entry");
+        assert_eq!(split.size_bytes, 65 * 1024 * 1024);
+        assert_eq!(split.quant, "Q6_K");
+        assert!(split.is_moe);
+        assert_eq!(
+            split.rel_path,
+            "test_repo/gemma-4-26B-A4B-Q6_K-00001-of-00002.gguf"
+        );
+
+        let (primary, total_bytes, all_shards) = mgr
+            .resolve_gguf_path(&split.rel_path)
+            .expect("resolve split");
+        assert_eq!(total_bytes, 65 * 1024 * 1024);
+        assert_eq!(all_shards.len(), 2);
+        assert!(primary.is_file());
+
+        assert!(mgr.resolve_gguf_path("../outside.gguf").is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_build_llama_server_args_uses_fit_auto_and_safe_fallback() {
+        let dense_args: Vec<String> = build_llama_server_args(
+            Path::new(r"C:\models\gguf\gemma-4-31b-it-heretic-ara.i1-Q6_K.gguf"),
+            25_200_000_000,
+            4096,
+            6,
+            8123,
+            false,
+            0,
+            LlamaSpawnCapabilities {
+                use_fit_flags: true,
+                use_reasoning_flag: true,
+                use_moe_cache: false,
+            },
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().to_string())
+        .collect();
+
+        assert!(dense_args.windows(2).any(|w| w == ["-ngl", "auto"]));
+        assert!(dense_args.windows(2).any(|w| w == ["-fit", "on"]));
+        assert!(dense_args.windows(2).any(|w| w == ["-fitt", "2048"]));
+        assert!(dense_args.windows(2).any(|w| w == ["-np", "1"]));
+        assert!(dense_args.windows(2).any(|w| w == ["--reasoning", "off"]));
+        assert!(!dense_args.windows(2).any(|w| w == ["-ngl", "99"]));
+        assert!(!dense_args.iter().any(|s| s == "--n-cpu-moe"));
+
+        let moe_args: Vec<String> = build_llama_server_args(
+            Path::new(r"C:\models\gguf\gemma-4-26B-A4B-it-heretic-ara.i1-Q6_K.gguf"),
+            24_200_000_000,
+            6144,
+            6,
+            8124,
+            true,
+            16,
+            LlamaSpawnCapabilities {
+                use_fit_flags: true,
+                use_reasoning_flag: true,
+                use_moe_cache: true,
+            },
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().to_string())
+        .collect();
+
+        assert!(moe_args.windows(2).any(|w| w == ["--fit-ctx", "4096"]));
+        assert!(moe_args.windows(2).any(|w| w == ["--n-cpu-moe", "16"]));
+        assert!(moe_args.windows(2).any(|w| w == ["--moe-cache-mib", "2048"]));
+
+        // Fallback mode without --fit must NOT pass -ngl 99 for a 25.2 GB dense model
+        let fallback_dense: Vec<String> = build_llama_server_args(
+            Path::new("dense-31b.gguf"),
+            25_200_000_000,
+            4096,
+            6,
+            8125,
+            false,
+            0,
+            LlamaSpawnCapabilities {
+                use_fit_flags: false,
+                use_reasoning_flag: false,
+                use_moe_cache: false,
+            },
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().to_string())
+        .collect();
+        assert!(!fallback_dense.windows(2).any(|w| w == ["-ngl", "99"]));
+        assert!(fallback_dense
+            .iter()
+            .any(|s| s == "--chat-template-kwargs"));
+    }
+}

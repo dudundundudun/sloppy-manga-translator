@@ -1,4 +1,4 @@
-use crate::canon::{match_canon, CanonCategory, CanonDb};
+use crate::canon::{is_explicit_nsfw_line, match_canon, CanonDb};
 use crate::names::{
     extract_katakana_name_candidates, infer_fandom_series_from_candidates, match_fandom_series,
     resolve_name_lock, FandomDb,
@@ -73,11 +73,7 @@ impl ChapterAnalysis {
 
         let mut nsfw_explicit_lines = 0usize;
         for line in &lines {
-            let is_explicit = canon.entries.iter().any(|e| {
-                matches!(e.category, CanonCategory::Anatomy | CanonCategory::Act)
-                    && e.matches_jp(line)
-            });
-            if is_explicit {
+            if is_explicit_nsfw_line(canon, line) {
                 nsfw_explicit_lines += 1;
             }
         }

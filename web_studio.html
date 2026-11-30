@@ -3485,6 +3485,18 @@
       border-color: rgba(251, 191, 36, 0.60);
       box-shadow: 0 0 10px rgba(251, 191, 36, 0.22);
     }
+    .pmode-btn.hybrid-split-btn {
+      background: rgba(15, 23, 42, 0.72);
+      border: 1px solid rgba(129, 140, 248, 0.28);
+      border-radius: 10px;
+      padding: 5px 10px;
+    }
+    .pmode-btn.hybrid-split-btn.active {
+      background: linear-gradient(135deg, rgba(56, 189, 248, 0.24), rgba(244, 114, 182, 0.24));
+      color: #e0f2fe;
+      border-color: rgba(56, 189, 248, 0.68);
+      box-shadow: 0 0 12px rgba(56, 189, 248, 0.28);
+    }
     .sidebar-mode-card {
       display: flex;
       flex-direction: column;
@@ -3935,6 +3947,7 @@
         <button type="button" class="pmode-btn" id="pmode-top-ultra" data-pmode="ultra" onclick="setPipelineMode('ultra', true)" title="💎 Максимум (HQ): тройной детектор с YOLO26s-seg, VLM-OCR, выборочный 1.5x Deep Redraw для текстур и умный 2-Pass AI">💎 Максимум</button>
       </div>
       <button type="button" class="pmode-btn local-toggle-btn" id="btn-top-local-only" onclick="toggleLocalOnlyProfile()" title="Переключить режим «🏠 Локально 100% (Ollama)» без запросов в облачный API">🏠 Локально</button>
+      <button type="button" class="pmode-btn hybrid-split-btn" id="btn-top-nsfw-split" onclick="toggleHybridNsfwSplitMode()" title="Раздельный режим: обычные фразы переводит быстрое Облако, а только 18+ фразы — локальная модель">⚡ Облако + 18+</button>
     </div>
 
     <div class="topbar-right">
@@ -4783,17 +4796,17 @@
                   </div>
 
                   <div class="field-box" id="row-local-fallback-model">
-                    <label for="stack-sel-fallback">🦙 Локальная 18+ модель Ollama (авто-подхват при цензуре):</label>
+                    <label for="stack-sel-fallback">⚡ / 🦙 Локальная 18+ модель (авто-подхват при цензуре):</label>
                     <select id="stack-sel-fallback">
                       <option value="auto">✨ Автовыбор лучшей установленной модели без цензуры</option>
-                      <option value="ollama::hf.co/yamatazen/Shisa-v2-Mistral-Nemo-12B-Abliterated-Q4_K_M-GGUF">🔥 Shisa V2 12B Uncensored (18+ JA➔RU/EN)</option>
-                      <option value="ollama::hf.co/mradermacher/shisa-v2.1-unphi4-14b-GGUF:Q4_K_M">🌸 Shisa V2.1 14B (Phi-4)</option>
-                      <option value="ollama::hf.co/sugoitoolkit/Sugoi-14B-Ultra-GGUF:Q4_K_M">⚡ Sugoi 14B Ultra (18+ JA➔EN)</option>
-                      <option value="ollama::gemma3:27b-it-qat">👑 Gemma 3 27B QAT</option>
-                      <option value="ollama::qwen3:30b-a3b">🏆 Qwen 3 30B-A3B MoE</option>
-                      <option value="ollama::translategemma:12b">🌐 TranslateGemma 12B</option>
+                      <option value="ollama::gemma4-31b-heretic-ara:Q6_K">👑 Gemma 4 31B Heretic (Q6_K, ~25.3 ГБ) — Топ-1 качество JA➔EN/RU</option>
+                      <option value="ollama::gemma4-26b-a4b-heretic-ara:Q6_K">🥇 Gemma 4 26B-A4B Heretic (Q6_K, ~22.6 ГБ) — Золотой баланс MoE</option>
+                      <option value="ollama::gemma4-26b-a4b-heretic:Q8_0">💎 Gemma 4 26B-A4B Heretic (Q8_0, ~26.9 ГБ) — Точность Q8_0</option>
+                      <option value="ollama::qwen3.8-27b-rvn:Q8_0">🧱 Qwen3.8-27B RVN (Q8_0, ~28.6 ГБ) — Топ кандзи и KO/ZH</option>
+                      <option value="ollama::qwen3.6-35b-a3b-heretic:Q6_K">🚀 Qwen3.6-35B-A3B Heretic (Q6_K, ~28.6 ГБ) — Быстрый MoE 35B</option>
+                      <option value="ollama::shisa-v2.1-14b:Q6_K">⚡ Shisa V2.1 14B Phi-4 (Q6_K, ~12.1 ГБ) — 100% в видеокарте</option>
                     </select>
-                    <span id="local-fallback-hint" style="font-size:11px; color:var(--text-secondary);">Если облако зацензурит реплику — только пропущенные ключи мгновенно допереведутся локально; после 2 отказов подряд включается прямой 18+ обход на 3 минуты.</span>
+                    <span id="local-fallback-hint" style="font-size:11px; color:var(--text-secondary);">Если облако зацензурит реплику — только пропущенные ключи мгновенно допереведутся локально (через llama.cpp или Ollama); после 2 отказов подряд включается прямой 18+ обход на 3 минуты.</span>
                   </div>
                 </div>
 
@@ -4803,6 +4816,14 @@
                     <span class="toggle-row-sub">Удобно для xAI Grok / безцензурных облачных шлюзов или ПК без видеокарты — локальная Ollama не вызывается ни при каких условиях</span>
                   </div>
                   <input id="chk-cloud-only-no-local-fallback" type="checkbox" onchange="onCloudOnlyNoFallbackToggle(this.checked)" />
+                </label>
+
+                <label class="toggle-row" id="row-preflight-nsfw-split">
+                  <div class="toggle-row-text">
+                    <span class="toggle-row-title">⚡ Раздельный режим: обычное в Облако, 18+ локально</span>
+                    <span id="preflight-nsfw-split-hint" class="toggle-row-sub">После OCR главы все обычные фразы (~90–99%) мгновенно переводит основное Облако, а в локальную 18+ модель (llama.cpp / Ollama) уходят только явные 18+ реплики и случайные отказы облака</span>
+                  </div>
+                  <input id="chk-preflight-nsfw-split" type="checkbox" checked onchange="setSettingsDirty(true); syncHybridSplitButtonUi(); updateSummaryChip();" />
                 </label>
 
                 <label class="toggle-row">
@@ -4992,66 +5013,179 @@
               </div>
             </div>
 
-            <!-- TAB 3: LOCAL MODELS (OLLAMA & RUST ONNX INVENTORY) -->
+            <!-- TAB 3: LOCAL MODELS (LLAMA.CPP TURBO, HUGGING FACE, OLLAMA & ONNX) -->
             <div class="settings-tab-pane" id="tab-models">
-              <div class="section-box" data-search-tab="tab-models" data-search-keywords="локальные модели ollama установленные выбрать фоллбэк 18+ удалить размер диск">
+              <div class="section-box" data-search-tab="tab-models" data-search-keywords="локальные модели ollama llamacpp gguf установленные выбрать фоллбэк 18+ удалить размер диск moe контекст">
                 <div class="section-title">
-                  <span>🦙 Установленные модели в локальном Ollama</span>
-                  <button type="button" class="romaji-copy-btn" onclick="loadModelStorageAndStacks(true)">🔄 Обновить список</button>
+                  <span>⚡ Турбо-движок llama.cpp и установленные локальные модели</span>
+                  <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+                    <button type="button" class="romaji-copy-btn" id="btn-unload-llamacpp" onclick="unloadLlamaCppServer()" title="Остановить llama-server и мгновенно освободить VRAM и ОЗУ">💨 Выгрузить из памяти</button>
+                    <button type="button" class="romaji-copy-btn" onclick="loadModelStorageAndStacks(true)">🔄 Обновить список</button>
+                  </div>
                 </div>
-                <div class="section-desc">Назначайте любую скачанную модель основной оффлайн-моделью перевода или резервной 18+ моделью для подхвата облачной цензуры в 1 клик.</div>
+                <div class="section-desc">Быстрый движок <code>llama.cpp</code> ускоряет тяжёлые MoE-модели (Gemma 4 26B-A4B, Qwen 3.6 35B) примерно в 1.7× на 16 ГБ VRAM + 32 ГБ ОЗУ. Назначайте любую скачанную модель основной или 18+ резервной в 1 клик.</div>
+
+                <div id="llamacpp-status-banner" style="font-size:11.8px; background:rgba(129, 140, 248, 0.1); border:1px solid rgba(129, 140, 248, 0.3); border-radius:9px; padding:8px 11px; display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+                  <span id="llamacpp-status-text">⏳ Проверка статуса llama.cpp...</span>
+                  <button type="button" class="pill-btn" id="btn-install-llamacpp" onclick="installLlamaCppOneClick()" style="display:none;">⚡ Установить llama.cpp (CUDA)</button>
+                </div>
+                <div id="llamacpp-install-progress-wrap" style="display:none; flex-direction:column; gap:4px; margin-top:4px;">
+                  <div style="display:flex; justify-content:space-between; font-size:11.2px; color:var(--mint);">
+                    <span id="llamacpp-install-lbl">Установка llama.cpp...</span>
+                    <span id="llamacpp-install-pct">0%</span>
+                  </div>
+                  <div class="progress-track">
+                    <div class="progress-bar-fill" id="llamacpp-install-fill"></div>
+                  </div>
+                </div>
+
                 <div id="model-storage-summary-bar" style="font-size:11.8px; font-weight:700; color:var(--amber); background:rgba(251, 191, 36, 0.08); border:1px solid rgba(251, 191, 36, 0.25); border-radius:9px; padding:8px 11px;">
                   ⏳ Загрузка информации о моделях на диске...
                 </div>
+
+                <div style="display:flex; gap:10px; align-items:flex-end; flex-wrap:wrap; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); border-radius:9px; padding:8px 11px;">
+                  <div class="field-box" style="margin:0; flex:1; min-width:170px;">
+                    <label for="sel-local-num-ctx" style="font-size:11px;">📏 Контекст (num_ctx):</label>
+                    <select id="sel-local-num-ctx" style="font-size:12px;">
+                      <option value="4096">4096 (рекомендуется для скорости и экономии ОЗУ)</option>
+                      <option value="6144">6144 (увеличенный контекст для длинных сцен)</option>
+                      <option value="8192">8192 (макс. память главы — больше нагрузка на ОЗУ)</option>
+                    </select>
+                  </div>
+                  <div class="field-box" style="margin:0; width:210px;">
+                    <label for="inp-llamacpp-n-cpu-moe" style="font-size:11px;">🧩 Слоёв MoE на CPU (0 = авто):</label>
+                    <input id="inp-llamacpp-n-cpu-moe" type="number" min="0" max="64" value="0" style="font-size:12px;" title="0 = автоподбор (12–24 слоя для MoE в зависимости от размера GGUF)" />
+                  </div>
+                  <button type="button" class="soft-btn" style="padding:7px 11px; font-size:11.5px;" onclick="saveSettingsOnly()">💾 Применить</button>
+                </div>
+
+                <div style="font-size:11.8px; font-weight:700; color:var(--mint); margin-top:4px;">⚡ Локальные файлы GGUF (<code>models/gguf/</code> для llama.cpp)</div>
+                <div id="storage-gguf-list" style="display:flex; flex-direction:column; gap:6px;"></div>
+
+                <div style="font-size:11.8px; font-weight:700; color:var(--sakura); margin-top:6px;">🦙 Модели в локальном Ollama</div>
                 <div id="storage-ollama-list" style="display:flex; flex-direction:column; gap:6px;"></div>
               </div>
 
-              <div class="section-box" data-search-tab="tab-models" data-search-keywords="скачать локальная модель ollama gguf shisa sugoi qwen gemma aya">
-                <div class="section-title">🌸 Скачать проверенную модель перевода (Ollama / GGUF)</div>
-                <div class="section-desc">Бесплатные локальные LLM без цензуры для вашей видеокарты (прямая загрузка через демон Ollama).</div>
-                <div class="field-box">
-                  <label for="sel-recommended-pull">Модель для установки:</label>
-                  <select id="sel-recommended-pull" onchange="onRecommendedPullSelectChange()">
-                    <option value="hf.co/mradermacher/shisa-v2.1-unphi4-14b-GGUF:Q4_K_M">🌸 Shisa V2.1 14B (Phi-4) — Топ-1 для японской манги (~8.3 ГБ)</option>
-                    <option value="hf.co/mradermacher/shisa-v2.1-qwen3-8b-GGUF:Q4_K_M">🌸 Shisa V2.1 8B (Qwen3) — Быстрая для манги JA➔EN/RU (~5.0 ГБ)</option>
-                    <option value="hf.co/yamatazen/Shisa-v2-Mistral-Nemo-12B-Abliterated-Q4_K_M-GGUF">🔥 Shisa V2 12B Uncensored — Без цензуры для 18+ (~7.0 ГБ)</option>
-                    <option value="hf.co/sugoitoolkit/Sugoi-14B-Ultra-GGUF:Q4_K_M">⚡ Sugoi 14B Ultra — Узкий спец. JA➔EN 18+ (~8.5 ГБ)</option>
-                    <option value="translategemma:12b">🌐 TranslateGemma 12B — Переводчик Google (~7.3 ГБ)</option>
-                    <option value="aya-expanse:8b">🌍 Aya Expanse 8B — Лёгкая мультиязычная (~5.1 ГБ)</option>
-                    <option value="gemma3:12b">💎 Gemma 3 12B — Живой литературный слог (~7.3 ГБ)</option>
-                    <option value="qwen3:14b">🐉 Qwen 3 14B — Топ-универсал JA/KO/ZH (~9.0 ГБ)</option>
-                    <option value="gemma3:27b-it-qat">👑 Gemma 3 27B QAT — Ультра под 16 ГБ VRAM (~14.5 ГБ)</option>
-                    <option value="qwen3:30b-a3b">🏆 Qwen 3 30B-A3B MoE — Топ-3 JP-TL-Bench (~16.0 ГБ)</option>
-                  </select>
+              <div class="section-box" data-search-tab="tab-models" data-search-keywords="скачать локальная модель ollama llamacpp gguf gemma4 qwen3.8 qwen3.6 shisa hy-mt3 2026">
+                <div class="section-title">🌸 Скачать проверенную топ-модель 2026 (≥Q5, включая тяжёлые до 35 ГБ)</div>
+                <div class="section-desc">Подборка лучших моделей без цензуры под 16 ГБ VRAM + 32 ГБ ОЗУ. Тяжёлые 25–29 ГБ модели переводят на уровне облака — быстрее всего работают на турбо-движке <code>llama.cpp</code>.</div>
+                <div style="display:grid; grid-template-columns: 2fr 1fr; gap:8px; align-items:end;">
+                  <div class="field-box" style="margin:0;">
+                    <label for="sel-recommended-pull">Модель для установки:</label>
+                    <select id="sel-recommended-pull" onchange="onRecommendedPullSelectChange()">
+                      <option value="hf.co/mradermacher/gemma-4-31b-it-heretic-ara-i1-GGUF:i1-Q6_K">👑 Gemma 4 31B Heretic ARA (Q6_K, ~25.3 ГБ) — Топ-1 качество JA➔EN/RU</option>
+                      <option value="hf.co/prithivMLmods/gemma-4-26B-A4B-Heretic-Stable-GGUF:Q8_0">💎 Gemma 4 26B-A4B Heretic Stable (Q8_0, ~26.9 ГБ) — MoE почти без потерь</option>
+                      <option value="hf.co/mradermacher/gemma-4-26B-A4B-it-heretic-ara-i1-GGUF:i1-Q6_K">🥇 Gemma 4 26B-A4B Heretic ARA (Q6_K, ~22.6 ГБ) — Золотая середина 18+</option>
+                      <option value="hf.co/0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF:RVN-Q8_0-multilingual">🧱 Qwen3.8-27B RVN Multilingual (Q8_0, ~28.6 ГБ) — Топ кандзи и KO/ZH</option>
+                      <option value="hf.co/llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-GGUF:Q6_K">🚀 Qwen3.6-35B-A3B Heretic (Q6_K, ~28.6 ГБ) — Сверхбыстрый MoE 35B</option>
+                      <option value="hf.co/mradermacher/shisa-v2.1-unphi4-14b-GGUF:Q6_K">⚡ Shisa V2.1 14B Phi-4 (Q6_K, ~12.1 ГБ) — 100% в видеокарте (4–7 с/стр)</option>
+                    </select>
+                  </div>
+                  <div class="field-box" style="margin:0;">
+                    <label for="sel-pull-backend">Движок для запуска:</label>
+                    <select id="sel-pull-backend">
+                      <option value="llamacpp">⚡ Турбо llama.cpp (быстрее)</option>
+                      <option value="ollama">🦙 Ollama (универсальный)</option>
+                    </select>
+                  </div>
                 </div>
                 <div id="recommended-model-desc-box" style="font-size:12px; color:var(--text-primary); background:rgba(129, 140, 248, 0.1); border:1px solid rgba(129, 140, 248, 0.25); border-radius:10px; padding:9px 12px; line-height:1.45;">
-                  <div><b style="color:var(--sakura);">🌸 Shisa V2.1 14B (Phi-4)</b> · <span style="color:var(--mint); font-weight:700;">JA ➔ EN / RU</span> · <span style="color:var(--amber);">~8.3 ГБ VRAM</span></div>
-                  <div style="margin-top:3px; color:var(--text-secondary);">Флагманская билингвальная модель Shisa V2.1 (14B на базе Phi-4). Понимает японский сленг, именные суффиксы и контекст манги.</div>
+                  <div><b style="color:var(--sakura);">👑 Gemma 4 31B Heretic ARA (Q6_K)</b> · <span style="color:var(--mint); font-weight:700;">JA / KO / ZH ➔ EN / RU</span> · <span style="color:var(--amber);">~25.3 ГБ</span></div>
+                  <div style="margin-top:3px; color:var(--text-secondary);">Эталон художественного перевода 2026 года без цензуры.</div>
                 </div>
                 <details class="settings-accordion">
                   <summary>
-                    <span>📖 Шпаргалка по выбору локальной модели под задачу</span>
+                    <span>📖 Шпаргалка по выбору модели (исследования 2026 года)</span>
                     <span style="font-size:10.5px; color:var(--text-secondary);">Развернуть</span>
                   </summary>
                   <div style="display:flex; flex-direction:column; gap:6px; font-size:11.8px; line-height:1.42;">
-                    <div>• <b style="color:var(--sakura);">Shisa V2.1 14B / 8B</b> (JA ➔ RU/EN) — лучший баланс японского сленга и именных суффиксов.</div>
-                    <div>• <b style="color:#fb7185;">Shisa V2 12B Uncensored / Sugoi 14B Ultra</b> — без фильтров цензуры (идеальны для 18+ фоллбэка).</div>
-                    <div>• <b style="color:#38bdf8;">TranslateGemma 12B / Aya Expanse 8B / Qwen 3 14B</b> — для корейской манхвы (KO) и китайской маньхуа (ZH).</div>
-                    <div>• <b style="color:#c084fc;">Gemma 3 27B QAT / Qwen 3 30B-A3B</b> — тяжёлые флагманы под видеокарты от 16 ГБ VRAM.</div>
+                    <div>• <b style="color:var(--sakura);">Gemma 4 31B Heretic ARA (Q6_K / Q5_K_M)</b> — абсолютный максимум живого русского и английского слога на манге (требует закрыть тяжёлые вкладки в Q6_K).</div>
+                    <div>• <b style="color:#c084fc;">Gemma 4 26B-A4B Heretic (Q6_K / Q8_0)</b> — оптимум: качество близко к 31B, 0–2% отказов 18+, в <code>llama.cpp</code> в ~1.7× быстрее Ollama.</div>
+                    <div>• <b style="color:#38bdf8;">Qwen3.8-27B RVN &amp; Qwen3.6-35B-A3B</b> — чемпионы редких кандзи, корейской манхвы (KO), китайской маньхуа (ZH) и железного JSON.</div>
+                    <div>• <b style="color:var(--mint);">Shisa V2.1 14B (Q6_K)</b> — целиком помещается в 16 ГБ VRAM RTX 5070 Ti (4–7 с/стр). Используйте не ниже <b>Q5</b> для сохранения качества текста!</div>
                   </div>
                 </details>
-                <button class="cta-main" id="btn-pull-model" style="padding:9px 14px; font-size:12.5px;" onclick="pullRecommendedModel()">
-                  📥 Скачать выбранную модель и сделать активной
-                </button>
+                <div style="display:flex; gap:8px; align-items:center;">
+                  <button class="cta-main" id="btn-pull-model" style="padding:9px 14px; font-size:12.5px; flex:1;" onclick="pullRecommendedModel()">
+                    📥 Скачать выбранную модель и сделать активной
+                  </button>
+                  <button type="button" class="btn-danger-mini" id="btn-pull-cancel" style="display:none; padding:9px 12px; font-size:12px;" onclick="cancelHfDownload()">
+                    ✕ Отменить
+                  </button>
+                </div>
                 <div id="pull-progress-wrap" style="display:none; flex-direction:column; gap:4px;">
-                  <div style="display:flex; justify-content:space-between; font-size:11.5px; color:var(--mint);">
+                  <div style="display:flex; justify-content:space-between; gap:8px; font-size:11.5px; color:var(--mint); flex-wrap:wrap;">
                     <span id="pull-status-lbl">Скачивание...</span>
-                    <span id="pull-pct-lbl">0%</span>
+                    <span><b id="pull-speed-lbl"></b> · <b id="pull-pct-lbl">0%</b></span>
                   </div>
                   <div class="progress-track">
                     <div class="progress-bar-fill" id="pull-progress-fill"></div>
                   </div>
                 </div>
+              </div>
+
+              <div class="section-box" data-search-tab="tab-models" data-search-keywords="hugging face hf скачать gguf репозиторий url импорт ollama токен">
+                <div class="section-title">🤗 Скачать любую GGUF-модель с Hugging Face напрямую</div>
+                <div class="section-desc">Прямая загрузка в программу (работает стабильно даже с VPN, автоматически склеивает многотомные GGUF и отсекает лишний <code>mmproj</code> для экономии видеопамяти).</div>
+
+                <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+                  <span style="font-size:11px; color:var(--text-secondary);">Быстрый выбор:</span>
+                  <button type="button" class="romaji-copy-btn" onclick="quickInspectHfRepo('mradermacher/gemma-4-31b-it-heretic-ara-i1-GGUF')">👑 Gemma 4 31B</button>
+                  <button type="button" class="romaji-copy-btn" onclick="quickInspectHfRepo('mradermacher/gemma-4-26B-A4B-it-heretic-ara-i1-GGUF')">🥇 Gemma 4 26B ARA</button>
+                  <button type="button" class="romaji-copy-btn" onclick="quickInspectHfRepo('prithivMLmods/gemma-4-26B-A4B-Heretic-Stable-GGUF')">💎 Gemma 4 26B Q8</button>
+                  <button type="button" class="romaji-copy-btn" onclick="quickInspectHfRepo('0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF')">🧱 Qwen3.8-27B RVN</button>
+                  <button type="button" class="romaji-copy-btn" onclick="quickInspectHfRepo('llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-GGUF')">🚀 Qwen3.6-35B</button>
+                  <button type="button" class="romaji-copy-btn" onclick="quickInspectHfRepo('mradermacher/shisa-v2.1-unphi4-14b-GGUF')">⚡ Shisa V2.1 14B</button>
+                </div>
+
+                <div style="display:flex; gap:8px; align-items:stretch; flex-wrap:wrap;">
+                  <input id="inp-hf-repo" type="text" placeholder="owner/repo или ссылка https://huggingface.co/owner/repo" style="flex:1; min-width:240px;" onkeydown="if(event.key==='Enter'){event.preventDefault(); inspectHfRepo();}" />
+                  <button type="button" class="cta-main" id="btn-hf-inspect" style="width:auto; padding:8px 14px; font-size:12px;" onclick="inspectHfRepo()">🔍 Проверить файлы</button>
+                </div>
+
+                <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap:8px; align-items:end; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); border-radius:9px; padding:8px 11px;">
+                  <div class="field-box" style="margin:0;">
+                    <label for="sel-hf-target-backend" style="font-size:11px;">Куда подключить после скачивания:</label>
+                    <select id="sel-hf-target-backend" onchange="onHfTargetBackendChange()" style="font-size:12px;">
+                      <option value="llamacpp">⚡ Турбо llama.cpp (в models/gguf/)</option>
+                      <option value="ollama">🦙 Импортировать в Ollama (+ Modelfile)</option>
+                      <option value="download_only">📁 Только скачать файл (download_only)</option>
+                    </select>
+                  </div>
+                  <div class="field-box" id="hf-ollama-tag-wrap" style="margin:0; display:none;">
+                    <label for="inp-hf-ollama-tag" style="font-size:11px;">Тег в Ollama (необязательно):</label>
+                    <input id="inp-hf-ollama-tag" type="text" placeholder="Авто-тег (например gemma4-31b:Q6_K)" style="font-size:12px;" />
+                  </div>
+                  <div style="display:flex; flex-direction:column; gap:4px; font-size:11.5px;">
+                    <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+                      <input type="checkbox" id="chk-hf-set-default" checked />
+                      <span>⭐ Сделать основной моделью</span>
+                    </label>
+                    <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+                      <input type="checkbox" id="chk-hf-set-fallback" />
+                      <span>🛡 Назначить на 18+ фоллбэк</span>
+                    </label>
+                    <label id="hf-del-after-wrap" style="display:none; align-items:center; gap:6px; cursor:pointer;">
+                      <input type="checkbox" id="chk-hf-del-after-import" checked />
+                      <span>🗑 Удалить временный GGUF после импорта в Ollama</span>
+                    </label>
+                  </div>
+                </div>
+
+                <details class="settings-accordion">
+                  <summary>
+                    <span>🔑 Hugging Face Token (только для закрытых/gated моделей)</span>
+                    <span id="hf-token-status-badge" style="font-size:10.5px; color:var(--text-secondary);">Не задан</span>
+                  </summary>
+                  <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                    <input id="inp-hf-token" type="password" placeholder="hf_... (токен хранится локально в config.json)" style="flex:1; min-width:200px; font-size:12px;" />
+                    <button type="button" class="romaji-copy-btn" onclick="saveHfToken()">💾 Сохранить токен</button>
+                    <button type="button" class="btn-danger-mini" onclick="clearHfToken()">🧹 Очистить</button>
+                  </div>
+                </details>
+
+                <div id="hf-inspect-status" style="display:none; font-size:12px; padding:7px 10px; border-radius:8px;"></div>
+                <div id="hf-inspect-results" style="display:flex; flex-direction:column; gap:6px;"></div>
               </div>
 
               <div class="section-box" data-search-tab="tab-models" data-search-keywords="onnx cuda модели детектор сегментатор очистка models папка мастер установки">
@@ -6175,6 +6309,128 @@ Style & Localization Guidelines:
       await onTranslationProfileChange(nextProf, true);
     }
 
+    function isHybridSplitCurrentlyActive() {
+      const selMod = String(document.getElementById("sel-model")?.value || window._lastHealthSelectedModel || "");
+      const chkSplitEl = document.getElementById("chk-preflight-nsfw-split");
+      const splitEnabled = chkSplitEl ? Boolean(chkSplitEl.checked) : Boolean(window._lastHealthPreflightSplit ?? true);
+      const chkCloudOnlyEl = document.getElementById("chk-cloud-only-no-local-fallback");
+      const cloudOnly = chkCloudOnlyEl ? Boolean(chkCloudOnlyEl.checked) : false;
+      const isMainLocal = selMod.startsWith("ollama::") || selMod.startsWith("llamacpp::");
+      return splitEnabled && !cloudOnly && !isMainLocal && translationProfile !== "local_only";
+    }
+
+    function syncHybridSplitButtonUi() {
+      const btn = document.getElementById("btn-top-nsfw-split");
+      if (!btn) return;
+      const active = isHybridSplitCurrentlyActive();
+      btn.classList.toggle("active", active);
+      const selMod = String(document.getElementById("sel-model")?.value || window._lastHealthSelectedModel || "auto");
+      const fbMod = String(document.getElementById("stack-sel-fallback")?.value || window._lastHealthFallbackModel || "auto");
+      const shortCloud = selMod.replace(/^.*?::/, "");
+      const shortFb = fbMod === "auto" ? "авто 18+ модель" : fbMod.replace(/^.*?::/, "");
+      btn.title = active
+        ? `⚡ Включено: обычные фразы ➔ ${shortCloud}, 18+ и отказы ➔ ${shortFb} (нажмите, чтобы отключить)`
+        : "Включить в 1 клик раздельный режим: обычные фразы ➔ Облако, только 18+ фразы ➔ локальная модель";
+    }
+
+    async function toggleHybridNsfwSplitMode() {
+      const btn = document.getElementById("btn-top-nsfw-split");
+      const currentlyActive = isHybridSplitCurrentlyActive();
+      if (btn) btn.disabled = true;
+      try {
+        if (currentlyActive) {
+          const chkSplit = document.getElementById("chk-preflight-nsfw-split");
+          if (chkSplit) chkSplit.checked = false;
+          window._lastHealthPreflightSplit = false;
+          await fetch("/settings", {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({ preflight_nsfw_split: false })
+          });
+          syncCloudOnlyUiState();
+          await loadHealth(false, { forceFormSync: true });
+          sayMiko("Раздельный режим «⚡ Облако + 18+» выключен.");
+          return;
+        }
+
+        const inpUrl = (document.getElementById("inp-unsloth-url")?.value || "").trim();
+        const inpKey = (document.getElementById("inp-api-key")?.value || "").trim();
+        const detectedModels = window._lastUnslothStatus?.detected_models || [];
+        const hasCloudCreds = Boolean(window._serverHasApiKey || inpKey || (Array.isArray(detectedModels) && detectedModels.length > 0));
+        if (!hasCloudCreds && (!inpUrl || inpUrl.includes("127.0.0.1") || inpUrl.includes("localhost"))) {
+          openSettingsOnTab("tab-ai");
+          sayMiko("⚠️ Чтобы включить режим «⚡ Облако + 18+», сначала укажите облачный шлюз / API-ключ в Настройках!");
+          return;
+        }
+
+        const selEl = document.getElementById("sel-model");
+        const fbEl = document.getElementById("stack-sel-fallback");
+        const curSel = String(selEl?.value || window._lastHealthSelectedModel || "auto");
+        let curFb = String(fbEl?.value || window._lastHealthFallbackModel || "auto");
+
+        const isMainLocal = curSel.startsWith("ollama::") || curSel.startsWith("llamacpp::");
+        if (isMainLocal) {
+          curFb = curSel;
+          try { localStorage.setItem("miko_last_local_model_v1", curFb); } catch (_) {}
+        } else if (curFb === "auto") {
+          try {
+            const savedLoc = localStorage.getItem("miko_last_local_model_v1") || "";
+            if (savedLoc.startsWith("llamacpp::") || savedLoc.startsWith("ollama::")) {
+              curFb = savedLoc;
+            }
+          } catch (_) {}
+        }
+
+        let nextCloud = curSel;
+        if (isMainLocal || !nextCloud || nextCloud === "auto") {
+          let lastCloud = "";
+          try { lastCloud = localStorage.getItem("miko_last_cloud_model_v1") || ""; } catch (_) {}
+          const fastDetected = window._serverDetectedFastCloudModel
+            ? (String(window._serverDetectedFastCloudModel).includes("::") ? String(window._serverDetectedFastCloudModel) : `unsloth::${window._serverDetectedFastCloudModel}`)
+            : "";
+          const firstCloudOpt = selEl
+            ? (Array.from(selEl.options).find(o => String(o.value).startsWith("unsloth::"))?.value || "")
+            : "";
+          nextCloud = (lastCloud && (lastCloud.startsWith("unsloth::") || lastCloud.startsWith("cloud::") || lastCloud.startsWith("openai::")))
+            ? lastCloud
+            : (fastDetected || firstCloudOpt || "unsloth::deepseek-v4-flash");
+        }
+
+        const nextProf = (translationProfile === "local_only")
+          ? (normalizePipelineMode(pipelineMode) === "ultra" ? "eco_book" : "balanced")
+          : translationProfile;
+        syncTranslationProfileSelects(nextProf);
+
+        const chkSplit = document.getElementById("chk-preflight-nsfw-split");
+        if (chkSplit) chkSplit.checked = true;
+        const chkCloudOnly = document.getElementById("chk-cloud-only-no-local-fallback");
+        if (chkCloudOnly) chkCloudOnly.checked = false;
+        window._lastHealthPreflightSplit = true;
+
+        await fetch("/settings", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({
+            selected_model: nextCloud,
+            local_fallback_model_multilang: curFb,
+            preflight_nsfw_split: true,
+            cloud_only_no_local_fallback: false,
+            translation_profile: nextProf
+          })
+        });
+        await loadHealth(true, { forceFormSync: true });
+        syncCloudOnlyUiState();
+        const cloudShort = nextCloud.replace(/^.*?::/, "");
+        const fbShort = curFb === "auto" ? "авто 18+" : curFb.replace(/^.*?::/, "");
+        sayMiko(`⚡ Режим «Облако + 18+» включён! Обычные фразы ➔ ${cloudShort}, только 18+ и отказы ➔ ${fbShort}~ ✨`);
+      } catch (e) {
+        sayMiko(`⚠️ Не удалось переключить режим: ${e?.message || String(e)}`);
+      } finally {
+        if (btn) btn.disabled = false;
+        syncHybridSplitButtonUi();
+      }
+    }
+
     async function onUseImageContextToggle(enabled) {
       useImageContext = Boolean(enabled);
       try { localStorage.setItem("miko_use_image_context_v1", String(useImageContext)); } catch (e) {}
@@ -6204,6 +6460,7 @@ Style & Localization Guidelines:
       if (batchInp && batchByProf[profId]) {
         batchInp.value = batchByProf[profId];
       }
+      if (typeof syncHybridSplitButtonUi === "function") syncHybridSplitButtonUi();
       updateSummaryChip();
     }
 
@@ -6607,8 +6864,8 @@ Style & Localization Guidelines:
         subtitle: "Редактор промптов для облака и локальных LLM, быстрые пресеты стиля, живой предпросмотр JSON и проверка фразы."
       },
       "tab-models": {
-        title: "🦙 Локальные модели (Ollama и ONNX)",
-        subtitle: "Установленные модели на вашем ПК, скачивание проверенных GGUF без цензуры и статус ONNX-нейросетей."
+        title: "⚡ Локальные модели (llama.cpp, Hugging Face и Ollama)",
+        subtitle: "Турбо-движок llama.cpp, скачивание любых GGUF с Hugging Face, каталог 2026 года и статус ONNX-нейросетей."
       },
       "tab-font": {
         title: "🔤 Шрифт и Сохранение",
@@ -8108,14 +8365,31 @@ Style & Localization Guidelines:
       const rowLocalFb = document.getElementById("row-local-fallback-model");
       const selLocalFb = document.getElementById("stack-sel-fallback");
       const hintLocalFb = document.getElementById("local-fallback-hint");
+      const rowSplit = document.getElementById("row-preflight-nsfw-split");
+      const chkSplit = document.getElementById("chk-preflight-nsfw-split");
+      const hintSplit = document.getElementById("preflight-nsfw-split-hint");
+      const selModVal = String(document.getElementById("sel-model")?.value || "");
+      const isMainLocal = selModVal.startsWith("ollama::") || selModVal.startsWith("llamacpp::");
       if (rowLocalFb) rowLocalFb.style.opacity = cloudOnly ? "0.52" : "1";
       if (selLocalFb) selLocalFb.disabled = cloudOnly;
+      if (rowSplit) rowSplit.style.opacity = cloudOnly ? "0.52" : "1";
+      if (chkSplit) chkSplit.disabled = cloudOnly;
       if (hintLocalFb) {
         hintLocalFb.textContent = cloudOnly
-          ? "Локальный 18+ подхват отключён: вся манга переводится строго в выбранном облаке без вызова Ollama."
-          : "Если облако зацензурит реплику — только пропущенные ключи мгновенно допереведутся локально; после 2 отказов подряд включается прямой 18+ обход на 3 минуты.";
+          ? "Локальный 18+ подхват отключён: вся манга переводится строго в выбранном облаке без вызова локальной модели."
+          : "Для 18+ фраз и отказов облака используется выбранная здесь локальная модель (llama.cpp или Ollama).";
+      }
+      if (hintSplit) {
+        if (cloudOnly) {
+          hintSplit.textContent = "Недоступно, пока включён режим «Вся манга строго в облаке».";
+        } else if (isMainLocal) {
+          hintSplit.textContent = "Сейчас активной моделью сверху выбрана локальная — чтобы раздельный режим заработал, выберите сверху облачную модель (например DeepSeek Flash), а локальную 18+ оставьте в поле фоллбэка.";
+        } else {
+          hintSplit.textContent = "После OCR главы все обычные фразы (~90–99%) мгновенно переводит основное Облако, а в локальную 18+ модель (llama.cpp / Ollama) уходят только явные 18+ реплики и случайные отказы облака.";
+        }
       }
       updateCloudSlowModelWarningUi();
+      if (typeof syncHybridSplitButtonUi === "function") syncHybridSplitButtonUi();
       updateSummaryChip();
     }
 
@@ -8249,80 +8523,106 @@ Style & Localization Guidelines:
     }
 
     const FALLBACK_RECOMMENDED_MODELS_META = {
-      "hf.co/mradermacher/shisa-v2.1-unphi4-14b-GGUF:Q4_K_M": {
-        short_name: "🌸 Shisa V2.1 14B (Phi-4)",
-        langs: "JA ➔ EN / RU",
-        size_gb: "8.3 ГБ",
-        description: "Флагманская билингвальная модель Shisa V2.1 (14B на базе Phi-4). Идеально понимает японский сленг, именные суффиксы (-сан/-кун/-сэмпай), полутона и контекст манги."
+      "hf.co/mradermacher/gemma-4-31b-it-heretic-ara-i1-GGUF:i1-Q6_K": {
+        short_name: "Gemma 4 31B Heretic (Q6_K)",
+        langs: "JA / KO / ZH ➔ EN / RU (18+ без цензуры)",
+        size_gb: "25.3 ГБ",
+        is_vlm: false,
+        fit_tier: "heavy_ram",
+        description: "Эталон художественного перевода конца 2026 года (KL 0.012, 5/100 отказов). Максимально живые диалоги, сленг, игра слов и сохранение характеров 18+. В Q6_K желательно закрыть лишние вкладки браузера."
       },
-      "hf.co/mradermacher/shisa-v2.1-qwen3-8b-GGUF:Q4_K_M": {
-        short_name: "🌸 Shisa V2.1 8B (Qwen3)",
-        langs: "JA ➔ EN / RU",
-        size_gb: "5.0 ГБ",
-        description: "Легкая и очень быстрая версия Shisa V2.1 на базе Qwen3-8B. Отлично переводит японскую мангу как на английский, так и на живой русский язык (требует всего ~5 ГБ VRAM)."
+      "hf.co/prithivMLmods/gemma-4-26B-A4B-Heretic-Stable-GGUF:Q8_0": {
+        short_name: "Gemma 4 26B-A4B Heretic (Q8_0)",
+        langs: "JA / KO / ZH ➔ EN / RU (18+, 0/500 отказов)",
+        size_gb: "26.9 ГБ",
+        is_vlm: false,
+        fit_tier: "heavy_ram",
+        description: "Максимальная 8-битная точность MoE-архитектуры Gemma 4 (3.8B активных на токен, 0/500 отказов). Идеально раскрывается на турбо-движке llama.cpp."
       },
-      "hf.co/yamatazen/Shisa-v2-Mistral-Nemo-12B-Abliterated-Q4_K_M-GGUF": {
-        short_name: "🔥 Shisa V2 12B Uncensored",
-        langs: "JA ➔ RU / EN (18+ без цензуры)",
-        size_gb: "7.0 ГБ",
-        description: "Версия Shisa V2 12B (Mistral-Nemo) с полностью отключенными фильтрами цензуры (Abliterated). Лучший выбор для взрослой 18+ манги и додзинси и для авто-подхвата при цензуре облачного API."
+      "hf.co/mradermacher/gemma-4-26B-A4B-it-heretic-ara-i1-GGUF:i1-Q6_K": {
+        short_name: "Gemma 4 26B-A4B Heretic (Q6_K)",
+        langs: "JA / KO / ZH ➔ EN / RU (18+, KL 0.049, 2/100 отказов)",
+        size_gb: "22.6 ГБ",
+        is_vlm: false,
+        fit_tier: "comfort_ram",
+        description: "Лучший повседневный баланс качества, свободы на 18+ и скорости: по уровню перевода вплотную к 31B, свободно влезает с браузером и ускоряется ~1.7× в llama.cpp."
       },
-      "hf.co/sugoitoolkit/Sugoi-14B-Ultra-GGUF:Q4_K_M": {
-        short_name: "⚡ Sugoi 14B Ultra GGUF",
-        langs: "Только JA ➔ EN (18+ без цензуры)",
-        size_gb: "8.5 ГБ",
-        description: "Специализированная модель от создателя Sugoi Toolkit (mingshiba), обученная исключительно на диалогах японской манги, аниме и визуальных новелл без цензуры. Эталон для JA➔EN, но НЕ предназначена для перевода на русский язык."
+      "hf.co/0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF:RVN-Q8_0-multilingual": {
+        short_name: "Qwen3.8-27B RVN (Q8_0)",
+        langs: "JA / KO / ZH ➔ EN / RU (18+, KL 0.0085)",
+        size_gb: "28.6 ГБ",
+        is_vlm: false,
+        fit_tier: "heavy_ram",
+        description: "Самая чистая мультиязычная абляция (96.25% ASR, без петель). Эталон строгого JSON, редких кандзи, диалектов и перевода манхвы/маньхуа."
       },
-      "translategemma:12b": {
-        short_name: "🌐 TranslateGemma 12B (Google)",
-        langs: "JA / KO / ZH ➔ RU / EN",
-        size_gb: "7.3 ГБ",
-        description: "Специализированная модель перевода от Google на базе Gemma 3 12B (обучена для 55 языков). Выдает очень чистый, точный и литературный перевод манги, манхвы и маньхуа на русский и английский языки без галлюцинаций."
+      "hf.co/0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF:RVN-Q6_K-multilingual": {
+        short_name: "Qwen3.8-27B RVN (Q6_K)",
+        langs: "JA / KO / ZH ➔ EN / RU (18+, KL 0.0085)",
+        size_gb: "22.1 ГБ",
+        is_vlm: false,
+        fit_tier: "comfort_ram",
+        description: "Версия RVN-multilingual в Q6_K (влезает с открытым браузером). Рекомендуется запускать через llama.cpp для идеальной стабильности JSON без thinking."
       },
-      "aya-expanse:8b": {
-        short_name: "🌍 Aya Expanse 8B (Cohere)",
-        langs: "JA / KO / ZH ➔ RU / EN",
-        size_gb: "5.1 ГБ",
-        description: "Быстрая мультиязычная модель от Cohere Labs (23 языка, включая японский, корейский, китайский и русский). Летает на видеокартах от 6–8 ГБ VRAM, почти не имеет цензуры и отлично передает живую разговорную речь."
+      "hf.co/llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-GGUF:Q6_K": {
+        short_name: "Qwen3.6-35B-A3B Heretic (Q6_K)",
+        langs: "JA / KO / ZH ➔ EN / RU (18+, KL 0.0015)",
+        size_gb: "28.6 ГБ",
+        is_vlm: false,
+        fit_tier: "heavy_ram",
+        description: "MoE-модель с рекордно низкой потерей качества при снятии цензуры (KL 0.0015, 10/100 отказов) и высокой скоростью генерации в llama.cpp."
       },
-      "gemma3:12b": {
-        short_name: "💎 Gemma 3 12B (Google)",
-        langs: "JA / KO / ZH ➔ RU / EN",
-        size_gb: "7.3 ГБ",
-        description: "Универсальная модель от Google с естественным и выразительным художественным слогом на русском и английском языках для повседневной и романтической манги."
+      "hf.co/mradermacher/gemma-4-31b-it-heretic-ara-i1-GGUF:i1-Q5_K_M": {
+        short_name: "Gemma 4 31B Heretic (Q5_K_M)",
+        langs: "JA / KO / ZH ➔ EN / RU (18+ без цензуры)",
+        size_gb: "21.8 ГБ",
+        is_vlm: false,
+        fit_tier: "comfort_ram",
+        description: "Флагманская Gemma 4 31B в imatrix Q5_K_M — сохраняет художественный слог старшей модели и комфортно помещается в память при открытом браузере."
       },
-      "qwen3:14b": {
-        short_name: "🐉 Qwen 3 14B (Alibaba 2026)",
-        langs: "JA / KO / ZH ➔ RU / EN + Ромадзи",
-        size_gb: "9.0 ГБ",
-        description: "Новейшая флагманская модель Alibaba Qwen 3 14B (работает в быстром режиме /no_think без лишних рассуждений). Лучший выбор для корейской манхвы, китайской маньхуа, японской манги и чтения кандзи в Ромадзи."
+      "hf.co/mradermacher/shisa-v2.1-unphi4-14b-GGUF:Q6_K": {
+        short_name: "Shisa V2.1 14B (Q6_K)",
+        langs: "JA ➔ EN / RU (мгновенная, мягкая 18+)",
+        size_gb: "12.1 ГБ",
+        is_vlm: false,
+        fit_tier: "vram",
+        description: "Целиком помещается в 16 ГБ видеопамяти RTX 5070 Ti (4–7 с/стр). Без Heretic-абляции (на экстремальном 18+ возможны редкие отказы), идеальна для быстрых прогонов."
+      },
+      "hf.co/Xylolabs/Hy-MT3-30B-A3B-GGUF:Q6_K": {
+        short_name: "Hy-MT3 30B-A3B (Q6_K)",
+        langs: "JA / KO / ZH ➔ EN / RU (18+ не проверено)",
+        size_gb: "25.1 ГБ",
+        is_vlm: false,
+        fit_tier: "heavy_ram",
+        description: "Новейший MoE-переводчик от Tencent для локализации игр с нативным JSON. Подходит как второе мнение для обычной и умеренной манги."
       },
       "glm-ocr:latest": {
-        short_name: "👁 GLM-OCR 0.9B (Vision OCR)",
-        langs: "Vision OCR: JA / KO / ZH / EN (SFX и обложки)",
+        short_name: "GLM-OCR 0.9B (VLM-OCR)",
+        langs: "Vision OCR: JA / KO / ZH / EN (только Ollama)",
         size_gb: "1.9 ГБ",
-        description: "Специализированная компактная Vision-OCR модель (0.9B, #1 на OmniDocBench V1.5) для снайперского чтения рукописных звуковых эффектов (SFX), изогнутых логотипов и цветных обложек при выделении «➕ Обвести» или по кнопке «👁 VLM-OCR»."
+        is_vlm: true,
+        fit_tier: "vram",
+        description: "Компактная модель зрения для снайперского чтения рукописных звуковых эффектов (SFX) и цветных обложек (работает через Ollama)."
       },
       "qwen3-vl:8b": {
-        short_name: "👁 Qwen 3 VL 8B (Vision OCR + Context)",
-        langs: "Vision OCR + Image-Aware Перевод: JA / KO / ZH",
+        short_name: "Qwen 3 VL 8B (Vision)",
+        langs: "Vision OCR + Image-Aware (только Ollama)",
         size_gb: "6.2 ГБ",
-        description: "Новейшая мультимодальная модель Alibaba Qwen 3 VL 8B (2026). Безошибочно читает стилизованные SFX и вертикальные плашки, а также анализирует лица и пол персонажей на странице в режиме Image-Aware Context."
-      },
-      "gemma3:27b-it-qat": {
-        short_name: "👑 Gemma 3 27B QAT (Ultra Vision)",
-        langs: "JA / KO / ZH ➔ RU / EN (Vision + QAT)",
-        size_gb: "14.5 ГБ",
-        description: "Тяжелая флагманская модель Google Gemma 3 27B с квантованием QAT (помещается в 16 ГБ VRAM вашей RTX 5070 Ti!). Лидер тестов перевода визуальных новелл и манги с поддержкой зрения."
-      },
-      "qwen3:30b-a3b": {
-        short_name: "🏆 Qwen 3 30B-A3B MoE (Top-3 JP-TL-Bench)",
-        langs: "JA / KO / ZH ➔ RU / EN (MoE 30B)",
-        size_gb: "16.0 ГБ",
-        description: "Крупная MoE-модель (30 млрд параметров, 3 млрд активных на токен), занявшая 3-е место в бенчмарке художественного японского перевода JP-TL-Bench (84.33% побед, выше GPT-4o!)."
+        is_vlm: true,
+        fit_tier: "vram",
+        description: "Мультимодальная модель для чтения стилизованных SFX и определения пола персонажей по странице (работает через Ollama)."
       }
     };
     let recommendedModelsCatalog = { ...FALLBACK_RECOMMENDED_MODELS_META };
+    window._lastHfInspectData = null;
+    window._llamaInstallPollTimer = null;
+
+    function formatFitTierLabel(tier) {
+      if (tier === "vram") return "🟢 100% в 16 ГБ VRAM";
+      if (tier === "comfort_ram") return "🟡 Гибрид (комфорт с браузером)";
+      if (tier === "heavy_ram") return "🟠 Тяжёлая (впритык к 32 ГБ ОЗУ)";
+      if (tier === "over_limit") return "🔴 Выше бюджета 35 ГБ";
+      return "";
+    }
 
     function onRecommendedPullSelectChange() {
       const sel = document.getElementById("sel-recommended-pull");
@@ -8331,47 +8631,30 @@ Style & Localization Guidelines:
       const tag = sel.value;
       const meta = recommendedModelsCatalog[tag] || FALLBACK_RECOMMENDED_MODELS_META[tag];
       if (!meta) return;
+      const backendSel = document.getElementById("sel-pull-backend");
+      if (backendSel) {
+        const llamaOpt = Array.from(backendSel.options).find(o => o.value === "llamacpp");
+        if (meta.is_vlm) {
+          if (llamaOpt) llamaOpt.disabled = true;
+          backendSel.value = "ollama";
+        } else {
+          if (llamaOpt) llamaOpt.disabled = false;
+        }
+      }
+      const fitStr = formatFitTierLabel(meta.fit_tier || "");
       box.innerHTML =
         `<div><b style="color:var(--sakura);">${escapeHtml(meta.short_name || meta.title || tag)}</b> · ` +
         `<span style="color:var(--mint); font-weight:700;">${escapeHtml(meta.langs || "JA/KO/ZH ➔ RU/EN")}</span> · ` +
-        `<span style="color:var(--amber);">~${escapeHtml(meta.size_gb || "")} VRAM</span></div>` +
+        `<span style="color:var(--amber);">~${escapeHtml(meta.size_gb || "")}</span>` +
+        `${fitStr ? ` · <span style="font-size:11.2px; color:#cbd5e1;">${escapeHtml(fitStr)}</span>` : ""}</div>` +
         `<div style="margin-top:3px; color:var(--text-secondary);">${escapeHtml(meta.description || "")}</div>`;
     }
 
-    async function pullRecommendedModel() {
-      const tag = document.getElementById("sel-recommended-pull").value;
-      const btn = document.getElementById("btn-pull-model");
-      btn.disabled = true;
-      document.getElementById("pull-progress-wrap").style.display = "flex";
-      document.getElementById("pull-status-lbl").textContent = `Запуск скачивания ${tag}...`;
-      sayMiko(`Начинаю скачивать модель «${tag}» напрямую через Ollama! Никакой Unsloth запускать не нужно~ 🌸`);
-
-      const isPureOcr = String(tag || "").toLowerCase().includes("glm-ocr");
-      try {
-        const startRes = await fetch("/pull_model", {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({ model: tag, set_as_default: !isPureOcr })
-        });
-        if (!startRes.ok) {
-          let errMsg = `HTTP ${startRes.status}`;
-          try {
-            const errJson = await startRes.json();
-            if (errJson && errJson.detail) errMsg = String(errJson.detail);
-          } catch (_) {}
-          btn.disabled = false;
-          document.getElementById("pull-status-lbl").textContent = `Ошибка запуска: ${errMsg}`;
-          sayMiko(`Ой, не удалось запустить скачивание модели: ${errMsg}`);
-          return;
-        }
-      } catch (err) {
-        btn.disabled = false;
-        const msg = (err && err.message) ? err.message : String(err);
-        document.getElementById("pull-status-lbl").textContent = `Ошибка запуска: ${msg}`;
-        sayMiko(`Ой, не удалось запустить скачивание модели: ${msg}`);
-        return;
-      }
-
+    function startPullPolling(btnToEnable = null) {
+      const wrap = document.getElementById("pull-progress-wrap");
+      const cancelBtn = document.getElementById("btn-pull-cancel");
+      if (wrap) wrap.style.display = "flex";
+      if (cancelBtn) cancelBtn.style.display = "inline-flex";
       if (pullPollTimer) clearInterval(pullPollTimer);
       let idleTicks = 0;
       let errTicks = 0;
@@ -8381,45 +8664,478 @@ Style & Localization Guidelines:
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const st = await res.json();
           errTicks = 0;
-          const pct = st.progress_pct || 0;
-          document.getElementById("pull-progress-fill").style.width = pct + "%";
-          document.getElementById("pull-pct-lbl").textContent = pct + "%";
-          document.getElementById("pull-status-lbl").textContent = st.message || "Скачивание...";
+          const pct = Math.max(0, Math.min(100, Number(st.progress_pct) || 0));
+          const fillEl = document.getElementById("pull-progress-fill");
+          const pctEl = document.getElementById("pull-pct-lbl");
+          const lblEl = document.getElementById("pull-status-lbl");
+          const spdEl = document.getElementById("pull-speed-lbl");
+          if (fillEl) fillEl.style.width = pct + "%";
+          if (pctEl) pctEl.textContent = pct + "%";
+          if (lblEl) lblEl.textContent = st.message || "Скачивание...";
+          if (spdEl) {
+            const parts = [];
+            if (Number(st.total_gb) > 0) parts.push(`${Number(st.downloaded_gb || 0).toFixed(2)} / ${Number(st.total_gb).toFixed(2)} ГБ`);
+            if (Number(st.speed_mbps) > 0) parts.push(`${Number(st.speed_mbps).toFixed(1)} МБ/с`);
+            spdEl.textContent = parts.join(" · ");
+          }
 
-          if (st.status === "downloading") {
+          if (st.status === "downloading" || st.status === "importing") {
             idleTicks = 0;
-            sayMiko(`📥 ${st.message || "Скачиваю модель..."}`);
           } else if (st.status === "completed") {
             clearInterval(pullPollTimer);
             pullPollTimer = null;
-            btn.disabled = false;
+            if (btnToEnable) btnToEnable.disabled = false;
+            if (cancelBtn) cancelBtn.style.display = "none";
             await loadHealth(true);
-            sayMiko(`Ура! Модель «${st.model}» скачана и установлена как модель по умолчанию! Можешь переводить мангу~ 🌸✨`);
+            await loadModelStorageAndStacks(false);
+            sayMiko(`Ура! Модель «${st.model || ""}» готова и подключена! Можешь переводить мангу~ 🌸✨`);
+          } else if (st.status === "cancelled") {
+            clearInterval(pullPollTimer);
+            pullPollTimer = null;
+            if (btnToEnable) btnToEnable.disabled = false;
+            if (cancelBtn) cancelBtn.style.display = "none";
+            sayMiko(`⏸ Загрузка модели «${st.model || ""}» приостановлена — докачка с того же места доступна при повторном запуске.`);
           } else if (st.status === "error") {
             clearInterval(pullPollTimer);
             pullPollTimer = null;
-            btn.disabled = false;
+            if (btnToEnable) btnToEnable.disabled = false;
+            if (cancelBtn) cancelBtn.style.display = "none";
             sayMiko(`Ой, ошибка скачивания модели: ${st.error || st.message}`);
           } else if (st.status === "idle") {
             idleTicks += 1;
             if (idleTicks >= 3) {
               clearInterval(pullPollTimer);
               pullPollTimer = null;
-              btn.disabled = false;
-              document.getElementById("pull-status-lbl").textContent = st.message || "Скачивание не активно";
+              if (btnToEnable) btnToEnable.disabled = false;
+              if (cancelBtn) cancelBtn.style.display = "none";
+              if (lblEl) lblEl.textContent = st.message || "Скачивание не активно";
             }
           }
         } catch (pollErr) {
           errTicks += 1;
-          if (errTicks >= 3) {
+          if (errTicks >= 4) {
             clearInterval(pullPollTimer);
             pullPollTimer = null;
-            btn.disabled = false;
+            if (btnToEnable) btnToEnable.disabled = false;
+            if (cancelBtn) cancelBtn.style.display = "none";
             const msg = (pollErr && pollErr.message) ? pollErr.message : String(pollErr);
-            document.getElementById("pull-status-lbl").textContent = `Потеряна связь с сервером: ${msg}`;
+            const lblEl = document.getElementById("pull-status-lbl");
+            if (lblEl) lblEl.textContent = `Потеряна связь с сервером: ${msg}`;
           }
         }
-      }, 1200);
+      }, 1000);
+    }
+
+    async function pullRecommendedModel() {
+      const tag = document.getElementById("sel-recommended-pull").value;
+      const meta = recommendedModelsCatalog[tag] || FALLBACK_RECOMMENDED_MODELS_META[tag];
+      let backend = document.getElementById("sel-pull-backend")?.value || "llamacpp";
+      if (meta && meta.is_vlm) backend = "ollama";
+      const btn = document.getElementById("btn-pull-model");
+      if (btn) btn.disabled = true;
+      document.getElementById("pull-progress-wrap").style.display = "flex";
+      document.getElementById("pull-status-lbl").textContent = `Запуск скачивания ${tag}...`;
+      const speedEl = document.getElementById("pull-speed-lbl");
+      if (speedEl) speedEl.textContent = "";
+      sayMiko(backend === "llamacpp"
+        ? `⚡ Скачиваю модель «${meta?.short_name || tag}» с Hugging Face прямо для турбо-движка llama.cpp~`
+        : `🦙 Запускаю скачивание и автонастройку «${meta?.short_name || tag}» для Ollama~`);
+
+      const isPureOcr = String(tag || "").toLowerCase().includes("glm-ocr");
+      try {
+        const startRes = await fetch("/pull_model", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({ model: tag, set_as_default: !isPureOcr, backend })
+        });
+        if (!startRes.ok) {
+          let errMsg = `HTTP ${startRes.status}`;
+          try {
+            const errJson = await startRes.json();
+            if (errJson && errJson.detail) errMsg = String(errJson.detail);
+          } catch (_) {}
+          if (btn) btn.disabled = false;
+          document.getElementById("pull-status-lbl").textContent = `Ошибка запуска: ${errMsg}`;
+          sayMiko(`Ой, не удалось запустить скачивание модели: ${errMsg}`);
+          return;
+        }
+        startPullPolling(btn);
+      } catch (err) {
+        if (btn) btn.disabled = false;
+        const msg = (err && err.message) ? err.message : String(err);
+        document.getElementById("pull-status-lbl").textContent = `Ошибка запуска: ${msg}`;
+        sayMiko(`Ой, не удалось запустить скачивание модели: ${msg}`);
+      }
+    }
+
+    async function cancelHfDownload() {
+      try {
+        await fetch("/hf/cancel", { method: "POST" });
+        const lbl = document.getElementById("pull-status-lbl");
+        if (lbl) lbl.textContent = "Остановка загрузки...";
+      } catch (e) {}
+    }
+
+    function updateHfTokenStatusUi(hasToken, maskedToken) {
+      const badge = document.getElementById("hf-token-status-badge");
+      if (!badge) return;
+      if (hasToken) {
+        badge.textContent = `Сохранён (${maskedToken || "***"})`;
+        badge.style.color = "var(--mint)";
+      } else {
+        badge.textContent = "Не задан";
+        badge.style.color = "var(--text-secondary)";
+      }
+    }
+
+    async function saveHfToken() {
+      const inp = document.getElementById("inp-hf-token");
+      const tok = (inp?.value || "").trim();
+      if (!tok) {
+        sayMiko("Введите Hugging Face Token (начинается с hf_...) перед сохранением.");
+        return;
+      }
+      const res = await fetch("/settings", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ hf_token: tok })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        if (inp) inp.value = "";
+        updateHfTokenStatusUi(Boolean(data.has_hf_token), data.masked_hf_token || "");
+        sayMiko("🔑 Hugging Face Token сохранён в локальном config.json!");
+      } else {
+        sayMiko(`⚠️ Не удалось сохранить токен: ${data.detail || res.status}`);
+      }
+    }
+
+    async function clearHfToken() {
+      const res = await fetch("/settings", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ clear_hf_token: true })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        const inp = document.getElementById("inp-hf-token");
+        if (inp) inp.value = "";
+        updateHfTokenStatusUi(false, "");
+        sayMiko("🧹 Hugging Face Token удалён из конфигурации.");
+      }
+    }
+
+    function onHfTargetBackendChange() {
+      const val = document.getElementById("sel-hf-target-backend")?.value || "llamacpp";
+      const tagWrap = document.getElementById("hf-ollama-tag-wrap");
+      const delWrap = document.getElementById("hf-del-after-wrap");
+      if (tagWrap) tagWrap.style.display = val === "ollama" ? "flex" : "none";
+      if (delWrap) delWrap.style.display = val === "ollama" ? "flex" : "none";
+    }
+
+    function quickInspectHfRepo(repoSlug) {
+      const inp = document.getElementById("inp-hf-repo");
+      if (inp) inp.value = repoSlug;
+      inspectHfRepo();
+    }
+
+    async function inspectHfRepo() {
+      const inp = document.getElementById("inp-hf-repo");
+      const stBox = document.getElementById("hf-inspect-status");
+      const resBox = document.getElementById("hf-inspect-results");
+      const btn = document.getElementById("btn-hf-inspect");
+      const repoOrUrl = (inp?.value || "").trim();
+      if (!repoOrUrl) {
+        if (stBox) {
+          stBox.style.display = "block";
+          stBox.style.background = "rgba(251,191,36,0.12)";
+          stBox.style.color = "#fde68a";
+          stBox.textContent = "Введите имя репозитория (например mradermacher/gemma-4-26B-A4B-it-heretic-ara-i1-GGUF) или полную ссылку Hugging Face.";
+        }
+        return;
+      }
+      if (btn) btn.disabled = true;
+      if (stBox) {
+        stBox.style.display = "block";
+        stBox.style.background = "rgba(129,140,248,0.12)";
+        stBox.style.color = "var(--text-primary)";
+        stBox.textContent = "⏳ Получаю список GGUF-файлов с Hugging Face...";
+      }
+      if (resBox) resBox.innerHTML = "";
+      try {
+        const tokOverride = (document.getElementById("inp-hf-token")?.value || "").trim();
+        const res = await fetch("/hf/inspect", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({
+            repo_or_url: repoOrUrl,
+            ...(tokOverride ? { hf_token: tokOverride } : {})
+          })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          if (stBox) {
+            stBox.style.background = "rgba(251,113,133,0.12)";
+            stBox.style.color = "#fda4af";
+            stBox.textContent = `❌ ${data.detail || "HTTP " + res.status}`;
+          }
+          return;
+        }
+        window._lastHfInspectData = data;
+        const groups = Array.isArray(data.gguf_groups) ? data.gguf_groups : [];
+        const auxMm = Array.isArray(data.auxiliary_mmproj) ? data.auxiliary_mmproj.length : 0;
+        const prof = data.recommended_profile || {};
+        if (stBox) {
+          stBox.style.background = "rgba(52,211,153,0.1)";
+          stBox.style.color = "var(--mint)";
+          stBox.innerHTML =
+            `✅ Репозиторий <b>${escapeHtml(data.repo || repoOrUrl)}</b> · Семейство: <b>${escapeHtml(data.family || "generic")}</b>` +
+            ` · Найдено сборок GGUF: <b>${groups.length}</b>` +
+            `${auxMm > 0 ? ` · <span style="color:#cbd5e1;">Скрыто ${auxMm} файл(ов) mmproj (экономит ~2 ГБ VRAM, в проекте используется отдельный OCR)</span>` : ""}`;
+        }
+        const mfHtml = data.modelfile_preview
+          ? `<details class="settings-accordion" style="margin-bottom:4px;">` +
+              `<summary><span>📄 Авто-Modelfile для Ollama (темп. ${Number(prof.temperature || 0.25).toFixed(2)}, top_p ${Number(prof.top_p || 0.85).toFixed(2)}, num_ctx ${Number(prof.default_num_ctx || 4096)})</span><span style="font-size:10.5px; color:var(--text-secondary);">Показать</span></summary>` +
+              `<pre style="margin:6px 0 0; padding:8px; background:rgba(0,0,0,0.35); border-radius:8px; font-size:11px; white-space:pre-wrap; color:#cbd5e1;">${escapeHtml(data.modelfile_preview)}</pre>` +
+            `</details>`
+          : "";
+        const rowsHtml = groups.map((g, idx) => {
+          const fitColor = g.fit_tier === "vram"
+            ? "#34d399"
+            : g.fit_tier === "comfort_ram"
+              ? "#fde68a"
+              : g.fit_tier === "heavy_ram"
+                ? "#fb923c"
+                : "#fb7185";
+          const shardHtml = Number(g.shard_count) > 1
+            ? `<span style="background:rgba(129,140,248,0.2); color:#c7d2fe; border-radius:6px; padding:1px 6px; font-size:10.5px;">${Number(g.shard_count)} томов</span>`
+            : "";
+          const moeHtml = g.is_moe
+            ? `<span style="background:rgba(192,132,252,0.18); color:#e9d5ff; border-radius:6px; padding:1px 6px; font-size:10.5px;">MoE (--n-cpu-moe ${Number(g.recommended_n_cpu_moe) || 12})</span>`
+            : "";
+          const quantWarnHtml = g.low_quant_warn
+            ? `<span style="background:rgba(251,113,133,0.18); color:#fda4af; border-radius:6px; padding:1px 6px; font-size:10.5px;">⚠️ &lt;Q5 (ниже порога)</span>`
+            : "";
+          return (
+            `<div class="model-storage-row">` +
+              `<div style="display:flex; flex-direction:column; gap:3px; flex:1; min-width:220px;">` +
+                `<div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">` +
+                  `<span style="font-weight:700; color:var(--text-primary);">${escapeHtml(g.display_name || g.id)}</span>` +
+                  `<span style="background:rgba(255,255,255,0.08); border-radius:6px; padding:1px 6px; font-size:10.5px; color:#cbd5e1;">${escapeHtml(g.quant || "GGUF")}</span>` +
+                  `<span style="color:var(--mint); font-weight:700;">${Number(g.total_size_gb || 0).toFixed(2)} ГБ</span>` +
+                  `${shardHtml}${moeHtml}${quantWarnHtml}` +
+                `</div>` +
+                `<div style="font-size:11px; color:${fitColor};">${escapeHtml(g.fit_badge || "")} · <span style="color:var(--text-secondary);">${escapeHtml(g.fit_note || "")}</span></div>` +
+              `</div>` +
+              `<button type="button" class="pill-btn" onclick="downloadHfGroup(${idx})">📥 Скачать</button>` +
+            `</div>`
+          );
+        }).join("");
+        if (resBox) {
+          resBox.innerHTML = mfHtml + (rowsHtml || `<div style="font-size:12px; color:var(--text-secondary);">Полных сборок .gguf не найдено.</div>`);
+        }
+      } catch (e) {
+        if (stBox) {
+          stBox.style.background = "rgba(251,113,133,0.12)";
+          stBox.style.color = "#fda4af";
+          stBox.textContent = `❌ Ошибка сети: ${e?.message || String(e)}`;
+        }
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function downloadHfGroup(idx) {
+      const inspectData = window._lastHfInspectData;
+      const g = inspectData && Array.isArray(inspectData.gguf_groups) ? inspectData.gguf_groups[idx] : null;
+      if (!inspectData || !g) return;
+      const backend = document.getElementById("sel-hf-target-backend")?.value || "llamacpp";
+      const customTag = (document.getElementById("inp-hf-ollama-tag")?.value || "").trim() || g.suggested_ollama_tag || null;
+      const setDef = Boolean(document.getElementById("chk-hf-set-default")?.checked);
+      const setFb = Boolean(document.getElementById("chk-hf-set-fallback")?.checked);
+      const delAfter = Boolean(document.getElementById("chk-hf-del-after-import")?.checked);
+      const numCtx = parseInt(document.getElementById("sel-local-num-ctx")?.value || "4096", 10) || 4096;
+      const tokOverride = (document.getElementById("inp-hf-token")?.value || "").trim();
+
+      const progressWrap = document.getElementById("pull-progress-wrap");
+      if (progressWrap) {
+        progressWrap.style.display = "flex";
+        progressWrap.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+      document.getElementById("pull-status-lbl").textContent = `Запуск скачивания ${g.display_name || g.id}...`;
+      const speedEl = document.getElementById("pull-speed-lbl");
+      if (speedEl) speedEl.textContent = "";
+
+      const res = await fetch("/hf/download", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+          repo: inspectData.repo,
+          files: g.files || [g.id],
+          target_backend: backend,
+          ...(backend === "ollama" && customTag ? { ollama_tag: customTag } : {}),
+          delete_gguf_after_ollama_import: delAfter,
+          set_as_default: setDef,
+          set_as_fallback: setFb,
+          num_ctx: numCtx,
+          ...(tokOverride ? { hf_token: tokOverride } : {})
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = data.detail || `HTTP ${res.status}`;
+        document.getElementById("pull-status-lbl").textContent = `Ошибка: ${msg}`;
+        sayMiko(`⚠️ Не удалось запустить загрузку с Hugging Face: ${msg}`);
+        return;
+      }
+      sayMiko(`🤗 Начинаю прямую загрузку «${g.display_name || g.id}» с проверкой SHA-256!`);
+      startPullPolling(null);
+    }
+
+    function renderLlamaCppStatusBanner(st) {
+      const box = document.getElementById("llamacpp-status-banner");
+      const txtEl = document.getElementById("llamacpp-status-text");
+      const instBtn = document.getElementById("btn-install-llamacpp");
+      const unloadBtn = document.getElementById("btn-unload-llamacpp");
+      if (!box || !txtEl) return;
+      if (!st) {
+        txtEl.textContent = "⚠️ Статус llama.cpp недоступен";
+        return;
+      }
+      if (!st.installed) {
+        box.style.background = "rgba(251, 191, 36, 0.1)";
+        box.style.borderColor = "rgba(251, 191, 36, 0.35)";
+        txtEl.innerHTML = `⚡ <b>Турбо-движок llama.cpp не установлен.</b> Нажмите кнопку справа для установки официальной CUDA-сборки в 1 клик.`;
+        if (instBtn) instBtn.style.display = "inline-flex";
+        if (unloadBtn) unloadBtn.style.display = "none";
+      } else if (st.running) {
+        box.style.background = "rgba(52, 211, 153, 0.12)";
+        box.style.borderColor = "rgba(52, 211, 153, 0.35)";
+        txtEl.innerHTML =
+          `⚡ <b>llama-server активен</b> (порт ${Number(st.port) || 0}, ctx=${Number(st.num_ctx) || 4096}, MoE CPU=${Number(st.n_cpu_moe) || 0}): ` +
+          `<span style="color:var(--mint);">${escapeHtml(st.active_model || "")}</span>`;
+        if (instBtn) instBtn.style.display = "none";
+        if (unloadBtn) unloadBtn.style.display = "inline-flex";
+      } else {
+        box.style.background = "rgba(129, 140, 248, 0.1)";
+        box.style.borderColor = "rgba(129, 140, 248, 0.28)";
+        txtEl.innerHTML = `⚡ <b>Турбо-движок llama.cpp установлен</b> (готов к автозапуску при выборе любой <code>llamacpp::</code> модели).`;
+        if (instBtn) instBtn.style.display = "none";
+        if (unloadBtn) unloadBtn.style.display = "inline-flex";
+      }
+    }
+
+    async function installLlamaCppOneClick(fromSetupModal = false) {
+      const wrap = document.getElementById("llamacpp-install-progress-wrap");
+      const instBtn = document.getElementById("btn-install-llamacpp");
+      const rsBtn = document.getElementById("rs-btn-llamacpp");
+      if (instBtn) instBtn.disabled = true;
+      if (rsBtn) {
+        rsBtn.disabled = true;
+        rsBtn.textContent = "⏳ Устанавливаю llama.cpp CUDA...";
+      }
+      if (wrap) wrap.style.display = "flex";
+      sayMiko("⚡ Скачиваю официальную CUDA-сборку llama.cpp с GitHub...");
+      try {
+        const res = await fetch("/setup/install_llamacpp", { method: "POST" });
+        const d = await res.json().catch(() => ({}));
+        if (!res.ok && res.status !== 409) {
+          throw new Error(d.detail || `HTTP ${res.status}`);
+        }
+      } catch (e) {
+        if (instBtn) instBtn.disabled = false;
+        if (rsBtn) {
+          rsBtn.disabled = false;
+          rsBtn.textContent = "⚡ Установить турбо llama.cpp (CUDA)";
+        }
+        sayMiko(`⚠️ Не удалось запустить установку llama.cpp: ${e?.message || String(e)}`);
+        return;
+      }
+
+      if (window._llamaInstallPollTimer) clearInterval(window._llamaInstallPollTimer);
+      window._llamaInstallPollTimer = setInterval(async () => {
+        try {
+          const stRes = await fetch("/llamacpp/status");
+          if (!stRes.ok) return;
+          const stData = await stRes.json();
+          const ins = stData.install || {};
+          const pct = Number(ins.progress_pct) || 0;
+          const fill = document.getElementById("llamacpp-install-fill");
+          const pctEl = document.getElementById("llamacpp-install-pct");
+          const lblEl = document.getElementById("llamacpp-install-lbl");
+          if (fill) fill.style.width = pct + "%";
+          if (pctEl) pctEl.textContent = pct + "%";
+          if (lblEl) lblEl.textContent = ins.message || "Установка llama.cpp...";
+          if (rsBtn && ins.status === "running") {
+            rsBtn.textContent = `⏳ llama.cpp (${pct}%)...`;
+          }
+          if (ins.status !== "running") {
+            clearInterval(window._llamaInstallPollTimer);
+            window._llamaInstallPollTimer = null;
+            if (instBtn) instBtn.disabled = false;
+            if (ins.status === "completed") {
+              if (rsBtn) {
+                rsBtn.disabled = false;
+                rsBtn.textContent = "✓ llama.cpp (CUDA) установлен";
+              }
+              await loadModelStorageAndStacks(false);
+              if (fromSetupModal && typeof refreshRustSetupStatus === "function") {
+                await refreshRustSetupStatus(false);
+              }
+              sayMiko(`✅ Турбо-движок llama.cpp ${ins.tag_name || ""} установлен и готов к работе! ⚡`);
+            } else if (ins.status === "error") {
+              if (rsBtn) {
+                rsBtn.disabled = false;
+                rsBtn.textContent = "⚡ Повторить установку llama.cpp";
+              }
+              sayMiko(`❌ Ошибка установки llama.cpp: ${ins.error || ins.message}`);
+            }
+          }
+        } catch (_) {}
+      }, 900);
+    }
+
+    async function unloadLlamaCppServer() {
+      try {
+        const res = await fetch("/llamacpp/unload", { method: "POST" });
+        const d = await res.json().catch(() => ({}));
+        await loadModelStorageAndStacks(false);
+        sayMiko(d.stopped
+          ? "💨 Процесс llama-server остановлен, видеопамять и ОЗУ освобождены!"
+          : "ℹ️ Сервер llama.cpp сейчас не был запущен.");
+      } catch (e) {
+        sayMiko(`⚠️ Ошибка выгрузки llama.cpp: ${e?.message || String(e)}`);
+      }
+    }
+
+    async function importGgufToOllama(relPath) {
+      const defTag = String(relPath || "").replace(/\.gguf$/i, "").split(/[\\/]/).pop().toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
+      const customTag = window.prompt(
+        `Укажите имя (тег) для импорта «${relPath}» в Ollama (оставьте пустым для авто-имени):`,
+        defTag || ""
+      );
+      if (customTag === null) return;
+      sayMiko(`🦙 Импортирую «${relPath}» в Ollama с правильным Modelfile...`);
+      try {
+        const numCtx = parseInt(document.getElementById("sel-local-num-ctx")?.value || "4096", 10) || 4096;
+        const res = await fetch("/hf/import_ollama", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({
+            rel_path: relPath,
+            ...(customTag.trim() ? { ollama_tag: customTag.trim() } : {}),
+            delete_after_import: false,
+            num_ctx: numCtx
+          })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        await loadHealth(true);
+        await loadModelStorageAndStacks(false);
+        sayMiko(`✅ Модель импортирована в Ollama под именем «${data.ollama_tag || ""}»!`);
+      } catch (e) {
+        sayMiko(`❌ Не удалось импортировать в Ollama: ${e?.message || String(e)}`);
+      }
     }
 
     async function loadHealth(force = false, options = {}) {
@@ -8457,6 +9173,26 @@ Style & Localization Guidelines:
             urlInpEl.value = data.unsloth_url;
           }
           updateApiKeyStatusUi(Boolean(data.has_unsloth_key), data.masked_api_key || "");
+          updateHfTokenStatusUi(Boolean(data.has_hf_token), data.masked_hf_token || "");
+          if (typeof data.local_num_ctx === "number" && data.local_num_ctx >= 1024) {
+            const ctxSel = document.getElementById("sel-local-num-ctx");
+            if (ctxSel) {
+              const strCtx = String(data.local_num_ctx);
+              if (!Array.from(ctxSel.options).some(o => o.value === strCtx)) {
+                const opt = document.createElement("option");
+                opt.value = strCtx;
+                opt.textContent = `${strCtx} (из config.json)`;
+                ctxSel.appendChild(opt);
+              }
+              ctxSel.value = strCtx;
+            }
+          }
+          if (typeof data.llamacpp_n_cpu_moe === "number") {
+            const moeInp = document.getElementById("inp-llamacpp-n-cpu-moe");
+            if (moeInp && document.activeElement !== moeInp) {
+              moeInp.value = Math.max(0, Math.min(64, data.llamacpp_n_cpu_moe));
+            }
+          }
           if (typeof data.auto_save_web_pages === "boolean") {
             document.getElementById("chk-autosave-web").checked = data.auto_save_web_pages;
           }
@@ -8584,7 +9320,7 @@ Style & Localization Guidelines:
               if (!Array.from(fbSel.options).some(o => o.value === fbVal)) {
                 const opt = document.createElement("option");
                 opt.value = fbVal;
-                opt.textContent = `🦙 ${fbVal.replace(/^.*?::/, "")}`;
+                opt.textContent = `${fbVal.startsWith("llamacpp::") ? "⚡" : "🦙"} ${fbVal.replace(/^.*?::/, "")}`;
                 fbSel.appendChild(opt);
               }
               fbSel.value = fbVal;
@@ -8617,6 +9353,23 @@ Style & Localization Guidelines:
             }
           }
         }
+        if (typeof data.preflight_nsfw_split === "boolean") {
+          window._lastHealthPreflightSplit = data.preflight_nsfw_split;
+        }
+        window._lastHealthSelectedModel = data.selected_model || "auto";
+        window._lastHealthFallbackModel = data.local_fallback_model_multilang || "auto";
+        try {
+          const rawSel = String(data.selected_model || "");
+          if (rawSel.startsWith("unsloth::") || rawSel.startsWith("cloud::") || rawSel.startsWith("openai::")) {
+            localStorage.setItem("miko_last_cloud_model_v1", rawSel);
+          } else if (rawSel.startsWith("llamacpp::") || rawSel.startsWith("ollama::")) {
+            localStorage.setItem("miko_last_local_model_v1", rawSel);
+          }
+          const rawFb = String(data.local_fallback_model_multilang || "");
+          if (rawFb.startsWith("llamacpp::") || rawFb.startsWith("ollama::")) {
+            localStorage.setItem("miko_last_local_model_v1", rawFb);
+          }
+        } catch (_) {}
         const effectiveSelectedModel = (data.selected_model && data.selected_model !== "auto") ? data.selected_model : act;
         updateGrokPresetCardUi(data.unsloth_status?.detected_models || []);
         updateCloudSlowModelWarningUi(data.unsloth_status?.detected_models || []);
@@ -8629,10 +9382,14 @@ Style & Localization Guidelines:
           data.recommended_models.forEach(rm => {
             if (!rm || !rm.ollama_tag) return;
             recommendedModelsCatalog[rm.ollama_tag] = {
+              id: rm.id || rm.ollama_tag,
               short_name: rm.short_name || rm.title || rm.ollama_tag,
               title: rm.title || rm.ollama_tag,
               langs: rm.langs || "JA ➔ RU / EN",
               size_gb: rm.size_gb || "",
+              is_vlm: Boolean(rm.is_vlm),
+              is_moe: Boolean(rm.is_moe),
+              fit_tier: rm.fit_tier || "",
               description: rm.description || ""
             };
             if (pullSel) {
@@ -8679,10 +9436,13 @@ Style & Localization Guidelines:
         if (data.selected_model && data.selected_model !== "auto" && !selectedModelAdded) {
           const fallbackOpt = document.createElement("option");
           fallbackOpt.value = data.selected_model;
-          const shortSel = String(data.selected_model).replace(/^.*?::/, "");
-          fallbackOpt.textContent = String(data.selected_model).startsWith("unsloth::")
+          const selStr = String(data.selected_model);
+          const shortSel = selStr.replace(/^.*?::/, "");
+          fallbackOpt.textContent = selStr.startsWith("unsloth::")
             ? `☁️ [Cloud API] ${shortSel}`
-            : `🦙 [Ollama] ${shortSel}`;
+            : selStr.startsWith("llamacpp::")
+              ? `⚡ [llama.cpp] ${shortSel}`
+              : `🦙 [Ollama] ${shortSel}`;
           fallbackOpt.selected = true;
           sel.appendChild(fallbackOpt);
         }
@@ -8717,6 +9477,7 @@ Style & Localization Guidelines:
           apiBannerEl.textContent = `✅ API подключён (${data.unsloth_url})! Доступно моделей: ${data.unsloth_status.detected_models.length}.`;
         }
         loadModelStorageAndStacks(false);
+        if (typeof syncHybridSplitButtonUi === "function") syncHybridSplitButtonUi();
         updateSummaryChip();
         if (data.status === "initializing" && !window._healthInitRetryScheduled) {
           window._healthInitRetryScheduled = true;
@@ -8950,18 +9711,30 @@ Style & Localization Guidelines:
         const res = await fetch("/model_storage");
         const data = await res.json();
         const olList = data.ollama_models || [];
+        const ggufList = data.gguf_models || [];
+        renderLlamaCppStatusBanner(data.llamacpp_status || null);
         const sumBar = document.getElementById("model-storage-summary-bar");
         if (sumBar) {
           sumBar.innerHTML =
-            `📊 <b>Установлено в Ollama:</b> ${olList.length} шт. (<b style="color:var(--mint);">${Number(data.total_ollama_gb) || 0} ГБ</b>) · ` +
-            `Нативные веса ONNX в <code>models/onnx/</code>: <b style="color:var(--sakura);">${Number(data.total_local_mb) || 0} МБ</b>`;
+            `📊 <b>GGUF (llama.cpp):</b> ${ggufList.length} шт. (<b style="color:#a7f3d0;">${Number(data.total_gguf_gb) || 0} ГБ</b>) · ` +
+            `<b>Ollama:</b> ${olList.length} шт. (<b style="color:var(--mint);">${Number(data.total_ollama_gb) || 0} ГБ</b>) · ` +
+            `<b>ONNX:</b> <b style="color:var(--sakura);">${Number(data.total_local_mb) || 0} МБ</b>`;
         }
 
-        // Синхронизируем выпадающий список 18+ фоллбэка (#stack-sel-fallback) с реально установленными моделями Ollama
+        // Синхронизируем выпадающий список 18+ фоллбэка (#stack-sel-fallback) с установленными GGUF и Ollama моделями
         const fbSel = document.getElementById("stack-sel-fallback");
         if (fbSel) {
           const prevFb = fbSel.value || "auto";
           const existingVals = new Set(Array.from(fbSel.options).map(o => o.value));
+          ggufList.forEach(g => {
+            const fullId = String(g.id || (g.rel_path ? `llamacpp::${g.rel_path}` : "")).trim();
+            if (!fullId || existingVals.has(fullId)) return;
+            existingVals.add(fullId);
+            const opt = document.createElement("option");
+            opt.value = fullId;
+            opt.textContent = `⚡ [llama.cpp] ${g.filename || g.rel_path} (${Number(g.size_gb) || 0} ГБ)`;
+            fbSel.insertBefore(opt, fbSel.options[1] || null);
+          });
           olList.forEach(m => {
             const rawName = String(m.name || m.id || "").trim();
             if (!rawName || rawName.toLowerCase().includes("glm-ocr")) return;
@@ -8977,25 +9750,66 @@ Style & Localization Guidelines:
           fbSel.value = prevFb;
         }
 
-        const curMainMod = (document.getElementById("sel-model")?.value || "").replace(/^.*?::/, "");
-        const curFbMod = (document.getElementById("stack-sel-fallback")?.value || "").replace(/^.*?::/, "");
+        const curMainRaw = document.getElementById("sel-model")?.value || "";
+        const curFbRaw = document.getElementById("stack-sel-fallback")?.value || "";
+        const curMainMod = curMainRaw.replace(/^.*?::/, "");
+        const curFbMod = curFbRaw.replace(/^.*?::/, "");
+        const activeLlamaRel = data.llamacpp_status?.running ? String(data.llamacpp_status?.active_model || "") : "";
+
+        const ggufBox = document.getElementById("storage-gguf-list");
+        if (ggufBox) {
+          if (ggufList.length === 0) {
+            ggufBox.innerHTML = `<div style="font-size:12px; color:var(--text-secondary); padding:9px 11px; border:1px dashed rgba(255,255,255,0.12); border-radius:10px;">В папке <code>models/gguf/</code> пока нет скачанных GGUF-файлов. Скачайте модель ниже на движок «⚡ Турбо llama.cpp» или через инспектор Hugging Face!</div>`;
+          } else {
+            ggufBox.innerHTML = ggufList.map(g => {
+              const relPath = String(g.rel_path || "").trim();
+              const fullId = String(g.id || `llamacpp::${relPath}`);
+              const isMain = curMainRaw === fullId;
+              const isFb = curFbRaw === fullId;
+              const isLoaded = activeLlamaRel && activeLlamaRel === relPath;
+              const actBadge = isMain ? `<span style="background:rgba(52,211,153,0.18); color:var(--mint); border:1px solid rgba(52,211,153,0.45); border-radius:6px; padding:1px 7px; font-size:10.5px; font-weight:700;">Основная ⭐</span>` : "";
+              const fbBadge = isFb ? `<span style="background:rgba(244,114,182,0.18); color:#f9a8d4; border:1px solid rgba(244,114,182,0.45); border-radius:6px; padding:1px 7px; font-size:10.5px; font-weight:700;">18+ Фоллбэк 🛡</span>` : "";
+              const loadedBadge = isLoaded ? `<span style="background:rgba(129,140,248,0.22); color:#c7d2fe; border:1px solid rgba(129,140,248,0.45); border-radius:6px; padding:1px 7px; font-size:10.5px; font-weight:700;">В памяти ⚡</span>` : "";
+              const shardsBadge = Number(g.shard_count) > 1 ? `<span style="font-size:10.5px; color:#cbd5e1;">(${Number(g.shard_count)} ч.)</span>` : "";
+              return (
+                `<div class="model-storage-row">` +
+                  `<div style="display:flex; flex-direction:column; gap:2px;">` +
+                    `<div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap;">` +
+                      `<span style="font-weight:700; color:var(--text-primary);">${escapeHtml(g.filename || relPath)}</span>` +
+                      `<span style="background:rgba(255,255,255,0.08); border-radius:6px; padding:1px 6px; font-size:10.5px; color:#cbd5e1;">${escapeHtml(g.quant || "GGUF")}</span>` +
+                      `<span style="color:var(--mint); font-weight:700;">${Number(g.size_gb) || 0} ГБ</span>` +
+                      `${shardsBadge}${actBadge}${fbBadge}${loadedBadge}` +
+                    `</div>` +
+                    `<div style="font-size:10.8px; color:var(--text-secondary);">${escapeHtml(g.fit_badge || "")}${g.is_moe ? ` · MoE CPU=${Number(g.recommended_n_cpu_moe) || 12}` : ""} · <code>${escapeHtml(relPath)}</code></div>` +
+                  `</div>` +
+                  `<div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">` +
+                    `<button type="button" class="romaji-copy-btn" onclick="setQuickDefaultTranslationModel('${escapeJsAttr(fullId)}')" title="Назначить основной моделью на турбо-движке llama.cpp">⭐ Основная</button>` +
+                    `<button type="button" class="romaji-copy-btn" onclick="setQuickFallbackOllamaModel('${escapeJsAttr(fullId)}')" title="Назначить на 18+ фоллбэк через llama.cpp">🛡 18+ фоллбэк</button>` +
+                    `<button type="button" class="romaji-copy-btn" onclick="importGgufToOllama('${escapeJsAttr(relPath)}')" title="Импортировать этот GGUF в Ollama с правильным Modelfile">🦙 В Ollama</button>` +
+                    `<button type="button" class="btn-danger-mini" onclick="deleteModelFromStudio('${escapeJsAttr(relPath)}', 'gguf', '${escapeJsAttr(g.filename || relPath)}')">🗑 Удалить</button>` +
+                  `</div>` +
+                `</div>`
+              );
+            }).join("");
+          }
+        }
 
         const olBox = document.getElementById("storage-ollama-list");
         if (olBox) {
           const missPref = (data.configured_fallback_model && data.fallback_installed === false)
             ? `<div style="font-size:11.8px; color:#fde68a; background:rgba(251,191,36,0.12); border:1px solid rgba(251,191,36,0.38); border-radius:10px; padding:8px 11px; display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">` +
-                `<span>⚠️ Модель из пресета <b>${escapeHtml(data.configured_fallback_model)}</b> не установлена в Ollama — при цензуре облака используется авто-резерв.</span>` +
+                `<span>⚠️ Модель из пресета <b>${escapeHtml(data.configured_fallback_model)}</b> не установлена — при цензуре облака используется авто-резерв.</span>` +
                 `<button type="button" class="pill-btn" onclick="pullSpecificOllamaModel('${escapeJsAttr(data.configured_fallback_model)}')">📥 Скачать</button>` +
               `</div>`
             : "";
           if (olList.length === 0) {
-            olBox.innerHTML = missPref + `<div style="font-size:12px; color:var(--text-secondary); padding:10px; border:1px dashed rgba(255,255,255,0.12); border-radius:10px;">В локальном Ollama сейчас нет скачанных моделей. Выберите модель в блоке ниже и нажмите «Скачать»!</div>`;
+            olBox.innerHTML = missPref + `<div style="font-size:12px; color:var(--text-secondary); padding:10px; border:1px dashed rgba(255,255,255,0.12); border-radius:10px;">В локальном Ollama сейчас нет скачанных моделей.</div>`;
           } else {
             olBox.innerHTML = missPref + olList.map(m => {
               const rawName = String(m.name || m.id || "").trim();
               const fullId = rawName.startsWith("ollama::") ? rawName : `ollama::${rawName}`;
-              const isMain = curMainMod && curMainMod === rawName;
-              const isFb = curFbMod && curFbMod === rawName;
+              const isMain = curMainRaw === fullId || (!curMainRaw.startsWith("llamacpp::") && curMainMod && curMainMod === rawName);
+              const isFb = curFbRaw === fullId || (!curFbRaw.startsWith("llamacpp::") && curFbMod && curFbMod === rawName);
               const actBadge = isMain ? `<span style="background:rgba(52,211,153,0.18); color:var(--mint); border:1px solid rgba(52,211,153,0.45); border-radius:6px; padding:1px 7px; font-size:10.5px; font-weight:700;">Основная ⭐</span>` : "";
               const fbBadge = isFb ? `<span style="background:rgba(244,114,182,0.18); color:#f9a8d4; border:1px solid rgba(244,114,182,0.45); border-radius:6px; padding:1px 7px; font-size:10.5px; font-weight:700;">18+ Фоллбэк 🛡</span>` : "";
               return (
@@ -9036,13 +9850,14 @@ Style & Localization Guidelines:
         }
 
         if (showSay) {
-          sayMiko("Список установленных локальных моделей и ONNX-движков обновлён! 🦙✨");
+          sayMiko("Список установленных локальных моделей (llama.cpp, Ollama и ONNX) обновлён! ⚡🦙✨");
         }
       } catch (e) {}
     }
 
     async function setQuickFallbackOllamaModel(modelId) {
-      const fullId = String(modelId || "").startsWith("ollama::") ? String(modelId) : `ollama::${modelId}`;
+      const s = String(modelId || "");
+      const fullId = s.includes("::") ? s : `ollama::${s}`;
       const fbSel = document.getElementById("stack-sel-fallback");
       if (fbSel) {
         if (!Array.from(fbSel.options).some(o => o.value === fullId)) {
@@ -9109,7 +9924,7 @@ Style & Localization Guidelines:
       const mod = document.getElementById("sel-model").value;
       updateDeepSeekPresetCards(mod, document.getElementById("inp-unsloth-url")?.value || "");
       renderCloudModelsPreview(window._lastUnslothStatus, null);
-      updateCloudSlowModelWarningUi();
+      syncCloudOnlyUiState();
       // БЛОК 5: Если открыто модальное окно настроек, не сохраняем config.json дважды (при выборе в select и затем при нажатии «Сохранить настройки»)
       const modalOpen = document.getElementById("settings-modal")?.classList.contains("open");
       if (modalOpen) {
@@ -9135,8 +9950,12 @@ Style & Localization Guidelines:
       const uUrl = document.getElementById("inp-unsloth-url").value.trim();
       const apiKey = document.getElementById("inp-api-key").value.trim();
       if (customMod && !customMod.includes("::")) {
-        const isRemote = !uUrl.includes("127.0.0.1") && !uUrl.includes("localhost");
-        customMod = (isRemote || apiKey || window._serverHasApiKey) ? `unsloth::${customMod}` : `ollama::${customMod}`;
+        if (customMod.toLowerCase().endsWith(".gguf")) {
+          customMod = `llamacpp::${customMod}`;
+        } else {
+          const isRemote = !uUrl.includes("127.0.0.1") && !uUrl.includes("localhost");
+          customMod = (isRemote || apiKey || window._serverHasApiKey) ? `unsloth::${customMod}` : `ollama::${customMod}`;
+        }
       }
       const mod = customMod || document.getElementById("sel-model").value;
       const banner = document.getElementById("api-status-banner");
@@ -9246,11 +10065,17 @@ Style & Localization Guidelines:
         const apiKey = document.getElementById("inp-api-key").value.trim();
 
         if (customMod && !customMod.includes("::")) {
-          const isRemote = !uUrl.includes("127.0.0.1") && !uUrl.includes("localhost");
-          customMod = (isRemote || apiKey || window._serverHasApiKey) ? `unsloth::${customMod}` : `ollama::${customMod}`;
+          if (customMod.toLowerCase().endsWith(".gguf")) {
+            customMod = `llamacpp::${customMod}`;
+          } else {
+            const isRemote = !uUrl.includes("127.0.0.1") && !uUrl.includes("localhost");
+            customMod = (isRemote || apiKey || window._serverHasApiKey) ? `unsloth::${customMod}` : `ollama::${customMod}`;
+          }
         }
         const mod = customMod || document.getElementById("sel-model").value;
         const fallbackMod = document.getElementById("stack-sel-fallback")?.value || "auto";
+        const localNumCtxVal = parseInt(document.getElementById("sel-local-num-ctx")?.value || "4096", 10) || 4096;
+        const llamaMoeVal = Math.max(0, Math.min(64, parseInt(document.getElementById("inp-llamacpp-n-cpu-moe")?.value || "0", 10) || 0));
 
         const autoSaveWeb = document.getElementById("chk-autosave-web").checked;
         const webSaveDir = document.getElementById("inp-web-save-dir").value.trim();
@@ -9275,6 +10100,8 @@ Style & Localization Guidelines:
         const reqBody = {
           selected_model: mod,
           local_fallback_model_multilang: fallbackMod,
+          local_num_ctx: localNumCtxVal,
+          llamacpp_n_cpu_moe: llamaMoeVal,
           translation_profile: translationProfile,
           pipeline_mode: pipelineMode,
           ...(uUrl ? { unsloth_url: uUrl } : {}),
@@ -9304,6 +10131,7 @@ Style & Localization Guidelines:
           chapter_prepass: Boolean(document.getElementById("chk-chapter-prepass")?.checked ?? true),
           qa_linter_mode: document.getElementById("sel-qa-linter-mode")?.value || "fix_and_retry",
           lookahead_lines: Math.max(0, Math.min(8, parseInt(document.getElementById("inp-lookahead-lines")?.value ?? "4", 10) || 0)),
+          preflight_nsfw_split: Boolean(document.getElementById("chk-preflight-nsfw-split")?.checked ?? true),
           cloud_only_no_local_fallback: Boolean(document.getElementById("chk-cloud-only-no-local-fallback")?.checked),
           ui_settings: uiSettings
         };
@@ -17897,8 +18725,11 @@ Style & Localization Guidelines:
           <span id="rs-key-status" style="font-size:11.5px; color:#94a3b8;"></span>
         </div>
         <div style="display:flex; gap:8px; align-items:center; justify-content:space-between; flex-wrap:wrap;">
-          <span style="color:#94a3b8; font-size:11.5px;">Или бесплатный локальный ИИ без цензуры через Ollama:</span>
-          <button type="button" class="pmode-btn" id="rs-btn-ollama" onclick="installOllamaOneClick()">🦙 Установить / запустить Ollama</button>
+          <span style="color:#94a3b8; font-size:11.5px;">Или бесплатный локальный ИИ без цензуры:</span>
+          <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+            <button type="button" class="pmode-btn" id="rs-btn-llamacpp" onclick="installLlamaCppFromSetupModal()">⚡ Установить турбо llama.cpp (CUDA)</button>
+            <button type="button" class="pmode-btn" id="rs-btn-ollama" onclick="installOllamaOneClick()">🦙 Установить / запустить Ollama</button>
+          </div>
         </div>
       </div>
 
@@ -18022,6 +18853,10 @@ Style & Localization Guidelines:
       const olBtn = document.getElementById("rs-btn-ollama");
       if (olBtn && st.ollama_cli_installed) {
         olBtn.textContent = "✓ Ollama установлена (запустить)";
+      }
+      const lcBtn = document.getElementById("rs-btn-llamacpp");
+      if (lcBtn && st.llamacpp_installed) {
+        lcBtn.textContent = "✓ llama.cpp (CUDA) установлен";
       }
 
       const prog = st.progress || {};
@@ -18154,6 +18989,12 @@ Style & Localization Guidelines:
         await fetch("/setup/install_ollama", { method: "POST" });
         setTimeout(() => refreshRustSetupStatus(false), 3000);
       } catch (e) {}
+    }
+
+    async function installLlamaCppFromSetupModal() {
+      if (typeof installLlamaCppOneClick === "function") {
+        await installLlamaCppOneClick(true);
+      }
     }
   </script>
 </body>

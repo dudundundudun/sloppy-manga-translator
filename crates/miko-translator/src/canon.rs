@@ -512,6 +512,34 @@ pub fn match_canon<'a>(db: &'a CanonDb, src_texts: &[String]) -> Vec<&'a CanonEn
     hits
 }
 
+fn explicit_multilang_nsfw_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:セックス|中出し|中出|勃起|射精|潮吹|輪姦|痴女|クリトリス|愛撫|巨乳|爆乳|揉み|舐め|オッパイ|乳首|アヘ|陰唇|膣|愛液|精子|ボッキ|ザーメン|イラマ|ぶっかけ|パイパン|近親相姦|ドピュ|ジュポ|グチュ|ビクビク|보지|자지|섹스|젖꼭지|사정|자위|강간|성교|음경|질내|오나니|클리토리스|애무|삽입|做爱|肉棒|阴蒂|高潮|射精|口交|肛交|自慰|强奸|淫荡|骚货|乳头|精液)",
+        )
+        .expect("valid multilingual explicit nsfw regex")
+    })
+}
+
+/// Определяет, содержит ли реплика явную 18+ лексику (анатомия, акты, эро-дескрипторы),
+/// чтобы в раздельном режиме направлять её сразу локальной модели без цензуры.
+pub fn is_explicit_nsfw_line(db: &CanonDb, line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if db.entries.iter().any(|e| {
+        matches!(
+            e.category,
+            CanonCategory::Anatomy | CanonCategory::Act | CanonCategory::Descriptor
+        ) && e.matches_jp(trimmed)
+    }) {
+        return true;
+    }
+    explicit_multilang_nsfw_regex().is_match(trimmed)
+}
+
 /// Строит компактный блок `ADULT MANGA CANON` только из реально встретившихся в пачке терминов (`<= max_entries`).
 pub fn build_canon_prompt_block(hits: &[&CanonEntry], max_entries: usize) -> String {
     if hits.is_empty() || max_entries == 0 {

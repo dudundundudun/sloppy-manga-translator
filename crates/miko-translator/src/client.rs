@@ -1,4 +1,6 @@
-use crate::canon::{builtin_canon_en, match_pure_moan_en, merge_overrides};
+use crate::canon::{builtin_canon_en, is_explicit_nsfw_line, match_pure_moan_en, merge_overrides};
+use crate::llamacpp::LlamaCppManager;
+use crate::local_models::inference_profile_for_model;
 use crate::prompts::{
     build_translation_prompts_with_config, compute_translation_cache_key_with_prompts,
     detect_source_language, is_refusal_response, kana_to_romaji,
@@ -10,6 +12,9 @@ use miko_core::{CanonOverride, GlossaryEntry, StudioDb, TextBlock};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
@@ -25,10 +30,10 @@ pub enum TranslatorError {
     UnavailableOrRefused,
 }
 
-/// Отделяет внутренний префикс провайдера (`unsloth::`, `cloud::`, `openai::`, `ollama::`) от имени модели.
+/// Отделяет внутренний префикс провайдера (`unsloth::`, `cloud::`, `openai::`, `ollama::`, `llamacpp::`) от имени модели.
 pub fn strip_model_prefix(raw: &str) -> (Option<&str>, &str) {
     let trimmed = raw.trim();
-    for pref in ["unsloth", "cloud", "openai", "ollama"] {
+    for pref in ["unsloth", "cloud", "openai", "ollama", "llamacpp"] {
         if let Some(rest) = trimmed.strip_prefix(pref) {
             if let Some(bare) = rest.strip_prefix("::") {
                 return (Some(pref), bare.trim());
@@ -60,6 +65,9 @@ pub struct TranslateBatchRequest {
     pub qa_linter_mode: QaMode,
     pub canon_overrides: Vec<CanonOverride>,
     pub force_local_nsfw_bypass: bool,
+    pub split_nsfw_phrases_to_local: bool,
+    pub local_num_ctx: u32,
+    pub llamacpp_n_cpu_moe: u32,
 }
 
 impl Default for TranslateBatchRequest {
@@ -85,6 +93,9 @@ impl Default for TranslateBatchRequest {
             qa_linter_mode: QaMode::FixAndRetry,
             canon_overrides: Vec::new(),
             force_local_nsfw_bypass: false,
+            split_nsfw_phrases_to_local: false,
+            local_num_ctx: 0,
+            llamacpp_n_cpu_moe: 0,
         }
     }
 }
@@ -121,15 +132,91 @@ pub struct TranslateBatchResult {
     pub fallback_warning: Option<String>,
 }
 
-/// Нативный async HTTP-переводчик манги (OpenAI-compatible Cloud + Local Ollama + SQLite WAL).
+/// Нативный async HTTP-переводчик манги (OpenAI-compatible Cloud + Local Ollama + llama.cpp + SQLite WAL).
 pub struct RustTranslator {
     http_cloud: reqwest::Client,
     http_local: reqwest::Client,
     ollama_base_url: String,
+    llamacpp: Arc<LlamaCppManager>,
     cloud_breaker: EndpointCircuitBreaker,
     ollama_breaker: EndpointCircuitBreaker,
+    llamacpp_breaker: EndpointCircuitBreaker,
     /// Если облако цензурит 2 батча подряд в 18+ сцене — на 3 минуты сразу идём в локальную модель без потери 15с на запрос.
     censorship_breaker: EndpointCircuitBreaker,
+    default_local_num_ctx: AtomicU32,
+    default_llamacpp_n_cpu_moe: AtomicU32,
+}
+
+#[derive(Debug, Clone)]
+enum LocalTarget {
+    Ollama(String),
+    LlamaCpp(String),
+}
+
+struct UniqueBatchItem {
+    src: String,
+    budget: Option<usize>,
+    block_indices: Vec<usize>,
+    is_nsfw: bool,
+    translated: Option<(String, String)>,
+}
+
+struct ChunkRunConfig<'a> {
+    t_lang: &'a str,
+    cloud_model: &'a str,
+    allow_local: bool,
+    is_explicit_ollama: bool,
+    is_explicit_llamacpp: bool,
+    req_bare: &'a str,
+    req: &'a TranslateBatchRequest,
+    prompt_cfg: &'a PromptConfig,
+    fb_prompt_cfg: &'a PromptConfig,
+    canon_db: &'a crate::canon::CanonDb,
+    eff_ctx_u32: u32,
+    eff_n_moe: u32,
+}
+
+struct ChunkRunCounters<'a> {
+    active_model: &'a mut String,
+    api_calls: &'a mut usize,
+    censored_fallback: &'a mut bool,
+    qa_issues: &'a mut Vec<(usize, QaIssue)>,
+    qa_fixed: &'a mut usize,
+    qa_retried: &'a mut usize,
+    fallback_warning: &'a mut Option<String>,
+    local_target_resolved: &'a mut Option<Option<LocalTarget>>,
+    cloud_used_any: &'a mut bool,
+    local_used_any: &'a mut Option<String>,
+}
+
+fn build_context_window(
+    base_ctx: &[String],
+    unique_items: &[UniqueBatchItem],
+    before_exclusive: usize,
+) -> Vec<String> {
+    let mut ctx = base_ctx.to_vec();
+    for item in &unique_items[..before_exclusive.min(unique_items.len())] {
+        if let Some((ref tr, _)) = item.translated {
+            let fixed = restore_source_ellipses(&item.src, tr);
+            if !fixed.trim().is_empty() {
+                ctx.push(format!("{} => {}", item.src, fixed));
+            }
+        }
+    }
+    if ctx.len() > 12 {
+        let d = ctx.len() - 12;
+        ctx.drain(0..d);
+    }
+    ctx
+}
+
+impl LocalTarget {
+    fn active_label(&self) -> String {
+        match self {
+            Self::Ollama(m) => m.clone(),
+            Self::LlamaCpp(r) => format!("llamacpp::{r}"),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -144,6 +231,10 @@ struct OllamaTagItem {
 
 impl RustTranslator {
     pub fn new(ollama_base_url: Option<String>) -> Self {
+        Self::with_base_dir(ollama_base_url, None)
+    }
+
+    pub fn with_base_dir(ollama_base_url: Option<String>, base_dir: Option<PathBuf>) -> Self {
         let base = ollama_base_url
             .unwrap_or_else(|| "http://127.0.0.1:11434".to_string())
             .trim_end_matches('/')
@@ -159,7 +250,7 @@ impl RustTranslator {
 
         let http_local = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(180))
+            .timeout(Duration::from_secs(240))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -167,9 +258,50 @@ impl RustTranslator {
             http_cloud,
             http_local,
             ollama_base_url: base,
+            llamacpp: Arc::new(LlamaCppManager::new(base_dir)),
             cloud_breaker: EndpointCircuitBreaker::new(2, Duration::from_secs(90)),
             ollama_breaker: EndpointCircuitBreaker::new(3, Duration::from_secs(30)),
+            llamacpp_breaker: EndpointCircuitBreaker::new(3, Duration::from_secs(30)),
             censorship_breaker: EndpointCircuitBreaker::new(2, Duration::from_secs(180)),
+            default_local_num_ctx: AtomicU32::new(4096),
+            default_llamacpp_n_cpu_moe: AtomicU32::new(0),
+        }
+    }
+
+    pub fn llamacpp(&self) -> &Arc<LlamaCppManager> {
+        &self.llamacpp
+    }
+
+    pub async fn stop_llamacpp_server(&self) -> bool {
+        self.llamacpp.stop().await
+    }
+
+    /// Обновляет дефолтные параметры локального контекста и MoE-оффлоада из настроек студии.
+    pub fn set_local_runtime_options(&self, num_ctx: u32, n_cpu_moe: u32) {
+        let safe_ctx = if num_ctx == 0 {
+            4096
+        } else {
+            num_ctx.clamp(1024, 32768)
+        };
+        self.default_local_num_ctx
+            .store(safe_ctx, Ordering::Relaxed);
+        self.default_llamacpp_n_cpu_moe
+            .store(n_cpu_moe.clamp(0, 128), Ordering::Relaxed);
+    }
+
+    pub fn effective_local_num_ctx(&self, req_override: u32) -> u32 {
+        if req_override >= 1024 {
+            req_override.clamp(1024, 32768)
+        } else {
+            self.default_local_num_ctx.load(Ordering::Relaxed)
+        }
+    }
+
+    pub fn effective_llamacpp_n_cpu_moe(&self, req_override: u32) -> u32 {
+        if req_override > 0 {
+            req_override.clamp(1, 128)
+        } else {
+            self.default_llamacpp_n_cpu_moe.load(Ordering::Relaxed)
         }
     }
 
@@ -283,7 +415,9 @@ impl RustTranslator {
         model: &str,
         sys_prompt: &str,
         user_prompt: &str,
+        num_ctx_override: Option<u32>,
     ) -> Result<String, TranslatorError> {
+        let prof = inference_profile_for_model(model, num_ctx_override);
         let endpoint = format!("{}/api/chat", self.ollama_base_url);
         let body = json!({
             "model": model,
@@ -291,8 +425,10 @@ impl RustTranslator {
             "think": false,
             "format": "json",
             "options": {
-                "temperature": 0.25,
-                "num_ctx": 8192,
+                "temperature": prof.temperature,
+                "top_p": prof.top_p,
+                "repeat_penalty": prof.repeat_penalty,
+                "num_ctx": prof.default_num_ctx,
                 "num_predict": 2560
             },
             "messages": [
@@ -308,6 +444,224 @@ impl RustTranslator {
         }
         let val: Value = resp.json().await?;
         Ok(val["message"]["content"].as_str().unwrap_or("").to_string())
+    }
+
+    async fn call_llamacpp_chat(
+        &self,
+        model_ref: &str,
+        sys_prompt: &str,
+        user_prompt: &str,
+        num_ctx: u32,
+        n_cpu_moe: u32,
+    ) -> Result<String, TranslatorError> {
+        let base_url = self
+            .llamacpp
+            .ensure_running(model_ref, num_ctx, n_cpu_moe)
+            .await
+            .map_err(|body| TranslatorError::ApiStatus { status: 503, body })?;
+        let prof = inference_profile_for_model(model_ref, Some(num_ctx));
+        let endpoint = format!("{base_url}/v1/chat/completions");
+
+        for use_strict_json in [true, false] {
+            let mut body = json!({
+                "model": "local-gguf",
+                "temperature": prof.temperature,
+                "top_p": prof.top_p,
+                "repeat_penalty": prof.repeat_penalty,
+                "max_tokens": 2560,
+                "messages": [
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": user_prompt}
+                ]
+            });
+            if use_strict_json {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert(
+                        "response_format".into(),
+                        json!({"type": "json_object"}),
+                    );
+                    obj.insert("reasoning_effort".into(), json!("none"));
+                    obj.insert(
+                        "chat_template_kwargs".into(),
+                        json!({"enable_thinking": false}),
+                    );
+                }
+            }
+            let resp = self.http_local.post(&endpoint).json(&body).send().await?;
+            let status = resp.status().as_u16();
+            if resp.status().is_success() {
+                let val: Value = resp.json().await?;
+                return Ok(val["choices"][0]["message"]["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string());
+            }
+            let txt = resp.text().await.unwrap_or_default();
+            if use_strict_json && matches!(status, 400 | 422) {
+                continue;
+            }
+            return Err(TranslatorError::ApiStatus { status, body: txt });
+        }
+
+        Err(TranslatorError::UnavailableOrRefused)
+    }
+
+    async fn call_local_target(
+        &self,
+        target: &LocalTarget,
+        sys_prompt: &str,
+        user_prompt: &str,
+        num_ctx: u32,
+        n_cpu_moe: u32,
+    ) -> Result<String, TranslatorError> {
+        match target {
+            LocalTarget::Ollama(m) => {
+                self.call_ollama_chat(m, sys_prompt, user_prompt, Some(num_ctx))
+                    .await
+            }
+            LocalTarget::LlamaCpp(r) => {
+                self.call_llamacpp_chat(r, sys_prompt, user_prompt, num_ctx, n_cpu_moe)
+                    .await
+            }
+        }
+    }
+
+    fn is_local_target_breaker_open(&self, target: &LocalTarget) -> bool {
+        match target {
+            LocalTarget::Ollama(_) => self.ollama_breaker.is_open(),
+            LocalTarget::LlamaCpp(_) => self.llamacpp_breaker.is_open(),
+        }
+    }
+
+    fn record_local_target_result(&self, target: &LocalTarget, ok: bool) {
+        let br = match target {
+            LocalTarget::Ollama(_) => &self.ollama_breaker,
+            LocalTarget::LlamaCpp(_) => &self.llamacpp_breaker,
+        };
+        if ok {
+            br.record_success();
+        } else {
+            br.record_failure();
+        }
+    }
+
+    async fn resolve_local_target(
+        &self,
+        is_explicit_ollama: bool,
+        is_explicit_llamacpp: bool,
+        req_bare: &str,
+        fallback_model: &str,
+    ) -> (Option<LocalTarget>, Option<String>) {
+        if is_explicit_llamacpp && !req_bare.is_empty() {
+            return (Some(LocalTarget::LlamaCpp(req_bare.to_string())), None);
+        }
+        if is_explicit_ollama && !req_bare.is_empty() {
+            let _ = self.ensure_ollama_models().await;
+            return (Some(LocalTarget::Ollama(req_bare.to_string())), None);
+        }
+
+        let (fb_prefix, fb_bare) = strip_model_prefix(fallback_model);
+        let has_explicit_pref = !fb_bare.is_empty() && !fb_bare.eq_ignore_ascii_case("auto");
+
+        if matches!(fb_prefix, Some("llamacpp")) && has_explicit_pref {
+            if self.llamacpp.is_installed() && self.llamacpp.resolve_gguf_path(fb_bare).is_ok() {
+                return (Some(LocalTarget::LlamaCpp(fb_bare.to_string())), None);
+            }
+        }
+
+        let tags = self.ensure_ollama_models().await;
+        if has_explicit_pref && !matches!(fb_prefix, Some("llamacpp")) {
+            if let Some(exact) = tags.iter().find(|t| t.eq_ignore_ascii_case(fb_bare)) {
+                return (Some(LocalTarget::Ollama(exact.clone())), None);
+            }
+            let short_pref = fb_bare.split('/').next_back().unwrap_or(fb_bare);
+            if !short_pref.is_empty() {
+                if let Some(hit) = tags.iter().find(|t| {
+                    t.to_ascii_lowercase()
+                        .contains(&short_pref.to_ascii_lowercase())
+                }) {
+                    return (Some(LocalTarget::Ollama(hit.clone())), None);
+                }
+            }
+        }
+
+        let ggufs = if self.llamacpp.is_installed() {
+            self.llamacpp.list_local_gguf_models()
+        } else {
+            Vec::new()
+        };
+
+        const PRIORITY_KEYWORDS: &[&str] = &[
+            "gemma4-31b",
+            "gemma-4-31b",
+            "gemma4-26b",
+            "gemma-4-26b",
+            "qwen3.8",
+            "heretic",
+            "abliterated",
+            "uncensored",
+            "gemma4",
+            "gemma-4",
+            "qwen3.6",
+            "shisa-v2.1",
+            "shisa",
+            "translategemma",
+            "gemma3",
+            "qwen3.5",
+            "qwen3",
+            "sugoi",
+            "aya",
+        ];
+
+        let mut best_target: Option<(usize, LocalTarget)> = None;
+        for (rank, kw) in PRIORITY_KEYWORDS.iter().enumerate() {
+            if let Some(hit) = tags.iter().find(|t| {
+                let low = t.to_ascii_lowercase();
+                low.contains(kw) && !low.contains("-vl") && !low.contains("glm-ocr")
+            }) {
+                best_target = Some((rank, LocalTarget::Ollama(hit.clone())));
+                break;
+            }
+        }
+        for (rank, kw) in PRIORITY_KEYWORDS.iter().enumerate() {
+            if best_target.as_ref().is_some_and(|(r, _)| *r <= rank) {
+                break;
+            }
+            if let Some(g) = ggufs
+                .iter()
+                .find(|g| g.rel_path.to_ascii_lowercase().contains(kw))
+            {
+                best_target = Some((rank, LocalTarget::LlamaCpp(g.rel_path.clone())));
+                break;
+            }
+        }
+
+        let chosen = best_target.map(|(_, t)| t).or_else(|| {
+            tags.iter()
+                .find(|t| {
+                    let low = t.to_ascii_lowercase();
+                    !low.contains("-vl") && !low.contains("glm-ocr")
+                })
+                .or_else(|| tags.first())
+                .cloned()
+                .map(LocalTarget::Ollama)
+                .or_else(|| ggufs.first().map(|g| LocalTarget::LlamaCpp(g.rel_path.clone())))
+        });
+
+        let warn_msg = if has_explicit_pref {
+            chosen.as_ref().map(|actual| {
+                let msg = format!(
+                    "Модель {} из пресета не установлена → используется {}",
+                    fb_bare,
+                    actual.active_label()
+                );
+                tracing::warn!("{}", msg);
+                msg
+            })
+        } else {
+            None
+        };
+        (chosen, warn_msg)
     }
 
     /// Проверяет локальную Ollama и при необходимости автоматически поднимает `ollama serve` в фоне.
@@ -331,6 +685,7 @@ impl RustTranslator {
 
         let mut cmd = std::process::Command::new("ollama");
         cmd.arg("serve")
+            .env("LLAMA_ARG_CTX_CHECKPOINTS", "0")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
@@ -354,80 +709,14 @@ impl RustTranslator {
 
     fn resolve_cloud_model(requested: &str) -> &str {
         let (prefix, bare) = strip_model_prefix(requested);
-        if matches!(prefix, Some("ollama")) || bare.is_empty() || bare.eq_ignore_ascii_case("auto")
+        if matches!(prefix, Some("ollama") | Some("llamacpp"))
+            || bare.is_empty()
+            || bare.eq_ignore_ascii_case("auto")
         {
             "deepseek-v4-flash"
         } else {
             bare
         }
-    }
-
-    fn pick_best_ollama_tag_with_warn(
-        tags: &[String],
-        preferred_fallback: &str,
-    ) -> (Option<String>, Option<String>) {
-        let (_, pref_bare) = strip_model_prefix(preferred_fallback);
-        let has_explicit_pref = !pref_bare.is_empty() && !pref_bare.eq_ignore_ascii_case("auto");
-        if has_explicit_pref {
-            if let Some(exact) = tags.iter().find(|t| t.eq_ignore_ascii_case(pref_bare)) {
-                return (Some(exact.clone()), None);
-            }
-            let short_pref = pref_bare.split('/').next_back().unwrap_or(pref_bare);
-            if !short_pref.is_empty() {
-                if let Some(hit) = tags.iter().find(|t| {
-                    t.to_ascii_lowercase()
-                        .contains(&short_pref.to_ascii_lowercase())
-                }) {
-                    return (Some(hit.clone()), None);
-                }
-            }
-        }
-        let mut chosen: Option<String> = None;
-        for pref in [
-            "abliterated",
-            "uncensored",
-            "heretic",
-            "shisa",
-            "gemma4",
-            "translategemma",
-            "gemma3",
-            "qwen3.5",
-            "qwen3.6",
-            "qwen3",
-            "sugoi",
-            "aya",
-        ] {
-            if let Some(hit) = tags.iter().find(|t| {
-                let low = t.to_ascii_lowercase();
-                low.contains(pref) && !low.contains("-vl") && !low.contains("glm-ocr")
-            }) {
-                chosen = Some(hit.clone());
-                break;
-            }
-        }
-        if chosen.is_none() {
-            chosen = tags
-                .iter()
-                .find(|t| {
-                    let low = t.to_ascii_lowercase();
-                    !low.contains("-vl") && !low.contains("glm-ocr")
-                })
-                .or_else(|| tags.first())
-                .cloned();
-        }
-        let warn_msg = if has_explicit_pref {
-            if let Some(ref actual) = chosen {
-                let msg =
-                    format!("Модель {pref_bare} из пресета не установлена → используется {actual}");
-                tracing::warn!("{}", msg);
-                Some(msg)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        (chosen, warn_msg)
     }
 
     fn is_pure_kana_ascii(text: &str) -> bool {
@@ -442,14 +731,14 @@ impl RustTranslator {
     /// Переводит список блоков с детекцией языка, SQLite-кэшем, батчингом и Cloud->Ollama фоллбэком.
     pub async fn translate_blocks(
         &self,
-        req: TranslateBatchRequest,
+        mut req: TranslateBatchRequest,
         db: Option<&StudioDb>,
     ) -> Result<TranslateBatchResult, TranslatorError> {
         let t0 = Instant::now();
         let prompt_cfg = req.prompt_config();
         let mut fb_prompt_cfg = prompt_cfg.clone();
         fb_prompt_cfg.anti_censorship = true;
-        let mut blocks = req.blocks;
+        let mut blocks = std::mem::take(&mut req.blocks);
         let t_lang = req.target_lang.trim().to_ascii_lowercase();
         let all_texts: Vec<String> = blocks
             .iter()
@@ -458,9 +747,12 @@ impl RustTranslator {
             .collect();
         let detected_lang = detect_source_language(&all_texts).to_string();
 
+        let eff_num_ctx = Some(self.effective_local_num_ctx(req.local_num_ctx));
         let (req_prefix, req_bare) = strip_model_prefix(&req.model);
         let is_explicit_ollama = matches!(req_prefix, Some("ollama"));
-        let has_cloud = !is_explicit_ollama
+        let is_explicit_llamacpp = matches!(req_prefix, Some("llamacpp"));
+        let is_explicit_local = is_explicit_ollama || is_explicit_llamacpp;
+        let has_cloud = !is_explicit_local
             && !req.cloud_url.trim().is_empty()
             && !self.cloud_breaker.is_open();
         let cloud_model = Self::resolve_cloud_model(&req.model).to_string();
@@ -472,7 +764,7 @@ impl RustTranslator {
         {
             req_bare.to_string()
         } else {
-            "sugoi-14b-ultra".to_string()
+            "gemma4-26b-a4b-heretic-ara:Q6_K".to_string()
         };
 
         let mut cache_hits = 0usize;
@@ -574,11 +866,6 @@ impl RustTranslator {
         if !missing_indices.is_empty() {
             // Внутрипачковая дедупликация одинаковых фраз (например, на CG-вариациях одной сцены):
             // отправляем в LLM только уникальные реплики с минимальным бюджетом символов и раздаём ответ всем дублям.
-            struct UniqueBatchItem {
-                src: String,
-                budget: Option<usize>,
-                block_indices: Vec<usize>,
-            }
             let mut unique_items: Vec<UniqueBatchItem> = Vec::new();
             let mut unique_pos: HashMap<String, usize> = HashMap::new();
             for &b_idx in &missing_indices {
@@ -600,642 +887,230 @@ impl RustTranslator {
                             .map_or(blk_budget, |prev| prev.min(blk_budget)),
                     );
                 } else {
+                    let is_nsfw = is_explicit_nsfw_line(canon_db, &src);
                     unique_pos.insert(src.clone(), unique_items.len());
                     unique_items.push(UniqueBatchItem {
                         src,
                         budget: Some(blk_budget),
                         block_indices: vec![b_idx],
+                        is_nsfw,
+                        translated: None,
                     });
                 }
             }
 
-            let mut rolling_ctx = req.context_lines.clone();
-            let chunk_size = 30usize;
-            let total_chunks = unique_items.len().div_ceil(chunk_size).max(1);
-            for (chunk_idx, chunk) in unique_items.chunks(chunk_size).enumerate() {
-                let mut items = Vec::with_capacity(chunk.len());
-                let mut expected_keys = Vec::with_capacity(chunk.len());
-                for (pos, u_item) in chunk.iter().enumerate() {
-                    let k = pos.to_string();
-                    expected_keys.push(k.clone());
-                    items.push((k, u_item.src.clone(), u_item.budget));
-                }
+            let allow_local = is_explicit_local || !req.cloud_only_no_local_fallback;
+            let eff_ctx_u32 = self.effective_local_num_ctx(req.local_num_ctx);
+            let eff_n_moe = self.effective_llamacpp_n_cpu_moe(req.llamacpp_n_cpu_moe);
+            let phrase_split_active =
+                has_cloud && allow_local && req.split_nsfw_phrases_to_local && !req.force_local_nsfw_bypass;
 
-                let (sys_p, user_p) = build_translation_prompts_with_config(
-                    &t_lang,
-                    &items,
-                    &req.glossary,
-                    &rolling_ctx,
-                    &prompt_cfg,
-                );
+            let mut local_target_resolved: Option<Option<LocalTarget>> = None;
+            let mut cloud_used_any = false;
+            let mut local_used_any: Option<String> = None;
 
-                let allow_local = is_explicit_ollama || !req.cloud_only_no_local_fallback;
-                let bypass_censored_cloud = allow_local
-                    && (self.censorship_breaker.is_open() || req.force_local_nsfw_bypass);
-                if bypass_censored_cloud {
-                    censored_fallback = true;
-                }
+            let run_cfg = ChunkRunConfig {
+                t_lang: &t_lang,
+                cloud_model: &cloud_model,
+                allow_local,
+                is_explicit_ollama,
+                is_explicit_llamacpp,
+                req_bare,
+                req: &req,
+                prompt_cfg: &prompt_cfg,
+                fb_prompt_cfg: &fb_prompt_cfg,
+                canon_db,
+                eff_ctx_u32,
+                eff_n_moe,
+            };
 
-                let mut parsed_map: HashMap<String, (String, String)> = HashMap::new();
-                let mut cloud_got_some = false;
-                let mut cloud_censored_chunk = false;
-                if has_cloud && !self.cloud_breaker.is_open() && !bypass_censored_cloud {
-                    api_calls += 1;
-                    match self
-                        .call_cloud_openai(
-                            &req.cloud_url,
-                            &req.cloud_api_key,
-                            &cloud_model,
-                            &sys_p,
-                            &user_p,
-                            !allow_local,
+            if phrase_split_active {
+                let normal_idxs: Vec<usize> = unique_items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, it)| !it.is_nsfw)
+                    .map(|(i, _)| i)
+                    .collect();
+
+                if !normal_idxs.is_empty() {
+                    let tot_norm_chunks = normal_idxs.len().div_ceil(30).max(1);
+                    for (c_idx, sub_idxs) in normal_idxs.chunks(30).enumerate() {
+                        let mut st = ChunkRunCounters {
+                            active_model: &mut active_model,
+                            api_calls: &mut api_calls,
+                            censored_fallback: &mut censored_fallback,
+                            qa_issues: &mut qa_issues,
+                            qa_fixed: &mut qa_fixed,
+                            qa_retried: &mut qa_retried,
+                            fallback_warning: &mut fallback_warning,
+                            local_target_resolved: &mut local_target_resolved,
+                            cloud_used_any: &mut cloud_used_any,
+                            local_used_any: &mut local_used_any,
+                        };
+                        self.process_chunk_indices(
+                            &mut unique_items,
+                            sub_idxs,
+                            c_idx,
+                            tot_norm_chunks,
+                            !self.cloud_breaker.is_open(),
+                            false,
+                            false,
+                            &run_cfg,
+                            &mut st,
                         )
-                        .await
-                    {
-                        Ok(raw) => {
-                            let m = parse_flat_json_translations_for_lang(
-                                &raw,
-                                &expected_keys,
-                                &t_lang,
-                                false,
-                            );
-                            let raw_has_refusal = is_refusal_response(&raw);
-                            if !m.is_empty() {
-                                cloud_got_some = true;
-                                self.cloud_breaker.record_success();
-                                if m.len() == expected_keys.len() {
-                                    self.censorship_breaker.record_success();
-                                } else {
-                                    if raw_has_refusal {
-                                        cloud_censored_chunk = true;
-                                    }
-                                    if allow_local {
-                                        // Облако вырезало часть 18+ реплик в батче
-                                        censored_fallback = true;
-                                        self.censorship_breaker.record_failure();
-                                    }
-                                }
-                                active_model = cloud_model.clone();
-                                for (k, v) in m {
-                                    parsed_map.insert(k, (v, cloud_model.clone()));
-                                }
-                            } else if !raw_has_refusal {
-                                self.cloud_breaker.record_failure();
-                            } else {
-                                cloud_censored_chunk = true;
-                                censored_fallback = true;
-                                if allow_local && self.censorship_breaker.record_failure() {
-                                    tracing::info!(
-                                        "Облако ({}) зацензурило 2 страницы подряд — включаю прямой 18+ режим через локальную ИИ на 3 мин",
-                                        cloud_model
-                                    );
-                                } else {
-                                    tracing::info!(
-                                        "Облако ({}) зацензурило батч — мгновенное переключение на локальную модель",
-                                        cloud_model
-                                    );
-                                }
-                            }
-                        }
-                        Err(TranslatorError::Refused) => {
-                            cloud_censored_chunk = true;
-                            censored_fallback = true;
-                            if allow_local && self.censorship_breaker.record_failure() {
-                                tracing::info!(
-                                    "Облако ({}) вернуло 2 отказа цензуры подряд — прямой переход на локальную ИИ на 3 мин",
-                                    cloud_model
-                                );
-                            } else {
-                                tracing::info!(
-                                    "Облако ({}) вернуло отказ цензуры — переключаемся на локальную модель",
-                                    cloud_model
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            tracing::warn!("Облачный переводчик не ответил: {}", err);
-                            self.cloud_breaker.record_failure();
-                        }
+                        .await;
                     }
                 }
 
-                // Кешируем резолв локальной модели на уровне чанка, чтобы не дергать Ollama повторно при отсутствии моделей
-                let mut ollama_model_resolved: Option<Option<String>> = None;
+                let local_idxs: Vec<usize> = unique_items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, it)| it.translated.is_none())
+                    .map(|(i, _)| i)
+                    .collect();
 
-                // Шаг 2: Если все или часть реплик не переведены (например, облако зацензурило отдельные 18+ фразы в батче),
-                // мгновенно допереводим недостающие ключи через локальную модель!
-                if parsed_map.len() < expected_keys.len()
-                    && allow_local
-                    && !self.ollama_breaker.is_open()
-                {
-                    let ollama_model_opt = if is_explicit_ollama && !req_bare.is_empty() {
-                        let _ = self.ensure_ollama_models().await;
-                        Some(req_bare.to_string())
-                    } else {
-                        let tags = self.ensure_ollama_models().await;
-                        let (picked, warn) =
-                            Self::pick_best_ollama_tag_with_warn(&tags, &req.fallback_model);
+                if !local_idxs.is_empty() {
+                    censored_fallback = true;
+                    if local_target_resolved.is_none() {
+                        let (picked, warn) = self
+                            .resolve_local_target(false, false, req_bare, &req.fallback_model)
+                            .await;
                         if fallback_warning.is_none() {
                             fallback_warning = warn;
                         }
-                        picked
-                    };
-                    ollama_model_resolved = Some(ollama_model_opt.clone());
-
-                    if let Some(ollama_model) = ollama_model_opt {
-                        let mut fb_items = Vec::new();
-                        let mut fb_keys = Vec::new();
-                        for (k, src, budget) in &items {
-                            if !parsed_map.contains_key(k) {
-                                fb_keys.push(k.clone());
-                                fb_items.push((k.clone(), src.clone(), *budget));
-                            }
-                        }
-                        if !fb_items.is_empty() {
-                            let mut fb_ctx = rolling_ctx.clone();
-                            for (pos, u_item) in chunk.iter().enumerate() {
-                                if let Some((tr, _)) = parsed_map.get(&pos.to_string()) {
-                                    let fixed = restore_source_ellipses(&u_item.src, tr);
-                                    if !fixed.trim().is_empty() {
-                                        fb_ctx.push(format!("{} => {}", u_item.src, fixed));
-                                    }
-                                }
-                            }
-                            if fb_ctx.len() > 12 {
-                                let d = fb_ctx.len() - 12;
-                                fb_ctx.drain(0..d);
-                            }
-                            let (fb_sys, fb_user) = build_translation_prompts_with_config(
-                                &t_lang,
-                                &fb_items,
-                                &req.glossary,
-                                &fb_ctx,
-                                &fb_prompt_cfg,
-                            );
-                            api_calls += 1;
-                            match self
-                                .call_ollama_chat(&ollama_model, &fb_sys, &fb_user)
-                                .await
-                            {
-                                Ok(raw) => {
-                                    let m = parse_flat_json_translations_for_lang(
-                                        &raw, &fb_keys, &t_lang, false,
-                                    );
-                                    if !m.is_empty() {
-                                        self.ollama_breaker.record_success();
-                                        active_model = ollama_model.clone();
-                                        for (k, v) in m {
-                                            parsed_map.insert(k, (v, ollama_model.clone()));
-                                        }
-                                    } else {
-                                        self.ollama_breaker.record_failure();
-                                    }
-                                }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        "Ollama ({}) не ответила: {}",
-                                        ollama_model,
-                                        err
-                                    );
-                                    self.ollama_breaker.record_failure();
-                                }
-                            }
-                        }
+                        local_target_resolved = Some(picked);
                     }
-                }
-
-                // Шаг 3 (micro_retry): если после основного прохода и фоллбэка часть ключей всё ещё пропала
-                // (обрыв JSON на локальной модели или единичный пропуск/утечка алфавита), добиваем микро-пачками по 6 фраз.
-                if parsed_map.len() < expected_keys.len() {
-                    let missing_items: Vec<(String, String, Option<usize>)> = items
-                        .iter()
-                        .filter(|(k, _, _)| !parsed_map.contains_key(k))
-                        .cloned()
-                        .collect();
-
-                    for sub in missing_items.chunks(6) {
-                        let sub_keys: Vec<String> = sub.iter().map(|(k, _, _)| k.clone()).collect();
-                        let mut mr_ctx = rolling_ctx.clone();
-                        for (pos, u_item) in chunk.iter().enumerate() {
-                            if let Some((tr, _)) = parsed_map.get(&pos.to_string()) {
-                                let fixed = restore_source_ellipses(&u_item.src, tr);
-                                if !fixed.trim().is_empty() {
-                                    mr_ctx.push(format!("{} => {}", u_item.src, fixed));
-                                }
-                            }
-                        }
-                        if mr_ctx.len() > 12 {
-                            let d = mr_ctx.len() - 12;
-                            mr_ctx.drain(0..d);
-                        }
-                        if has_cloud
-                            && !self.cloud_breaker.is_open()
-                            && !bypass_censored_cloud
-                            && !cloud_censored_chunk
-                            && cloud_got_some
-                        {
-                            let (mr_sys, mr_user) = build_translation_prompts_with_config(
-                                &t_lang,
-                                sub,
-                                &req.glossary,
-                                &mr_ctx,
-                                &prompt_cfg,
-                            );
-                            api_calls += 1;
-                            match self
-                                .call_cloud_openai(
-                                    &req.cloud_url,
-                                    &req.cloud_api_key,
-                                    &cloud_model,
-                                    &mr_sys,
-                                    &mr_user,
-                                    !allow_local,
-                                )
-                                .await
-                            {
-                                Ok(raw) => {
-                                    let m = parse_flat_json_translations_for_lang(
-                                        &raw, &sub_keys, &t_lang, false,
-                                    );
-                                    if !m.is_empty() {
-                                        self.cloud_breaker.record_success();
-                                        for (k, v) in m {
-                                            parsed_map.insert(k, (v, cloud_model.clone()));
-                                        }
-                                    } else if is_refusal_response(&raw) {
-                                        censored_fallback = true;
-                                    }
-                                }
-                                Err(TranslatorError::Refused) => {
-                                    censored_fallback = true;
-                                }
-                                Err(err) => {
-                                    tracing::warn!("Облачный micro_retry не ответил: {}", err);
-                                    self.cloud_breaker.record_failure();
-                                }
-                            }
-                        }
-
-                        let still_missing: Vec<(String, String, Option<usize>)> = sub
-                            .iter()
-                            .filter(|(k, _, _)| !parsed_map.contains_key(k))
-                            .cloned()
-                            .collect();
-                        if !still_missing.is_empty()
-                            && allow_local
-                            && !self.ollama_breaker.is_open()
-                        {
-                            let ollama_model_opt = match ollama_model_resolved {
-                                Some(ref cached) => cached.clone(),
-                                None => {
-                                    let resolved = if is_explicit_ollama && !req_bare.is_empty() {
-                                        let _ = self.ensure_ollama_models().await;
-                                        Some(req_bare.to_string())
-                                    } else {
-                                        let tags = self.ensure_ollama_models().await;
-                                        let (picked, warn) = Self::pick_best_ollama_tag_with_warn(
-                                            &tags,
-                                            &req.fallback_model,
-                                        );
-                                        if fallback_warning.is_none() {
-                                            fallback_warning = warn;
-                                        }
-                                        picked
-                                    };
-                                    ollama_model_resolved = Some(resolved.clone());
-                                    resolved
-                                }
-                            };
-
-                            if let Some(ollama_model) = ollama_model_opt {
-                                let still_keys: Vec<String> =
-                                    still_missing.iter().map(|(k, _, _)| k.clone()).collect();
-                                let (fb_sys, fb_user) = build_translation_prompts_with_config(
-                                    &t_lang,
-                                    &still_missing,
-                                    &req.glossary,
-                                    &mr_ctx,
-                                    &fb_prompt_cfg,
-                                );
-                                api_calls += 1;
-                                match self
-                                    .call_ollama_chat(&ollama_model, &fb_sys, &fb_user)
-                                    .await
-                                {
-                                    Ok(raw) => {
-                                        let mut m = parse_flat_json_translations_for_lang(
-                                            &raw,
-                                            &still_keys,
-                                            &t_lang,
-                                            false,
-                                        );
-                                        for k in &still_keys {
-                                            if !m.contains_key(k) {
-                                                let rec = parse_flat_json_translations_for_lang(
-                                                    &raw,
-                                                    std::slice::from_ref(k),
-                                                    &t_lang,
-                                                    true,
-                                                );
-                                                if let Some((rk, rv)) = rec.into_iter().next() {
-                                                    m.insert(rk, rv);
-                                                }
-                                            }
-                                        }
-                                        if !m.is_empty() {
-                                            self.ollama_breaker.record_success();
-                                            active_model = ollama_model.clone();
-                                            for (k, v) in m {
-                                                parsed_map.insert(k, (v, ollama_model.clone()));
-                                            }
-                                        } else {
-                                            self.ollama_breaker.record_failure();
-                                        }
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!(
-                                            "Ollama micro_retry ({}) не ответила: {}",
-                                            ollama_model,
-                                            err
-                                        );
-                                        self.ollama_breaker.record_failure();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Шаг 4 (Post-QA Linter для EN): детерминированные фиксы имён/сленга + до 1 микро-переперевода на чанк (<= 6 строк)
-                if is_en && req.adult_canon_en && req.qa_linter_mode != QaMode::Off {
-                    struct QaRetryItem {
-                        key: String,
-                        src: String,
-                        budget: Option<usize>,
-                        block_indices: Vec<usize>,
-                        prev_qa: QaResult,
-                    }
-                    let mut qa_retries: Vec<QaRetryItem> = Vec::new();
-
-                    for (pos, u_item) in chunk.iter().enumerate() {
-                        let k = pos.to_string();
-                        let Some((raw_tr, used_m)) = parsed_map.get(&k).cloned() else {
-                            continue;
+                    let loc_chunk_sz = local_target_resolved
+                        .as_ref()
+                        .and_then(|o| o.as_ref())
+                        .map(|t| {
+                            inference_profile_for_model(&t.active_label(), eff_num_ctx)
+                                .recommended_chunk_size
+                                .max(8)
+                        })
+                        .unwrap_or(14);
+                    let tot_loc_chunks = local_idxs.len().div_ceil(loc_chunk_sz).max(1);
+                    for (c_idx, sub_idxs) in local_idxs.chunks(loc_chunk_sz).enumerate() {
+                        let mut st = ChunkRunCounters {
+                            active_model: &mut active_model,
+                            api_calls: &mut api_calls,
+                            censored_fallback: &mut censored_fallback,
+                            qa_issues: &mut qa_issues,
+                            qa_fixed: &mut qa_fixed,
+                            qa_retried: &mut qa_retried,
+                            fallback_warning: &mut fallback_warning,
+                            local_target_resolved: &mut local_target_resolved,
+                            cloud_used_any: &mut cloud_used_any,
+                            local_used_any: &mut local_used_any,
                         };
-                        let tr_ell = restore_source_ellipses(&u_item.src, &raw_tr);
-                        let qa = lint_pair(&u_item.src, &tr_ell, &req.glossary, canon_db);
-                        if qa.issues.iter().any(|i| i.fixed) {
-                            qa_fixed += 1;
-                        }
-                        parsed_map.insert(k.clone(), (qa.text.clone(), used_m));
-
-                        if qa.needs_retry
-                            && req.qa_linter_mode == QaMode::FixAndRetry
-                            && qa_retries.len() < 6
-                        {
-                            qa_retries.push(QaRetryItem {
-                                key: k,
-                                src: u_item.src.clone(),
-                                budget: u_item.budget,
-                                block_indices: u_item.block_indices.clone(),
-                                prev_qa: qa,
-                            });
-                        } else {
-                            for iss in qa.issues {
-                                for &b_idx in &u_item.block_indices {
-                                    qa_issues.push((b_idx, iss.clone()));
-                                }
-                            }
-                        }
+                        self.process_chunk_indices(
+                            &mut unique_items,
+                            sub_idxs,
+                            c_idx,
+                            tot_loc_chunks,
+                            false,
+                            true,
+                            false,
+                            &run_cfg,
+                            &mut st,
+                        )
+                        .await;
                     }
+                }
 
-                    if !qa_retries.is_empty() {
-                        let retry_keys: Vec<String> =
-                            qa_retries.iter().map(|r| r.key.clone()).collect();
-                        let retry_items: Vec<(String, String, Option<usize>)> = qa_retries
-                            .iter()
-                            .map(|r| (r.key.clone(), r.src.clone(), r.budget))
-                            .collect();
-                        let mut hints: Vec<String> = Vec::new();
-                        for r in &qa_retries {
-                            for iss in &r.prev_qa.issues {
-                                if let Some(ref h) = iss.hint_for_retry {
-                                    let formatted = format!("Key \"{}\": {}", r.key, h);
-                                    if !hints.contains(&formatted) {
-                                        hints.push(formatted);
-                                    }
-                                }
-                            }
-                        }
+                if cloud_used_any {
+                    if let Some(ref loc_m) = local_used_any {
+                        active_model = format!(
+                            "{cloud_model} + 18+:{}",
+                            strip_model_prefix(loc_m).1
+                        );
+                    } else {
+                        active_model = cloud_model.clone();
+                    }
+                } else if let Some(ref loc_m) = local_used_any {
+                    active_model = loc_m.clone();
+                }
 
-                        let mut qa_ctx = rolling_ctx.clone();
-                        for (pos, u_item) in chunk.iter().enumerate() {
-                            let pk = pos.to_string();
-                            if retry_keys.contains(&pk) {
+                tracing::info!(
+                    "Split 18+ режим ({}): обычных={}, 18+/локально={}, итоговая модель={}",
+                    t_lang,
+                    normal_idxs.len(),
+                    local_idxs.len(),
+                    active_model
+                );
+            } else {
+                let bypass_censored_cloud = allow_local
+                    && (self.censorship_breaker.is_open() || req.force_local_nsfw_bypass);
+                let chunk_size = if has_cloud && !bypass_censored_cloud {
+                    30usize
+                } else {
+                    inference_profile_for_model(&active_model, eff_num_ctx).recommended_chunk_size
+                };
+                if bypass_censored_cloud {
+                    censored_fallback = true;
+                }
+                let all_idxs: Vec<usize> = (0..unique_items.len()).collect();
+                let total_chunks = all_idxs.len().div_ceil(chunk_size).max(1);
+                for (c_idx, sub_idxs) in all_idxs.chunks(chunk_size).enumerate() {
+                    let mut st = ChunkRunCounters {
+                        active_model: &mut active_model,
+                        api_calls: &mut api_calls,
+                        censored_fallback: &mut censored_fallback,
+                        qa_issues: &mut qa_issues,
+                        qa_fixed: &mut qa_fixed,
+                        qa_retried: &mut qa_retried,
+                        fallback_warning: &mut fallback_warning,
+                        local_target_resolved: &mut local_target_resolved,
+                        cloud_used_any: &mut cloud_used_any,
+                        local_used_any: &mut local_used_any,
+                    };
+                    self.process_chunk_indices(
+                        &mut unique_items,
+                        sub_idxs,
+                        c_idx,
+                        total_chunks,
+                        has_cloud && !bypass_censored_cloud,
+                        allow_local,
+                        true,
+                        &run_cfg,
+                        &mut st,
+                    )
+                    .await;
+                }
+            }
+
+            for u_item in &unique_items {
+                if let Some((ref tr, ref used_model)) = u_item.translated {
+                    let final_tr = restore_source_ellipses(&u_item.src, tr);
+                    for &b_idx in &u_item.block_indices {
+                        blocks[b_idx].translated_text = final_tr.clone();
+                    }
+                    if let Some(store) = db {
+                        // Кэшируем и под запрошенной моделью (чтобы повторно не биться в облако), и под использованной моделью
+                        for cache_m in [&active_model, used_model, &cloud_model] {
+                            if cache_m.trim().is_empty() {
                                 continue;
                             }
-                            if let Some((tr, _)) = parsed_map.get(&pk) {
-                                let fixed = restore_source_ellipses(&u_item.src, tr);
-                                if !fixed.trim().is_empty() {
-                                    qa_ctx.push(format!("{} => {}", u_item.src, fixed));
-                                }
-                            }
-                        }
-                        if qa_ctx.len() > 12 {
-                            let d = qa_ctx.len() - 12;
-                            qa_ctx.drain(0..d);
-                        }
-
-                        let mut retried_map: HashMap<String, (String, String)> = HashMap::new();
-                        let mut qa_cloud_cfg = prompt_cfg.clone();
-                        qa_cloud_cfg.qa_hints = hints.clone();
-                        let mut qa_fb_cfg = fb_prompt_cfg.clone();
-                        qa_fb_cfg.qa_hints = hints;
-
-                        if has_cloud
-                            && !self.cloud_breaker.is_open()
-                            && !bypass_censored_cloud
-                            && !cloud_censored_chunk
-                            && cloud_got_some
-                        {
-                            let (q_sys, q_user) = build_translation_prompts_with_config(
+                            let ckey = compute_translation_cache_key_with_prompts(
+                                &u_item.src,
                                 &t_lang,
-                                &retry_items,
+                                cache_m,
                                 &req.glossary,
-                                &qa_ctx,
-                                &qa_cloud_cfg,
+                                &prompt_cfg,
                             );
-                            api_calls += 1;
-                            if let Ok(raw) = self
-                                .call_cloud_openai(
-                                    &req.cloud_url,
-                                    &req.cloud_api_key,
-                                    &cloud_model,
-                                    &q_sys,
-                                    &q_user,
-                                    !allow_local,
-                                )
-                                .await
-                            {
-                                let m = parse_flat_json_translations_for_lang(
-                                    &raw,
-                                    &retry_keys,
-                                    &t_lang,
-                                    false,
-                                );
-                                for (k, v) in m {
-                                    retried_map.insert(k, (v, cloud_model.clone()));
-                                }
-                            }
-                        }
-
-                        let still_qa: Vec<(String, String, Option<usize>)> = retry_items
-                            .iter()
-                            .filter(|(k, _, _)| !retried_map.contains_key(k))
-                            .cloned()
-                            .collect();
-                        if !still_qa.is_empty() && allow_local && !self.ollama_breaker.is_open() {
-                            let ollama_model_opt = match ollama_model_resolved {
-                                Some(ref cached) => cached.clone(),
-                                None => {
-                                    if is_explicit_ollama && !req_bare.is_empty() {
-                                        let _ = self.ensure_ollama_models().await;
-                                        Some(req_bare.to_string())
-                                    } else {
-                                        let tags = self.ensure_ollama_models().await;
-                                        let (picked, warn) = Self::pick_best_ollama_tag_with_warn(
-                                            &tags,
-                                            &req.fallback_model,
-                                        );
-                                        if fallback_warning.is_none() {
-                                            fallback_warning = warn;
-                                        }
-                                        picked
-                                    }
-                                }
-                            };
-                            if let Some(ollama_model) = ollama_model_opt {
-                                let still_keys: Vec<String> =
-                                    still_qa.iter().map(|(k, _, _)| k.clone()).collect();
-                                let (q_sys, q_user) = build_translation_prompts_with_config(
-                                    &t_lang,
-                                    &still_qa,
-                                    &req.glossary,
-                                    &qa_ctx,
-                                    &qa_fb_cfg,
-                                );
-                                api_calls += 1;
-                                if let Ok(raw) =
-                                    self.call_ollama_chat(&ollama_model, &q_sys, &q_user).await
-                                {
-                                    let m = parse_flat_json_translations_for_lang(
-                                        &raw,
-                                        &still_keys,
-                                        &t_lang,
-                                        false,
-                                    );
-                                    for (k, v) in m {
-                                        retried_map.insert(k, (v, ollama_model.clone()));
-                                    }
-                                }
-                            }
-                        }
-
-                        for r in qa_retries {
-                            qa_retried += 1;
-                            if let Some((new_raw, new_model)) = retried_map.remove(&r.key) {
-                                let new_ell = restore_source_ellipses(&r.src, &new_raw);
-                                let qa2 = lint_pair(&r.src, &new_ell, &req.glossary, canon_db);
-                                let prev_unfixed =
-                                    r.prev_qa.issues.iter().filter(|i| !i.fixed).count();
-                                let new_unfixed = qa2.issues.iter().filter(|i| !i.fixed).count();
-                                if !qa2.needs_retry || new_unfixed <= prev_unfixed {
-                                    if qa2.issues.iter().any(|i| i.fixed) {
-                                        qa_fixed += 1;
-                                    }
-                                    parsed_map.insert(r.key.clone(), (qa2.text, new_model));
-                                    for iss in qa2.issues {
-                                        for &b_idx in &r.block_indices {
-                                            qa_issues.push((b_idx, iss.clone()));
-                                        }
-                                    }
-                                    continue;
-                                }
-                            }
-                            for iss in r.prev_qa.issues {
-                                for &b_idx in &r.block_indices {
-                                    qa_issues.push((b_idx, iss.clone()));
-                                }
-                            }
+                            let _ = store.put_cached_translation(
+                                &ckey,
+                                &u_item.src,
+                                &t_lang,
+                                &final_tr,
+                                used_model,
+                            );
                         }
                     }
-                }
-
-                let chunk_got = parsed_map.len();
-                let chunk_exp = expected_keys.len();
-                if chunk_got < chunk_exp {
-                    tracing::warn!(
-                        "Чанк {}/{} ({}): переведено {}/{} уникальных фраз (активная модель: {})",
-                        chunk_idx + 1,
-                        total_chunks,
-                        t_lang,
-                        chunk_got,
-                        chunk_exp,
-                        active_model
-                    );
-                } else {
-                    tracing::info!(
-                        "Чанк {}/{} ({}): переведено {}/{} уникальных фраз (модель: {})",
-                        chunk_idx + 1,
-                        total_chunks,
-                        t_lang,
-                        chunk_got,
-                        chunk_exp,
-                        active_model
-                    );
-                }
-
-                for (pos, u_item) in chunk.iter().enumerate() {
-                    let k = pos.to_string();
-                    if let Some((tr, used_model)) = parsed_map.get(&k) {
-                        let final_tr = restore_source_ellipses(&u_item.src, tr);
-                        for &b_idx in &u_item.block_indices {
-                            blocks[b_idx].translated_text = final_tr.clone();
-                        }
-                        if !final_tr.trim().is_empty() {
-                            rolling_ctx.push(format!("{} => {}", u_item.src, final_tr));
-                            if rolling_ctx.len() > 12 {
-                                let d = rolling_ctx.len() - 12;
-                                rolling_ctx.drain(0..d);
-                            }
-                        }
-                        if let Some(store) = db {
-                            // Кэшируем и под запрошенной моделью (если сработал фоллбэк на цензуру, чтобы повторно не биться в облако), и под самой моделью
-                            for cache_m in [&active_model, used_model, &cloud_model] {
-                                if cache_m.trim().is_empty() {
-                                    continue;
-                                }
-                                let ckey = compute_translation_cache_key_with_prompts(
-                                    &u_item.src,
-                                    &t_lang,
-                                    cache_m,
-                                    &req.glossary,
-                                    &prompt_cfg,
-                                );
-                                let _ = store.put_cached_translation(
-                                    &ckey,
-                                    &u_item.src,
-                                    &t_lang,
-                                    &final_tr,
-                                    used_model,
-                                );
-                            }
-                        }
-                    } else if t_lang == "romaji" {
-                        let rom = kana_to_romaji(&u_item.src);
-                        for &b_idx in &u_item.block_indices {
-                            blocks[b_idx].translated_text = rom.clone();
-                        }
+                } else if t_lang == "romaji" {
+                    let rom = kana_to_romaji(&u_item.src);
+                    for &b_idx in &u_item.block_indices {
+                        blocks[b_idx].translated_text = rom.clone();
                     }
                 }
             }
@@ -1266,6 +1141,645 @@ impl RustTranslator {
             qa_retried,
             fallback_warning,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn process_chunk_indices(
+        &self,
+        unique_items: &mut [UniqueBatchItem],
+        chunk_orig_indices: &[usize],
+        chunk_idx: usize,
+        total_chunks: usize,
+        try_cloud: bool,
+        fallback_to_local: bool,
+        trip_censorship_breaker: bool,
+        cfg: &ChunkRunConfig<'_>,
+        st: &mut ChunkRunCounters<'_>,
+    ) {
+        if chunk_orig_indices.is_empty() {
+            return;
+        }
+        let rolling_ctx =
+            build_context_window(&cfg.req.context_lines, unique_items, chunk_orig_indices[0]);
+
+        let mut items = Vec::with_capacity(chunk_orig_indices.len());
+        let mut expected_keys = Vec::with_capacity(chunk_orig_indices.len());
+        for (pos, &orig_idx) in chunk_orig_indices.iter().enumerate() {
+            let k = pos.to_string();
+            expected_keys.push(k.clone());
+            items.push((
+                k,
+                unique_items[orig_idx].src.clone(),
+                unique_items[orig_idx].budget,
+            ));
+        }
+
+        let (sys_p, user_p) = build_translation_prompts_with_config(
+            cfg.t_lang,
+            &items,
+            &cfg.req.glossary,
+            &rolling_ctx,
+            cfg.prompt_cfg,
+        );
+
+        let mut parsed_map: HashMap<String, (String, String)> = HashMap::new();
+        let mut cloud_got_some = false;
+        let mut cloud_censored_chunk = false;
+        if try_cloud && !self.cloud_breaker.is_open() {
+            *st.api_calls += 1;
+            match self
+                .call_cloud_openai(
+                    &cfg.req.cloud_url,
+                    &cfg.req.cloud_api_key,
+                    cfg.cloud_model,
+                    &sys_p,
+                    &user_p,
+                    !cfg.allow_local,
+                )
+                .await
+            {
+                Ok(raw) => {
+                    let m = parse_flat_json_translations_for_lang(
+                        &raw,
+                        &expected_keys,
+                        cfg.t_lang,
+                        false,
+                    );
+                    let raw_has_refusal = is_refusal_response(&raw);
+                    if !m.is_empty() {
+                        cloud_got_some = true;
+                        *st.cloud_used_any = true;
+                        self.cloud_breaker.record_success();
+                        if m.len() == expected_keys.len() {
+                            if trip_censorship_breaker {
+                                self.censorship_breaker.record_success();
+                            }
+                        } else {
+                            if raw_has_refusal {
+                                cloud_censored_chunk = true;
+                            }
+                            if cfg.allow_local {
+                                *st.censored_fallback = true;
+                                if trip_censorship_breaker {
+                                    self.censorship_breaker.record_failure();
+                                }
+                            }
+                        }
+                        *st.active_model = cfg.cloud_model.to_string();
+                        for (k, v) in m {
+                            parsed_map.insert(k, (v, cfg.cloud_model.to_string()));
+                        }
+                    } else if !raw_has_refusal {
+                        self.cloud_breaker.record_failure();
+                    } else {
+                        cloud_censored_chunk = true;
+                        *st.censored_fallback = true;
+                        if trip_censorship_breaker
+                            && cfg.allow_local
+                            && self.censorship_breaker.record_failure()
+                        {
+                            tracing::info!(
+                                "Облако ({}) зацензурило 2 страницы подряд — включаю прямой 18+ режим через локальную ИИ на 3 мин",
+                                cfg.cloud_model
+                            );
+                        } else {
+                            tracing::info!(
+                                "Облако ({}) зацензурило батч — переводим отказные фразы локально",
+                                cfg.cloud_model
+                            );
+                        }
+                    }
+                }
+                Err(TranslatorError::Refused) => {
+                    cloud_censored_chunk = true;
+                    *st.censored_fallback = true;
+                    if trip_censorship_breaker
+                        && cfg.allow_local
+                        && self.censorship_breaker.record_failure()
+                    {
+                        tracing::info!(
+                            "Облако ({}) вернуло 2 отказа цензуры подряд — прямой переход на локальную ИИ на 3 мин",
+                            cfg.cloud_model
+                        );
+                    } else {
+                        tracing::info!(
+                            "Облако ({}) вернуло отказ цензуры — отложенный перевод локальной моделью",
+                            cfg.cloud_model
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!("Облачный переводчик не ответил: {}", err);
+                    self.cloud_breaker.record_failure();
+                }
+            }
+        }
+
+        // Шаг 2: Локальный перевод (фоллбэк или прямой 18+ проход)
+        if parsed_map.len() < expected_keys.len() && fallback_to_local && cfg.allow_local {
+            if st.local_target_resolved.is_none() {
+                let (picked, warn) = self
+                    .resolve_local_target(
+                        cfg.is_explicit_ollama,
+                        cfg.is_explicit_llamacpp,
+                        cfg.req_bare,
+                        &cfg.req.fallback_model,
+                    )
+                    .await;
+                if st.fallback_warning.is_none() {
+                    *st.fallback_warning = warn;
+                }
+                *st.local_target_resolved = Some(picked);
+            }
+            let target_opt = st.local_target_resolved.as_ref().and_then(|o| o.clone());
+
+            if let Some(target) = target_opt {
+                if !self.is_local_target_breaker_open(&target) {
+                    let fb_items: Vec<(String, String, Option<usize>)> = items
+                        .iter()
+                        .filter(|(k, _, _)| !parsed_map.contains_key(k))
+                        .cloned()
+                        .collect();
+                    if !fb_items.is_empty() {
+                        let mut fb_ctx = rolling_ctx.clone();
+                        for (pos, &orig_idx) in chunk_orig_indices.iter().enumerate() {
+                            if let Some((tr, _)) = parsed_map.get(&pos.to_string()) {
+                                let fixed =
+                                    restore_source_ellipses(&unique_items[orig_idx].src, tr);
+                                if !fixed.trim().is_empty() {
+                                    fb_ctx.push(format!(
+                                        "{} => {}",
+                                        unique_items[orig_idx].src, fixed
+                                    ));
+                                }
+                            }
+                        }
+                        if fb_ctx.len() > 12 {
+                            let d = fb_ctx.len() - 12;
+                            fb_ctx.drain(0..d);
+                        }
+                        let t_label = target.active_label();
+                        let fb_chunk_size =
+                            inference_profile_for_model(&t_label, Some(cfg.eff_ctx_u32))
+                                .recommended_chunk_size
+                                .max(8);
+                        for fb_sub in fb_items.chunks(fb_chunk_size) {
+                            let fb_keys: Vec<String> =
+                                fb_sub.iter().map(|(k, _, _)| k.clone()).collect();
+                            let (fb_sys, fb_user) = build_translation_prompts_with_config(
+                                cfg.t_lang,
+                                fb_sub,
+                                &cfg.req.glossary,
+                                &fb_ctx,
+                                cfg.fb_prompt_cfg,
+                            );
+                            *st.api_calls += 1;
+                            match self
+                                .call_local_target(
+                                    &target,
+                                    &fb_sys,
+                                    &fb_user,
+                                    cfg.eff_ctx_u32,
+                                    cfg.eff_n_moe,
+                                )
+                                .await
+                            {
+                                Ok(raw) => {
+                                    let m = parse_flat_json_translations_for_lang(
+                                        &raw,
+                                        &fb_keys,
+                                        cfg.t_lang,
+                                        false,
+                                    );
+                                    if !m.is_empty() {
+                                        self.record_local_target_result(&target, true);
+                                        *st.active_model = t_label.clone();
+                                        *st.local_used_any = Some(t_label.clone());
+                                        for (k, v) in m {
+                                            parsed_map.insert(k, (v, t_label.clone()));
+                                        }
+                                    } else {
+                                        self.record_local_target_result(&target, false);
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "Локальная модель ({}) не ответила: {}",
+                                        t_label,
+                                        err
+                                    );
+                                    self.record_local_target_result(&target, false);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Шаг 3 (micro_retry): добираем единичные пропуски микро-пачками по 6 фраз
+        if parsed_map.len() < expected_keys.len() {
+            let missing_items: Vec<(String, String, Option<usize>)> = items
+                .iter()
+                .filter(|(k, _, _)| !parsed_map.contains_key(k))
+                .cloned()
+                .collect();
+
+            for sub in missing_items.chunks(6) {
+                let sub_keys: Vec<String> = sub.iter().map(|(k, _, _)| k.clone()).collect();
+                let mut mr_ctx = rolling_ctx.clone();
+                for (pos, &orig_idx) in chunk_orig_indices.iter().enumerate() {
+                    if let Some((tr, _)) = parsed_map.get(&pos.to_string()) {
+                        let fixed = restore_source_ellipses(&unique_items[orig_idx].src, tr);
+                        if !fixed.trim().is_empty() {
+                            mr_ctx.push(format!("{} => {}", unique_items[orig_idx].src, fixed));
+                        }
+                    }
+                }
+                if mr_ctx.len() > 12 {
+                    let d = mr_ctx.len() - 12;
+                    mr_ctx.drain(0..d);
+                }
+                if try_cloud
+                    && !self.cloud_breaker.is_open()
+                    && !cloud_censored_chunk
+                    && cloud_got_some
+                {
+                    let (mr_sys, mr_user) = build_translation_prompts_with_config(
+                        cfg.t_lang,
+                        sub,
+                        &cfg.req.glossary,
+                        &mr_ctx,
+                        cfg.prompt_cfg,
+                    );
+                    *st.api_calls += 1;
+                    match self
+                        .call_cloud_openai(
+                            &cfg.req.cloud_url,
+                            &cfg.req.cloud_api_key,
+                            cfg.cloud_model,
+                            &mr_sys,
+                            &mr_user,
+                            !cfg.allow_local,
+                        )
+                        .await
+                    {
+                        Ok(raw) => {
+                            let m = parse_flat_json_translations_for_lang(
+                                &raw,
+                                &sub_keys,
+                                cfg.t_lang,
+                                false,
+                            );
+                            if !m.is_empty() {
+                                self.cloud_breaker.record_success();
+                                *st.cloud_used_any = true;
+                                for (k, v) in m {
+                                    parsed_map.insert(k, (v, cfg.cloud_model.to_string()));
+                                }
+                            } else if is_refusal_response(&raw) {
+                                *st.censored_fallback = true;
+                            }
+                        }
+                        Err(TranslatorError::Refused) => {
+                            *st.censored_fallback = true;
+                        }
+                        Err(err) => {
+                            tracing::warn!("Облачный micro_retry не ответил: {}", err);
+                            self.cloud_breaker.record_failure();
+                        }
+                    }
+                }
+
+                let still_missing: Vec<(String, String, Option<usize>)> = sub
+                    .iter()
+                    .filter(|(k, _, _)| !parsed_map.contains_key(k))
+                    .cloned()
+                    .collect();
+                if !still_missing.is_empty() && fallback_to_local && cfg.allow_local {
+                    if st.local_target_resolved.is_none() {
+                        let (picked, warn) = self
+                            .resolve_local_target(
+                                cfg.is_explicit_ollama,
+                                cfg.is_explicit_llamacpp,
+                                cfg.req_bare,
+                                &cfg.req.fallback_model,
+                            )
+                            .await;
+                        if st.fallback_warning.is_none() {
+                            *st.fallback_warning = warn;
+                        }
+                        *st.local_target_resolved = Some(picked);
+                    }
+                    let target_opt = st.local_target_resolved.as_ref().and_then(|o| o.clone());
+
+                    if let Some(target) = target_opt {
+                        if !self.is_local_target_breaker_open(&target) {
+                            let t_label = target.active_label();
+                            let still_keys: Vec<String> =
+                                still_missing.iter().map(|(k, _, _)| k.clone()).collect();
+                            let (fb_sys, fb_user) = build_translation_prompts_with_config(
+                                cfg.t_lang,
+                                &still_missing,
+                                &cfg.req.glossary,
+                                &mr_ctx,
+                                cfg.fb_prompt_cfg,
+                            );
+                            *st.api_calls += 1;
+                            match self
+                                .call_local_target(
+                                    &target,
+                                    &fb_sys,
+                                    &fb_user,
+                                    cfg.eff_ctx_u32,
+                                    cfg.eff_n_moe,
+                                )
+                                .await
+                            {
+                                Ok(raw) => {
+                                    let mut m = parse_flat_json_translations_for_lang(
+                                        &raw,
+                                        &still_keys,
+                                        cfg.t_lang,
+                                        false,
+                                    );
+                                    for k in &still_keys {
+                                        if !m.contains_key(k) {
+                                            let rec = parse_flat_json_translations_for_lang(
+                                                &raw,
+                                                std::slice::from_ref(k),
+                                                cfg.t_lang,
+                                                true,
+                                            );
+                                            if let Some((rk, rv)) = rec.into_iter().next() {
+                                                m.insert(rk, rv);
+                                            }
+                                        }
+                                    }
+                                    if !m.is_empty() {
+                                        self.record_local_target_result(&target, true);
+                                        *st.active_model = t_label.clone();
+                                        *st.local_used_any = Some(t_label.clone());
+                                        for (k, v) in m {
+                                            parsed_map.insert(k, (v, t_label.clone()));
+                                        }
+                                    } else {
+                                        self.record_local_target_result(&target, false);
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "Локальный micro_retry ({}) не ответил: {}",
+                                        t_label,
+                                        err
+                                    );
+                                    self.record_local_target_result(&target, false);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Шаг 4 (Post-QA Linter для EN): детерминированные фиксы + микро-переперевод (<= 6 строк)
+        if cfg.t_lang == "en" && cfg.req.adult_canon_en && cfg.req.qa_linter_mode != QaMode::Off {
+            struct QaRetryItem {
+                key: String,
+                src: String,
+                budget: Option<usize>,
+                block_indices: Vec<usize>,
+                prev_qa: QaResult,
+            }
+            let mut qa_retries: Vec<QaRetryItem> = Vec::new();
+
+            for (pos, &orig_idx) in chunk_orig_indices.iter().enumerate() {
+                let k = pos.to_string();
+                let u_item = &unique_items[orig_idx];
+                let Some((raw_tr, used_m)) = parsed_map.get(&k).cloned() else {
+                    continue;
+                };
+                let tr_ell = restore_source_ellipses(&u_item.src, &raw_tr);
+                let qa = lint_pair(&u_item.src, &tr_ell, &cfg.req.glossary, cfg.canon_db);
+                if qa.issues.iter().any(|i| i.fixed) {
+                    *st.qa_fixed += 1;
+                }
+                parsed_map.insert(k.clone(), (qa.text.clone(), used_m));
+
+                if qa.needs_retry
+                    && cfg.req.qa_linter_mode == QaMode::FixAndRetry
+                    && qa_retries.len() < 6
+                {
+                    qa_retries.push(QaRetryItem {
+                        key: k,
+                        src: u_item.src.clone(),
+                        budget: u_item.budget,
+                        block_indices: u_item.block_indices.clone(),
+                        prev_qa: qa,
+                    });
+                } else {
+                    for iss in qa.issues {
+                        for &b_idx in &u_item.block_indices {
+                            st.qa_issues.push((b_idx, iss.clone()));
+                        }
+                    }
+                }
+            }
+
+            if !qa_retries.is_empty() {
+                let retry_keys: Vec<String> = qa_retries.iter().map(|r| r.key.clone()).collect();
+                let retry_items: Vec<(String, String, Option<usize>)> = qa_retries
+                    .iter()
+                    .map(|r| (r.key.clone(), r.src.clone(), r.budget))
+                    .collect();
+                let mut hints: Vec<String> = Vec::new();
+                for r in &qa_retries {
+                    for iss in &r.prev_qa.issues {
+                        if let Some(ref h) = iss.hint_for_retry {
+                            let formatted = format!("Key \"{}\": {}", r.key, h);
+                            if !hints.contains(&formatted) {
+                                hints.push(formatted);
+                            }
+                        }
+                    }
+                }
+
+                let mut qa_ctx = rolling_ctx.clone();
+                for (pos, &orig_idx) in chunk_orig_indices.iter().enumerate() {
+                    let pk = pos.to_string();
+                    if retry_keys.contains(&pk) {
+                        continue;
+                    }
+                    if let Some((tr, _)) = parsed_map.get(&pk) {
+                        let fixed = restore_source_ellipses(&unique_items[orig_idx].src, tr);
+                        if !fixed.trim().is_empty() {
+                            qa_ctx.push(format!("{} => {}", unique_items[orig_idx].src, fixed));
+                        }
+                    }
+                }
+                if qa_ctx.len() > 12 {
+                    let d = qa_ctx.len() - 12;
+                    qa_ctx.drain(0..d);
+                }
+
+                let mut retried_map: HashMap<String, (String, String)> = HashMap::new();
+                let mut qa_cloud_cfg = cfg.prompt_cfg.clone();
+                qa_cloud_cfg.qa_hints = hints.clone();
+                let mut qa_fb_cfg = cfg.fb_prompt_cfg.clone();
+                qa_fb_cfg.qa_hints = hints;
+
+                if try_cloud
+                    && !self.cloud_breaker.is_open()
+                    && !cloud_censored_chunk
+                    && cloud_got_some
+                {
+                    let (q_sys, q_user) = build_translation_prompts_with_config(
+                        cfg.t_lang,
+                        &retry_items,
+                        &cfg.req.glossary,
+                        &qa_ctx,
+                        &qa_cloud_cfg,
+                    );
+                    *st.api_calls += 1;
+                    if let Ok(raw) = self
+                        .call_cloud_openai(
+                            &cfg.req.cloud_url,
+                            &cfg.req.cloud_api_key,
+                            cfg.cloud_model,
+                            &q_sys,
+                            &q_user,
+                            !cfg.allow_local,
+                        )
+                        .await
+                    {
+                        let m = parse_flat_json_translations_for_lang(
+                            &raw,
+                            &retry_keys,
+                            cfg.t_lang,
+                            false,
+                        );
+                        for (k, v) in m {
+                            retried_map.insert(k, (v, cfg.cloud_model.to_string()));
+                        }
+                    }
+                }
+
+                let still_qa: Vec<(String, String, Option<usize>)> = retry_items
+                    .iter()
+                    .filter(|(k, _, _)| !retried_map.contains_key(k))
+                    .cloned()
+                    .collect();
+                if !still_qa.is_empty() && fallback_to_local && cfg.allow_local {
+                    if st.local_target_resolved.is_none() {
+                        let (picked, warn) = self
+                            .resolve_local_target(
+                                cfg.is_explicit_ollama,
+                                cfg.is_explicit_llamacpp,
+                                cfg.req_bare,
+                                &cfg.req.fallback_model,
+                            )
+                            .await;
+                        if st.fallback_warning.is_none() {
+                            *st.fallback_warning = warn;
+                        }
+                        *st.local_target_resolved = Some(picked);
+                    }
+                    let target_opt = st.local_target_resolved.as_ref().and_then(|o| o.clone());
+                    if let Some(target) = target_opt {
+                        if !self.is_local_target_breaker_open(&target) {
+                            let t_label = target.active_label();
+                            let still_keys: Vec<String> =
+                                still_qa.iter().map(|(k, _, _)| k.clone()).collect();
+                            let (q_sys, q_user) = build_translation_prompts_with_config(
+                                cfg.t_lang,
+                                &still_qa,
+                                &cfg.req.glossary,
+                                &qa_ctx,
+                                &qa_fb_cfg,
+                            );
+                            *st.api_calls += 1;
+                            if let Ok(raw) = self
+                                .call_local_target(
+                                    &target,
+                                    &q_sys,
+                                    &q_user,
+                                    cfg.eff_ctx_u32,
+                                    cfg.eff_n_moe,
+                                )
+                                .await
+                            {
+                                let m = parse_flat_json_translations_for_lang(
+                                    &raw,
+                                    &still_keys,
+                                    cfg.t_lang,
+                                    false,
+                                );
+                                for (k, v) in m {
+                                    retried_map.insert(k, (v, t_label.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for r in qa_retries {
+                    *st.qa_retried += 1;
+                    if let Some((new_raw, new_model)) = retried_map.remove(&r.key) {
+                        let new_ell = restore_source_ellipses(&r.src, &new_raw);
+                        let qa2 = lint_pair(&r.src, &new_ell, &cfg.req.glossary, cfg.canon_db);
+                        let prev_unfixed = r.prev_qa.issues.iter().filter(|i| !i.fixed).count();
+                        let new_unfixed = qa2.issues.iter().filter(|i| !i.fixed).count();
+                        if !qa2.needs_retry || new_unfixed <= prev_unfixed {
+                            if qa2.issues.iter().any(|i| i.fixed) {
+                                *st.qa_fixed += 1;
+                            }
+                            parsed_map.insert(r.key.clone(), (qa2.text, new_model));
+                            for iss in qa2.issues {
+                                for &b_idx in &r.block_indices {
+                                    st.qa_issues.push((b_idx, iss.clone()));
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    for iss in r.prev_qa.issues {
+                        for &b_idx in &r.block_indices {
+                            st.qa_issues.push((b_idx, iss.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
+        let chunk_got = parsed_map.len();
+        let chunk_exp = expected_keys.len();
+        if chunk_got < chunk_exp {
+            tracing::warn!(
+                "Чанк {}/{} ({}): переведено {}/{} уникальных фраз (активная модель: {})",
+                chunk_idx + 1,
+                total_chunks,
+                cfg.t_lang,
+                chunk_got,
+                chunk_exp,
+                *st.active_model
+            );
+        } else {
+            tracing::info!(
+                "Чанк {}/{} ({}): переведено {}/{} уникальных фраз (модель: {})",
+                chunk_idx + 1,
+                total_chunks,
+                cfg.t_lang,
+                chunk_got,
+                chunk_exp,
+                *st.active_model
+            );
+        }
+
+        for (pos, &orig_idx) in chunk_orig_indices.iter().enumerate() {
+            if let Some((tr, used_model)) = parsed_map.remove(&pos.to_string()) {
+                unique_items[orig_idx].translated = Some((tr, used_model));
+            }
+        }
     }
 
     pub async fn translate_single_text(
@@ -1340,6 +1854,7 @@ impl RustTranslator {
                     qa_linter_mode: QaMode::FixAndRetry,
                     canon_overrides: prompt_cfg.canon_overrides.clone(),
                     force_local_nsfw_bypass: false,
+                    ..Default::default()
                 },
                 db,
             )

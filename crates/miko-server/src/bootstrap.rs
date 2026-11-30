@@ -169,7 +169,7 @@ pub struct DetectedGpu {
 static CACHED_GPU: OnceLock<DetectedGpu> = OnceLock::new();
 
 #[cfg(windows)]
-fn run_hidden_command(program: &str, args: &[&str]) -> Option<String> {
+pub(crate) fn run_hidden_command(program: &str, args: &[&str]) -> Option<String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let out = Command::new(program)
@@ -189,7 +189,7 @@ fn run_hidden_command(program: &str, args: &[&str]) -> Option<String> {
 }
 
 #[cfg(not(windows))]
-fn run_hidden_command(program: &str, args: &[&str]) -> Option<String> {
+pub(crate) fn run_hidden_command(program: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(program).args(args).output().ok()?;
     if !out.status.success() {
         return None;
@@ -282,9 +282,14 @@ impl Default for BootstrapProgress {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct OllamaPullProgress {
-    pub status: String, // "idle" | "downloading" | "completed" | "error"
+    pub status: String, // "idle" | "downloading" | "importing" | "completed" | "cancelled" | "error"
     pub model: String,
+    pub repo: String,
+    pub target_backend: String,
     pub progress_pct: u8,
+    pub downloaded_gb: f64,
+    pub total_gb: f64,
+    pub speed_mbps: f64,
     pub message: String,
     pub error: Option<String>,
 }
@@ -294,7 +299,12 @@ impl Default for OllamaPullProgress {
         Self {
             status: "idle".to_string(),
             model: String::new(),
+            repo: String::new(),
+            target_backend: "ollama".to_string(),
             progress_pct: 0,
+            downloaded_gb: 0.0,
+            total_gb: 0.0,
+            speed_mbps: 0.0,
             message: "Ожидание".to_string(),
             error: None,
         }
@@ -470,8 +480,12 @@ fn read_u64_le(buf: &[u8], off: usize) -> u64 {
     ])
 }
 
-/// Извлекает все `.dll` файлы из ZIP / `.whl` архива напрямую в `dest_dir` (чистый Rust + `flate2`, с поддержкой ZIP64).
-pub fn extract_dlls_from_zip(zip_path: &Path, dest_dir: &Path) -> Result<Vec<String>, String> {
+/// Извлекает файлы с указанными расширениями из ZIP / `.whl` архива в `dest_dir` (чистый Rust + `flate2`, с поддержкой ZIP64).
+pub fn extract_matching_from_zip(
+    zip_path: &Path,
+    dest_dir: &Path,
+    extensions: &[&str],
+) -> Result<Vec<String>, String> {
     fs::create_dir_all(dest_dir)
         .map_err(|e| format!("Ошибка создания папки {:?}: {e}", dest_dir))?;
     let mut file = File::open(zip_path)
@@ -569,7 +583,9 @@ pub fn extract_dlls_from_zip(zip_path: &Path, dest_dir: &Path) -> Result<Vec<Str
             }
         }
 
-        if raw_name.to_ascii_lowercase().ends_with(".dll") && !raw_name.ends_with('/') {
+        let raw_lower = raw_name.to_ascii_lowercase();
+        let ext_ok = extensions.iter().any(|ext| raw_lower.ends_with(ext));
+        if ext_ok && !raw_name.ends_with('/') {
             if let Some(base) = Path::new(&raw_name).file_name().and_then(|s| s.to_str()) {
                 entries.push(DllEntry {
                     basename: base.to_string(),
@@ -634,6 +650,11 @@ pub fn extract_dlls_from_zip(zip_path: &Path, dest_dir: &Path) -> Result<Vec<Str
     Ok(extracted)
 }
 
+/// Извлекает все `.dll` файлы из ZIP / `.whl` архива напрямую в `dest_dir`.
+pub fn extract_dlls_from_zip(zip_path: &Path, dest_dir: &Path) -> Result<Vec<String>, String> {
+    extract_matching_from_zip(zip_path, dest_dir, &[".dll"])
+}
+
 pub fn compute_file_sha256(path: &Path) -> Result<String, String> {
     let mut f = File::open(path).map_err(|e| format!("Ошибка открытия {:?}: {e}", path))?;
     let mut hasher = Sha256::new();
@@ -648,7 +669,7 @@ pub fn compute_file_sha256(path: &Path) -> Result<String, String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-fn push_setup_log(state: &AppState, line: impl Into<String>) {
+pub(crate) fn push_setup_log(state: &AppState, line: impl Into<String>) {
     let msg = line.into();
     tracing::info!("[SETUP] {}", msg);
     if let Ok(mut st) = state.bootstrap_state.write() {
@@ -852,6 +873,7 @@ pub fn build_setup_status_json(state: &AppState) -> Value {
 
     let needs_setup = !ort_dll_ready || ready_models_count < REQUIRED_ONNX_MODELS.len();
     let ollama_cli_installed = run_hidden_command("where", &["ollama"]).is_some();
+    let llamacpp_installed = state.translator.llamacpp().is_installed();
     let progress = state
         .bootstrap_state
         .read()
@@ -880,6 +902,7 @@ pub fn build_setup_status_json(state: &AppState) -> Value {
         "custom_onnx_base_url": resolve_custom_onnx_base_url(&state.base_dir),
         "has_cloud_api_key": !cfg.unsloth_api_key.trim().is_empty(),
         "ollama_cli_installed": ollama_cli_installed,
+        "llamacpp_installed": llamacpp_installed,
         "progress": progress,
     })
 }
@@ -1285,141 +1308,9 @@ pub async fn post_install_ollama(State(state): State<Arc<AppState>>) -> Response
 pub struct PullModelPayload {
     pub model: String,
     pub set_as_default: Option<bool>,
-}
-
-pub async fn post_pull_model(
-    State(state): State<Arc<AppState>>,
-    Json(payload): Json<PullModelPayload>,
-) -> Response {
-    let raw_model = payload.model.trim();
-    let clean_tag = raw_model
-        .strip_prefix("ollama::")
-        .unwrap_or(raw_model)
-        .trim();
-    if clean_tag.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"detail": "Не указано имя модели Ollama"})),
-        )
-            .into_response();
-    }
-
-    {
-        let st = state
-            .ollama_pull_state
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        if st.status == "downloading" {
-            return (
-                StatusCode::CONFLICT,
-                Json(json!({"detail": "Другая модель уже скачивается"})),
-            )
-                .into_response();
-        }
-    }
-
-    let model_owned = clean_tag.to_string();
-    let set_def = payload.set_as_default.unwrap_or(true);
-    {
-        let mut st = state
-            .ollama_pull_state
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        *st = OllamaPullProgress {
-            status: "downloading".to_string(),
-            model: model_owned.clone(),
-            progress_pct: 1,
-            message: format!("Подключение к Ollama: {model_owned}..."),
-            error: None,
-        };
-    }
-
-    let bg_state = state.clone();
-    let ret_model = model_owned.clone();
-    tokio::spawn(async move {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(7200))
-            .build()
-            .unwrap_or_default();
-        let res = client
-            .post("http://127.0.0.1:11434/api/pull")
-            .json(&json!({ "name": model_owned, "stream": true }))
-            .send()
-            .await;
-
-        let mut resp = match res {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => {
-                if let Ok(mut st) = bg_state.ollama_pull_state.write() {
-                    st.status = "error".to_string();
-                    st.error = Some(format!("Ollama вернула HTTP {}", r.status()));
-                    st.message = "Ошибка скачивания из Ollama".to_string();
-                }
-                return;
-            }
-            Err(e) => {
-                if let Ok(mut st) = bg_state.ollama_pull_state.write() {
-                    st.status = "error".to_string();
-                    st.error = Some(format!("Ollama не запущена или недоступна: {e}"));
-                    st.message = "Сначала установите и запустите Ollama".to_string();
-                }
-                return;
-            }
-        };
-
-        let mut buf = Vec::new();
-        while let Ok(Some(chunk)) = resp.chunk().await {
-            buf.extend_from_slice(&chunk);
-            while let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
-                let line_bytes: Vec<u8> = buf.drain(..=nl_pos).collect();
-                if let Ok(val) = serde_json::from_slice::<Value>(&line_bytes) {
-                    if let Some(err_s) = val.get("error").and_then(|v| v.as_str()) {
-                        if let Ok(mut st) = bg_state.ollama_pull_state.write() {
-                            st.status = "error".to_string();
-                            st.error = Some(err_s.to_string());
-                            st.message = format!("Ошибка: {err_s}");
-                        }
-                        return;
-                    }
-                    let status_txt = val
-                        .get("status")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Скачивание...");
-                    let completed = val.get("completed").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let total = val.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let pct = if total > 0 {
-                        ((completed as f64 / total as f64) * 100.0)
-                            .round()
-                            .clamp(1.0, 99.0) as u8
-                    } else {
-                        5
-                    };
-                    if let Ok(mut st) = bg_state.ollama_pull_state.write() {
-                        st.progress_pct = pct;
-                        st.message = format!("{status_txt} ({pct}%)");
-                    }
-                }
-            }
-        }
-
-        if set_def {
-            if let Ok(mut cfg) = bg_state.config.write() {
-                cfg.selected_model = format!("ollama::{model_owned}");
-                bg_state.persist_config_if_enabled(&cfg);
-            }
-        }
-        if let Ok(mut st) = bg_state.ollama_pull_state.write() {
-            st.status = "completed".to_string();
-            st.progress_pct = 100;
-            st.message = format!("Модель {model_owned} готова!");
-        }
-    });
-
-    Json(json!({
-        "status": "started",
-        "model": ret_model,
-    }))
-    .into_response()
+    pub backend: Option<String>,
+    pub delete_gguf_after_ollama_import: Option<bool>,
+    pub set_as_fallback: Option<bool>,
 }
 
 pub async fn get_pull_status(State(state): State<Arc<AppState>>) -> Json<OllamaPullProgress> {

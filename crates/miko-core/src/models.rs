@@ -361,6 +361,10 @@ fn default_lookahead_lines() -> u32 {
     4
 }
 
+fn default_local_num_ctx() -> u32 {
+    4096
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub selected_model: String,
@@ -408,6 +412,12 @@ pub struct AppConfig {
     pub cloud_only_no_local_fallback: bool,
     pub cloud_fallback_model: String,
     pub ultra_proofread_mode: String,
+    #[serde(default = "default_local_num_ctx")]
+    pub local_num_ctx: u32,
+    #[serde(default)]
+    pub llamacpp_n_cpu_moe: u32,
+    #[serde(skip_serializing, default)]
+    pub hf_token: String,
     pub ui_settings: serde_json::Value,
     pub glossary: Vec<GlossaryEntry>,
 }
@@ -471,6 +481,9 @@ impl AppConfig {
             cloud_only_no_local_fallback: false,
             cloud_fallback_model: "auto".to_string(),
             ultra_proofread_mode: "selective".to_string(),
+            local_num_ctx: default_local_num_ctx(),
+            llamacpp_n_cpu_moe: 0,
+            hf_token: String::new(),
             ui_settings: serde_json::json!({}),
             glossary: Vec::new(),
         }
@@ -606,6 +619,15 @@ impl AppConfig {
                 "ultra_proofread_mode".into(),
                 serde_json::json!(self.ultra_proofread_mode),
             );
+            obj.insert(
+                "local_num_ctx".into(),
+                serde_json::json!(self.local_num_ctx),
+            );
+            obj.insert(
+                "llamacpp_n_cpu_moe".into(),
+                serde_json::json!(self.llamacpp_n_cpu_moe),
+            );
+            obj.insert("hf_token".into(), serde_json::json!(self.hf_token));
             if self.ui_settings.is_object() {
                 obj.insert("ui_settings".into(), self.ui_settings.clone());
             }
@@ -800,6 +822,15 @@ impl AppConfig {
         }
         if let Some(v) = pick_str("ultra_proofread_mode") {
             cfg.ultra_proofread_mode = v;
+        }
+        if let Some(v) = pick_u32("local_num_ctx") {
+            cfg.local_num_ctx = v.clamp(1024, 32768);
+        }
+        if let Some(v) = pick_u32("llamacpp_n_cpu_moe") {
+            cfg.llamacpp_n_cpu_moe = v.clamp(0, 128);
+        }
+        if let Some(v) = pick_str("hf_token") {
+            cfg.hf_token = v.trim().to_string();
         }
         if let Some(v) = obj.get("ui_settings") {
             if v.is_object() {

@@ -2,6 +2,7 @@ pub mod bootstrap;
 pub mod compat;
 pub mod folder_job;
 pub mod fonts;
+pub mod llm_hub;
 pub mod studio;
 pub mod win_dialog;
 
@@ -32,8 +33,8 @@ use miko_renderer::{list_available_fonts, FontInfo, RustRendererEngine};
 use miko_translator::{
     build_translation_prompts_with_config, compute_translation_cache_key_with_prompts,
     export_glossary_to_sakura_text, export_glossary_to_tsv, is_refusal_response, merge_glossaries,
-    normalize_glossary_entries, PromptConfig, RustTranslator, DEFAULT_ANTI_CENSORSHIP_PREAMBLE,
-    DEFAULT_SYSTEM_STYLE_PROMPT,
+    normalize_glossary_entries, LocalGgufEntry, PromptConfig, RustTranslator,
+    DEFAULT_ANTI_CENSORSHIP_PREAMBLE, DEFAULT_SYSTEM_STYLE_PROMPT, RECOMMENDED_LOCAL_MODELS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -61,6 +62,8 @@ pub struct AppState {
     pub bootstrap_state: RwLock<bootstrap::BootstrapProgress>,
     pub bootstrap_cancel_flag: Arc<AtomicBool>,
     pub ollama_pull_state: RwLock<bootstrap::OllamaPullProgress>,
+    pub hf_cancel_flag: Arc<AtomicBool>,
+    pub llamacpp_install_state: RwLock<llm_hub::LlamaInstallProgress>,
     pub ocr_engine: Mutex<Option<RustOcrEngine>>,
     pub cleaner_engine: Mutex<Option<RustCleanerEngine>>,
     pub translator: Arc<RustTranslator>,
@@ -96,7 +99,8 @@ impl AppState {
         let (folder_tx, _) = watch::channel(0u64);
         let startup_ms = t0.elapsed().as_millis();
         let renderer = Arc::new(RustRendererEngine::new(base_dir.join("fonts")));
-        let translator = Arc::new(RustTranslator::new(None));
+        let translator = Arc::new(RustTranslator::with_base_dir(None, Some(base_dir.clone())));
+        translator.set_local_runtime_options(cfg.local_num_ctx, cfg.llamacpp_n_cpu_moe);
 
         Ok(Arc::new(Self {
             base_dir,
@@ -113,6 +117,8 @@ impl AppState {
             bootstrap_state: RwLock::new(bootstrap::BootstrapProgress::default()),
             bootstrap_cancel_flag: Arc::new(AtomicBool::new(false)),
             ollama_pull_state: RwLock::new(bootstrap::OllamaPullProgress::default()),
+            hf_cancel_flag: Arc::new(AtomicBool::new(false)),
+            llamacpp_install_state: RwLock::new(llm_hub::LlamaInstallProgress::default()),
             ocr_engine: Mutex::new(None),
             cleaner_engine: Mutex::new(None),
             translator,
@@ -141,7 +147,8 @@ impl AppState {
         let (folder_tx, _) = watch::channel(0u64);
         let startup_ms = t0.elapsed().as_millis();
         let renderer = Arc::new(RustRendererEngine::new(base_dir.join("fonts")));
-        let translator = Arc::new(RustTranslator::new(None));
+        let translator = Arc::new(RustTranslator::with_base_dir(None, Some(base_dir.clone())));
+        translator.set_local_runtime_options(cfg.local_num_ctx, cfg.llamacpp_n_cpu_moe);
         Ok(Arc::new(Self {
             base_dir,
             persist_config: false,
@@ -157,6 +164,8 @@ impl AppState {
             bootstrap_state: RwLock::new(bootstrap::BootstrapProgress::default()),
             bootstrap_cancel_flag: Arc::new(AtomicBool::new(false)),
             ollama_pull_state: RwLock::new(bootstrap::OllamaPullProgress::default()),
+            hf_cancel_flag: Arc::new(AtomicBool::new(false)),
+            llamacpp_install_state: RwLock::new(llm_hub::LlamaInstallProgress::default()),
             ocr_engine: Mutex::new(None),
             cleaner_engine: Mutex::new(None),
             translator,
@@ -371,6 +380,10 @@ struct HealthResponse {
     cloud_only_no_local_fallback: bool,
     cloud_fallback_model: String,
     ultra_proofread_mode: String,
+    local_num_ctx: u32,
+    llamacpp_n_cpu_moe: u32,
+    has_hf_token: bool,
+    masked_hf_token: String,
     ui_settings: Value,
     glossary: Vec<GlossaryEntry>,
     glossary_count: usize,
@@ -386,7 +399,11 @@ struct HealthResponse {
     folder_job: FolderJobState,
 }
 
-fn build_ui_model_entries(cfg: &AppConfig, ollama_tags: &[String]) -> Vec<Value> {
+fn build_ui_model_entries(
+    cfg: &AppConfig,
+    ollama_tags: &[String],
+    gguf_models: &[LocalGgufEntry],
+) -> Vec<Value> {
     let mut entries: Vec<Value> = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
@@ -415,6 +432,8 @@ fn build_ui_model_entries(cfg: &AppConfig, ollama_tags: &[String]) -> Vec<Value>
         let sel = cfg.selected_model.trim().to_string();
         let label = if let Some(rest) = sel.strip_prefix("unsloth::") {
             format!("☁️ [Cloud API] {rest}")
+        } else if let Some(rest) = sel.strip_prefix("llamacpp::") {
+            format!("⚡ [llama.cpp] {rest}")
         } else if let Some(rest) = sel.strip_prefix("ollama::") {
             format!("🦙 [Ollama] {rest}")
         } else {
@@ -432,8 +451,20 @@ fn build_ui_model_entries(cfg: &AppConfig, ollama_tags: &[String]) -> Vec<Value>
         } else {
             format!("ollama::{fb}")
         };
-        let short = full_id.strip_prefix("ollama::").unwrap_or(&full_id);
-        push_entry(full_id.clone(), format!("🦙 [Ollama 18+] {short}"));
+        let label = if let Some(rest) = full_id.strip_prefix("llamacpp::") {
+            format!("⚡ [llama.cpp 18+] {rest}")
+        } else {
+            let short = full_id.strip_prefix("ollama::").unwrap_or(&full_id);
+            format!("🦙 [Ollama 18+] {short}")
+        };
+        push_entry(full_id, label);
+    }
+
+    for g in gguf_models {
+        push_entry(
+            g.id.clone(),
+            format!("⚡ [llama.cpp] {} ({} ГБ)", g.filename, g.size_gb),
+        );
     }
 
     for tag in ollama_tags {
@@ -494,7 +525,8 @@ async fn health_check(State(state): State<Arc<AppState>>) -> Json<HealthResponse
         .map(|p| p.to_string_lossy().to_string())
         .or_else(|| fonts.first().map(|f| f.path.clone()));
     let glossary_count = global_glossary.len();
-    let ui_models = build_ui_model_entries(&cfg, &[]);
+    let gguf_models = state.translator.llamacpp().list_local_gguf_models();
+    let ui_models = build_ui_model_entries(&cfg, &[], &gguf_models);
 
     Json(HealthResponse {
         status: "ready",
@@ -514,7 +546,10 @@ async fn health_check(State(state): State<Arc<AppState>>) -> Json<HealthResponse
         active_model: cfg.selected_model.clone(),
         selected_model: cfg.selected_model,
         models: ui_models,
-        recommended_models: Vec::new(),
+        recommended_models: RECOMMENDED_LOCAL_MODELS
+            .iter()
+            .map(|m| serde_json::to_value(m).unwrap_or(Value::Null))
+            .collect(),
         cloud_presets: Vec::new(),
         unsloth_url: cfg.unsloth_url,
         unsloth_api_key: "",
@@ -559,6 +594,10 @@ async fn health_check(State(state): State<Arc<AppState>>) -> Json<HealthResponse
         cloud_only_no_local_fallback: cfg.cloud_only_no_local_fallback,
         cloud_fallback_model: cfg.cloud_fallback_model,
         ultra_proofread_mode: cfg.ultra_proofread_mode,
+        local_num_ctx: cfg.local_num_ctx,
+        llamacpp_n_cpu_moe: cfg.llamacpp_n_cpu_moe,
+        has_hf_token: !cfg.hf_token.trim().is_empty(),
+        masked_hf_token: mask_api_key(Some(&cfg.hf_token)),
         ui_settings: cfg.ui_settings,
         glossary: global_glossary,
         glossary_count,
@@ -590,7 +629,8 @@ async fn get_models(
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let ollama_tags = state.translator.list_ollama_models().await;
-    let mut models = build_ui_model_entries(&cfg, &ollama_tags);
+    let gguf_models = state.translator.llamacpp().list_local_gguf_models();
+    let mut models = build_ui_model_entries(&cfg, &ollama_tags, &gguf_models);
 
     let cloud_url = cfg.unsloth_url.trim().trim_end_matches('/').to_string();
     let mut unsloth_status = json!({
@@ -837,6 +877,10 @@ struct SettingsPayload {
     cloud_only_no_local_fallback: Option<bool>,
     cloud_fallback_model: Option<String>,
     ultra_proofread_mode: Option<String>,
+    local_num_ctx: Option<u32>,
+    llamacpp_n_cpu_moe: Option<u32>,
+    hf_token: Option<String>,
+    clear_hf_token: Option<bool>,
     text_filter_mode: Option<String>,
     skip_sighs: Option<bool>,
     skip_sfx: Option<bool>,
@@ -953,6 +997,23 @@ async fn update_settings(
     if let Some(v) = payload.ultra_proofread_mode {
         cfg.ultra_proofread_mode = v;
     }
+    if let Some(v) = payload.local_num_ctx {
+        cfg.local_num_ctx = v.clamp(1024, 32768);
+    }
+    if let Some(v) = payload.llamacpp_n_cpu_moe {
+        cfg.llamacpp_n_cpu_moe = v.clamp(0, 128);
+    }
+    if payload.clear_hf_token == Some(true) {
+        cfg.hf_token.clear();
+    } else if let Some(tok) = payload.hf_token {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            cfg.hf_token = trimmed.to_string();
+        }
+    }
+    state
+        .translator
+        .set_local_runtime_options(cfg.local_num_ctx, cfg.llamacpp_n_cpu_moe);
     if let Some(tfm) = payload.text_filter_mode {
         cfg.text_filter_mode = tfm;
     }
@@ -1036,6 +1097,10 @@ async fn update_settings(
         "lookahead_lines": cfg.lookahead_lines,
         "has_unsloth_key": !cfg.unsloth_api_key.trim().is_empty(),
         "masked_api_key": mask_api_key(Some(&cfg.unsloth_api_key)),
+        "local_num_ctx": cfg.local_num_ctx,
+        "llamacpp_n_cpu_moe": cfg.llamacpp_n_cpu_moe,
+        "has_hf_token": !cfg.hf_token.trim().is_empty(),
+        "masked_hf_token": mask_api_key(Some(&cfg.hf_token)),
     }))
     .into_response()
 }
@@ -1864,8 +1929,19 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/setup/install_ollama",
             post(bootstrap::post_install_ollama),
         )
-        .route("/pull_model", post(bootstrap::post_pull_model))
+        .route(
+            "/setup/install_llamacpp",
+            post(llm_hub::post_install_llamacpp),
+        )
+        .route("/pull_model", post(llm_hub::post_smart_pull_model))
         .route("/pull_status", get(bootstrap::get_pull_status))
+        .route("/hf/inspect", post(llm_hub::post_hf_inspect))
+        .route("/hf/download", post(llm_hub::post_hf_download))
+        .route("/hf/cancel", post(llm_hub::post_hf_cancel))
+        .route("/hf/import_ollama", post(llm_hub::post_hf_import_ollama))
+        .route("/llamacpp/status", get(llm_hub::get_llamacpp_status))
+        .route("/llamacpp/unload", post(llm_hub::post_llamacpp_unload))
+        .route("/llamacpp/warmup", post(llm_hub::post_llamacpp_warmup))
         .route("/model_storage", get(compat::get_model_storage))
         .route("/delete_model", post(compat::post_delete_model))
         .route("/ux_telemetry/record", post(compat::ux_telemetry_record))
