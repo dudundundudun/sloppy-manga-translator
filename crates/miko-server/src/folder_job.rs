@@ -10,8 +10,9 @@ use miko_core::{FolderJobState, TextBlock};
 use miko_ocr::{OcrOptions, RustOcrEngine};
 use miko_renderer::RenderOptions;
 use miko_translator::{
-    builtin_canon_en, builtin_fandom_db, extract_series_hint_from_path, kana_to_romaji,
-    merge_glossaries, merge_overrides, ChapterAnalysis, QaMode, TranslateBatchRequest,
+    builtin_canon_en, builtin_fandom_db, extract_series_hint_from_path, is_explicit_nsfw_line,
+    kana_to_romaji, merge_glossaries, merge_overrides, strip_model_prefix, ChapterAnalysis,
+    QaMode, TranslateBatchRequest, TranslateRunControl,
 };
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
@@ -234,11 +235,36 @@ pub fn push_folder_state(state: &AppState, mutator: impl FnOnce(&mut FolderJobSt
 }
 
 fn time_hms_str() -> String {
-    let s = unix_ts_now().rem_euclid(86_400);
-    let h = s / 3600;
-    let m = (s % 3600) / 60;
-    let sec = s % 60;
-    format!("{h:02}:{m:02}:{sec:02}")
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTime {
+            w_year: u16,
+            w_month: u16,
+            w_day_of_week: u16,
+            w_day: u16,
+            w_hour: u16,
+            w_minute: u16,
+            w_second: u16,
+            w_milliseconds: u16,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetLocalTime(lp_system_time: *mut SystemTime);
+        }
+        let mut st = std::mem::MaybeUninit::<SystemTime>::uninit();
+        unsafe { GetLocalTime(st.as_mut_ptr()) };
+        let st = unsafe { st.assume_init() };
+        return format!("{:02}:{:02}:{:02}", st.w_hour, st.w_minute, st.w_second);
+    }
+    #[cfg(not(windows))]
+    {
+        let s = unix_ts_now().rem_euclid(86_400);
+        let h = s / 3600;
+        let m = (s % 3600) / 60;
+        let sec = s % 60;
+        format!("{h:02}:{m:02}:{sec:02}")
+    }
 }
 
 fn push_live_event_obj(
@@ -253,6 +279,12 @@ fn push_live_event_obj(
     cloud_only: bool,
     event_text: Option<&str>,
 ) {
+    let prev_batch_index = live.get("batch_index").cloned();
+    let prev_batches_total = live.get("batches_total").cloned();
+    let prev_analysis = live.get("analysis_summary").cloned();
+    let prev_pause_batch = live.get("pause_after_batch").cloned();
+    let prev_nsfw_mode = live.get("nsfw_mode").cloned();
+
     let mut events = live
         .get("events")
         .and_then(|v| v.as_array())
@@ -273,13 +305,43 @@ fn push_live_event_obj(
         "stage": stage,
         "stage_label": stage_label,
         "model": model,
-        "batch_index": 1,
-        "batches_total": 1,
+        "batch_index": prev_batch_index.unwrap_or_else(|| json!(1)),
+        "batches_total": prev_batches_total.unwrap_or_else(|| json!(1)),
         "step_elapsed_sec": step_elapsed_sec,
         "expected_keys": expected_keys,
         "received_keys": received_keys,
         "cloud_only": cloud_only,
         "events": events,
+    });
+    if let Some(obj) = live.as_object_mut() {
+        if let Some(v) = prev_analysis {
+            obj.insert("analysis_summary".into(), v);
+        }
+        if let Some(v) = prev_pause_batch {
+            obj.insert("pause_after_batch".into(), v);
+        }
+        if let Some(v) = prev_nsfw_mode {
+            obj.insert("nsfw_mode".into(), v);
+        }
+    }
+}
+
+fn push_live_event_only(state: &AppState, run_id: &str, ev_txt: &str) {
+    push_folder_state(state, |j| {
+        let same_run = matches!(j.status.as_str(), "running" | "stopping")
+            && j.live.get("run_id").and_then(|v| v.as_str()) == Some(run_id);
+        if same_run {
+            if let Some(arr) = j.live.get_mut("events").and_then(|v| v.as_array_mut()) {
+                arr.push(json!({
+                    "time_str": time_hms_str(),
+                    "text": ev_txt,
+                }));
+                if arr.len() > 60 {
+                    let d = arr.len() - 60;
+                    arr.drain(0..d);
+                }
+            }
+        }
     });
 }
 
@@ -455,6 +517,16 @@ pub async fn process_chapter_folder_sync(
     let mut chapter_brief_str = String::new();
     let mut preflight_force_local = false;
     let mut logged_fallback_warn = false;
+
+    struct PendingCloudPrefetch {
+        model_used: String,
+        triggered: Arc<AtomicBool>,
+        trigger: Arc<tokio::sync::Notify>,
+        abort_untriggered: Arc<AtomicBool>,
+        abort_notify: Arc<tokio::sync::Notify>,
+        handle: tokio::task::JoinHandle<Vec<(String, String)>>,
+    }
+    let mut pending_prefetch: Option<PendingCloudPrefetch> = None;
 
     let batch_sz = (cfg.batch_pages.clamp(1, 50) as usize).max(1);
     let use_two_phase = cfg.chapter_prepass;
@@ -933,6 +1005,35 @@ pub async fn process_chapter_folder_sync(
                     }
                 }
             });
+
+            if !cloud_only_now
+                && opts.mock_text.is_none()
+                && ((use_phrase_split && analysis.nsfw_explicit_lines > 0)
+                    || preflight_force_local)
+                && state.translator.llamacpp().is_installed()
+                && !state.folder_stop_flag.load(AtomicOrd::SeqCst)
+            {
+                let st_warm = state.clone();
+                let run_id_warm = run_id.clone();
+                let req_m_warm = cur_cfg.selected_model.clone();
+                let fb_m_warm = cur_cfg.local_fallback_model_multilang.clone();
+                let n_ctx_warm = cur_cfg.local_num_ctx;
+                let n_moe_warm = cur_cfg.llamacpp_n_cpu_moe;
+                tokio::spawn(async move {
+                    if st_warm.folder_stop_flag.load(AtomicOrd::SeqCst) {
+                        return;
+                    }
+                    if let Some(warmed_m) = st_warm
+                        .translator
+                        .prewarm_local_target(&req_m_warm, &fb_m_warm, n_ctx_warm, n_moe_warm)
+                        .await
+                    {
+                        let short_w = miko_translator::strip_model_prefix(&warmed_m).1;
+                        let ev_txt = format!("🔥 Локальная 18+ ИИ прогрета в фоне: {short_w}");
+                        push_live_event_only(&st_warm, &run_id_warm, &ev_txt);
+                    }
+                });
+            }
         }
     }
 
@@ -950,7 +1051,61 @@ pub async fn process_chapter_folder_sync(
         opts.images.chunks(batch_sz).len()
     };
 
+    let collect_lookahead = |tail: &[PrePage], cap: usize| -> Vec<String> {
+        let mut out = Vec::new();
+        if cap == 0 {
+            return out;
+        }
+        'look_outer: for next_p in tail {
+            for b in &next_p.blocks {
+                let txt = b.original_text.trim();
+                if !b.is_deleted && !txt.is_empty() {
+                    out.push(txt.to_string());
+                    if out.len() >= cap {
+                        break 'look_outer;
+                    }
+                }
+            }
+        }
+        out
+    };
+
     'batch_loop: for batch_idx in 0..num_batches_iter {
+        if let Some(pf) = pending_prefetch.take() {
+            if !pf.triggered.load(AtomicOrd::SeqCst) {
+                pf.abort_untriggered.store(true, AtomicOrd::SeqCst);
+                pf.abort_notify.notify_waiters();
+            } else if !pf.handle.is_finished() && !state.folder_stop_flag.load(AtomicOrd::SeqCst) {
+                push_folder_state(&state, |j| {
+                    j.message = format!(
+                        "Пачка {}/{batches_total} · ⏳ Завершение предперевода облака...",
+                        batch_idx + 1
+                    );
+                });
+            }
+            if let Ok(pairs) = pf.handle.await {
+                let cur_model_now = state
+                    .folder_dynamic_model
+                    .read()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .unwrap_or_else(|| {
+                        state
+                            .config
+                            .read()
+                            .map(|c| c.selected_model.clone())
+                            .unwrap_or_default()
+                    });
+                if strip_model_prefix(&cur_model_now).1 == strip_model_prefix(&pf.model_used).1 {
+                    for (orig, tr) in pairs {
+                        if !orig.trim().is_empty() && !tr.trim().is_empty() {
+                            chapter_phrase_memo.entry(orig).or_insert(tr);
+                        }
+                    }
+                }
+            }
+        }
+
         let b_num = batch_idx + 1;
         let mut prepared_pages: Vec<PrePage> = Vec::new();
         let mut batch_lookahead: Vec<String> = Vec::new();
@@ -965,19 +1120,7 @@ pub async fn process_chapter_folder_sync(
                 .read()
                 .map(|c| c.lookahead_lines.clamp(0, 8) as usize)
                 .unwrap_or(4);
-            if look_cap > 0 && end_p < prepass_pages_all.len() {
-                'look_outer: for next_p in &prepass_pages_all[end_p..] {
-                    for b in &next_p.blocks {
-                        let txt = b.original_text.trim();
-                        if !b.is_deleted && !txt.is_empty() {
-                            batch_lookahead.push(txt.to_string());
-                            if batch_lookahead.len() >= look_cap {
-                                break 'look_outer;
-                            }
-                        }
-                    }
-                }
-            }
+            batch_lookahead = collect_lookahead(&prepass_pages_all[end_p..], look_cap);
         } else {
             let base_idx = batch_idx * batch_sz;
             let end_img = (base_idx + batch_sz).min(opts.images.len());
@@ -1242,7 +1385,264 @@ pub async fn process_chapter_folder_sync(
                     .collect();
                 let qa_mode = QaMode::from_str_lossy(&cur_cfg.qa_linter_mode);
                 let abort_fut = state.folder_abort_step.notified();
-                let tr_fut = state.translator.translate_blocks(
+
+                let next_pf_setup = if use_two_phase
+                    && (batch_idx + 1) < num_batches_iter
+                    && opts.mock_text.is_none()
+                    && !cloud_only
+                    && !active_model.starts_with("ollama::")
+                    && !active_model.starts_with("llamacpp::")
+                    && !cur_cfg.unsloth_url.trim().is_empty()
+                {
+                    let next_start = (batch_idx + 1) * batch_sz;
+                    let next_end = (next_start + batch_sz).min(prepass_pages_all.len());
+                    let next_look_cap = cur_cfg.lookahead_lines.clamp(0, 8) as usize;
+                    let next_lookahead = collect_lookahead(&prepass_pages_all[next_end..], next_look_cap);
+                    let merged_canon_pf = if !canon_overrides.is_empty() {
+                        Some(merge_overrides(builtin_canon_en(), &canon_overrides))
+                    } else {
+                        None
+                    };
+                    let canon_ref = merged_canon_pf.as_ref().unwrap_or_else(|| builtin_canon_en());
+                    let mut seen_pf = std::collections::HashSet::<String>::new();
+                    let mut pf_blocks: Vec<TextBlock> = Vec::new();
+                    for np in &prepass_pages_all[next_start..next_end] {
+                        if opts.skip_existing && !opts.force_retranslate && np.dest_path.is_file() {
+                            continue;
+                        }
+                        for b in &np.blocks {
+                            if b.is_deleted || (!opts.force_retranslate && !b.translated_text.trim().is_empty()) {
+                                continue;
+                            }
+                            let src = b.original_text.trim();
+                            if src.is_empty()
+                                || chapter_phrase_memo.contains_key(src)
+                                || is_explicit_nsfw_line(canon_ref, src)
+                                || !seen_pf.insert(src.to_string())
+                            {
+                                continue;
+                            }
+                            pf_blocks.push(b.clone());
+                        }
+                    }
+                    if !pf_blocks.is_empty() {
+                        let triggered = Arc::new(AtomicBool::new(false));
+                        let trigger = Arc::new(tokio::sync::Notify::new());
+                        let abort_untriggered = Arc::new(AtomicBool::new(false));
+                        let abort_notify = Arc::new(tokio::sync::Notify::new());
+
+                        let st_pf = state.clone();
+                        let run_id_pf = run_id.clone();
+                        let trig_w = trigger.clone();
+                        let abort_flag_w = abort_untriggered.clone();
+                        let abort_not_w = abort_notify.clone();
+                        let pf_model = active_model.clone();
+                        let pf_b_num = batch_idx + 2;
+                        let pf_b_tot = batches_total;
+                        let pf_t_lang = opts.target_lang.clone();
+                        let pf_glossary = effective_glossary.clone();
+                        let pf_ctx_custom = miko_translator::compose_context_with_series_hint(
+                            &cur_cfg.custom_context_prompt,
+                            Some(&opts.source_dir),
+                        );
+                        let pf_brief = chapter_brief_str.clone();
+                        let pf_overrides = canon_overrides.clone();
+                        let pf_use_cache = !opts.force_retranslate;
+                        let pf_cfg_snap = cur_cfg.clone();
+
+                        let handle = tokio::spawn(async move {
+                            tokio::select! {
+                                biased;
+                                _ = st_pf.folder_stop_notify.notified() => return Vec::new(),
+                                _ = abort_not_w.notified() => return Vec::new(),
+                                _ = trig_w.notified() => {}
+                            }
+                            if abort_flag_w.load(AtomicOrd::SeqCst)
+                                || st_pf.folder_stop_flag.load(AtomicOrd::SeqCst)
+                            {
+                                return Vec::new();
+                            }
+                            let live_cfg = st_pf
+                                .config
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            let live_model = st_pf
+                                .folder_dynamic_model
+                                .read()
+                                .ok()
+                                .and_then(|g| g.clone())
+                                .unwrap_or_else(|| live_cfg.selected_model.clone());
+                            if live_cfg.cloud_only_no_local_fallback
+                                || live_model.starts_with("ollama::")
+                                || live_model.starts_with("llamacpp::")
+                                || strip_model_prefix(&live_model).1 != strip_model_prefix(&pf_model).1
+                            {
+                                return Vec::new();
+                            }
+
+                            let pf_cnt = pf_blocks.len();
+                            push_live_event_only(
+                                &st_pf,
+                                &run_id_pf,
+                                &format!(
+                                    "⚡ Конвейер: облако в фоне переводит пачку {pf_b_num}/{pf_b_tot} ({pf_cnt} фраз), пока работает локальная ИИ"
+                                ),
+                            );
+                            let pf_req = TranslateBatchRequest {
+                                blocks: pf_blocks,
+                                target_lang: pf_t_lang,
+                                model: live_model,
+                                fallback_model: pf_cfg_snap.local_fallback_model_multilang,
+                                cloud_only_no_local_fallback: true,
+                                cloud_url: live_cfg.unsloth_url,
+                                cloud_api_key: live_cfg.unsloth_api_key,
+                                glossary: pf_glossary,
+                                context_lines: Vec::new(),
+                                anti_censorship: pf_cfg_snap.anti_censorship_prompt,
+                                anti_censorship_custom_prompt: pf_cfg_snap.anti_censorship_custom_prompt,
+                                custom_system_prompt: pf_cfg_snap.custom_system_prompt,
+                                custom_context_prompt: pf_ctx_custom,
+                                use_cache: pf_use_cache,
+                                adult_canon_en: pf_cfg_snap.adult_canon_en,
+                                chapter_brief: pf_brief,
+                                lookahead_lines: next_lookahead,
+                                qa_linter_mode: qa_mode,
+                                canon_overrides: pf_overrides,
+                                force_local_nsfw_bypass: false,
+                                split_nsfw_phrases_to_local: false,
+                                local_num_ctx: pf_cfg_snap.local_num_ctx,
+                                llamacpp_n_cpu_moe: pf_cfg_snap.llamacpp_n_cpu_moe,
+                            };
+                            let pf_ctrl = TranslateRunControl::new(
+                                st_pf.folder_stop_flag.clone(),
+                                st_pf.folder_stop_notify.clone(),
+                            );
+                            match st_pf
+                                .translator
+                                .translate_blocks_with_control(
+                                    pf_req,
+                                    Some(&st_pf.db),
+                                    None,
+                                    Some(pf_ctrl),
+                                )
+                                .await
+                            {
+                                Ok(res) => {
+                                    let out: Vec<(String, String)> = res
+                                        .blocks
+                                        .into_iter()
+                                        .filter_map(|b| {
+                                            let o = b.original_text.trim().to_string();
+                                            let t = b.translated_text.trim().to_string();
+                                            if !o.is_empty() && !t.is_empty() {
+                                                Some((o, t))
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .collect();
+                                    if !out.is_empty() {
+                                        push_live_event_only(
+                                            &st_pf,
+                                            &run_id_pf,
+                                            &format!(
+                                                "✓ Конвейер: облако в фоне завершило пачку {pf_b_num}/{pf_b_tot} (+{} фраз)",
+                                                out.len()
+                                            ),
+                                        );
+                                    }
+                                    out
+                                }
+                                Err(_) => Vec::new(),
+                            }
+                        });
+                        Some(PendingCloudPrefetch {
+                            model_used: active_model.clone(),
+                            triggered,
+                            trigger,
+                            abort_untriggered,
+                            abort_notify,
+                            handle,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let pf_signal = next_pf_setup
+                    .as_ref()
+                    .map(|p| (p.triggered.clone(), p.trigger.clone()));
+                let st_prog = state.clone();
+                let run_id_prog = run_id.clone();
+                let range_lbl_prog = range_lbl.clone();
+                let t_batch_prog = t_batch;
+                let step_ms_prog = step_started_ms.clone();
+                let progress_cb: miko_translator::TranslateProgressCallback =
+                    Arc::new(move |ev: miko_translator::TranslateProgressEvent| {
+                        if let Some((ref pf_flag, ref pf_trig)) = pf_signal {
+                            if (ev.nsfw_local_active || ev.stage == "micro_retry")
+                                && !pf_flag.swap(true, AtomicOrd::SeqCst)
+                            {
+                                pf_trig.notify_one();
+                            }
+                        }
+                        let now_ms = t_batch_prog.elapsed().as_millis() as u64;
+                        if ev.reset_step_timer {
+                            step_ms_prog.store(now_ms, AtomicOrd::SeqCst);
+                        }
+                        let st_ref_ms = step_ms_prog.load(AtomicOrd::SeqCst);
+                        let step_el_sec = now_ms.saturating_sub(st_ref_ms) / 1000;
+                        let el_now = t_batch_prog.elapsed().as_secs();
+                        let cur_cloud_only = st_prog
+                            .config
+                            .read()
+                            .map(|c| c.cloud_only_no_local_fallback)
+                            .unwrap_or(cloud_only);
+                        let stage_lbl_full = if range_lbl_prog.is_empty() {
+                            ev.stage_label.clone()
+                        } else {
+                            format!("{} ({})", ev.stage_label, range_lbl_prog)
+                        };
+                        push_folder_state(&st_prog, |j| {
+                            j.elapsed_sec = el_now;
+                            if !matches!(j.status.as_str(), "stopping") {
+                                j.phase = ev.stage.to_string();
+                                j.message = format!(
+                                    "Пачка {b_num}/{batches_total} · {} ({}/{})",
+                                    ev.stage_label, ev.completed_phrases, ev.total_phrases
+                                );
+                            }
+                            j.active_model = ev.model.clone();
+                            push_live_event_obj(
+                                &mut j.live,
+                                &run_id_prog,
+                                ev.stage,
+                                &stage_lbl_full,
+                                &ev.model,
+                                step_el_sec,
+                                ev.total_phrases,
+                                ev.completed_phrases,
+                                cur_cloud_only,
+                                ev.event_text.as_deref(),
+                            );
+                            if let Some(obj) = j.live.as_object_mut() {
+                                obj.insert("batch_index".into(), json!(b_num));
+                                obj.insert("batches_total".into(), json!(batches_total));
+                                obj.insert(
+                                    "nsfw_mode".into(),
+                                    json!(ev.nsfw_local_active || preflight_force_local),
+                                );
+                            }
+                        });
+                    });
+                let batch_ctrl = TranslateRunControl::new(
+                    state.folder_stop_flag.clone(),
+                    state.folder_stop_notify.clone(),
+                );
+                let tr_fut = state.translator.translate_blocks_with_control(
                     TranslateBatchRequest {
                         blocks: req_blocks,
                         target_lang: opts.target_lang.clone(),
@@ -1274,15 +1674,31 @@ pub async fn process_chapter_folder_sync(
                         llamacpp_n_cpu_moe: cur_cfg.llamacpp_n_cpu_moe,
                     },
                     Some(&state.db),
+                    Some(progress_cb),
+                    Some(batch_ctrl),
                 );
                 let tr_outcome = tokio::select! {
                     res = tr_fut => Some(res),
                     _ = abort_fut => None,
                 };
+                if let Some(pf) = next_pf_setup {
+                    if !pf.triggered.load(AtomicOrd::SeqCst) || state.folder_stop_flag.load(AtomicOrd::SeqCst) {
+                        pf.abort_untriggered.store(true, AtomicOrd::SeqCst);
+                        pf.abort_notify.notify_waiters();
+                    } else {
+                        pending_prefetch = Some(pf);
+                    }
+                }
                 match tr_outcome {
                     Some(Ok(tr_res)) => {
                         batch_llm_ms = tr_res.elapsed_ms;
                         nsfw_local_used = tr_res.censored_fallback;
+                        let was_cancelled = tr_res.cancelled;
+                        let tr_done_cnt = tr_res
+                            .blocks
+                            .iter()
+                            .filter(|b| !b.translated_text.trim().is_empty())
+                            .count();
                         for (&orig_i, tr_blk) in
                             to_translate_indices.iter().zip(tr_res.blocks.into_iter())
                         {
@@ -1290,6 +1706,14 @@ pub async fn process_chapter_folder_sync(
                         }
                         active_model = tr_res.active_model;
                         detected_lang = tr_res.detected_lang;
+                        if was_cancelled {
+                            let pause_log = format!(
+                                "[ПАУЗА] Пачка {b_num}/{batches_total}: переведено {tr_done_cnt}/{b_cnt} фраз (сохранено в кэш)"
+                            );
+                            push_folder_state(&state, |j| {
+                                j.logs.push(pause_log.clone());
+                            });
+                        } else {
                         let nsfw_tag = if nsfw_local_used {
                             " [18+ фоллбэк]"
                         } else {
@@ -1331,6 +1755,7 @@ pub async fn process_chapter_folder_sync(
                             }
                             j.logs.push(llm_log.clone());
                         });
+                        }
                     }
                     Some(Err(err)) => {
                         failed_pages += prepared_pages.len();
@@ -1408,7 +1833,7 @@ pub async fn process_chapter_folder_sync(
             }
         }
 
-        if nsfw_local_used {
+        if nsfw_local_used && !state.folder_stop_flag.load(AtomicOrd::SeqCst) {
             let note = format!(
                 "🔞 Пачка {b_num}/{batches_total}: цензура облака → перевод через {active_model}"
             );
@@ -1436,11 +1861,19 @@ pub async fn process_chapter_folder_sync(
         // --- ЭТАП 3 ПАЧКИ: Очистка + Рендер + Запись каждой страницы пачки ---
         let pages_in_batch = prepared_pages.len().max(1) as u128;
         let avg_llm_ms_per_page = batch_llm_ms / pages_in_batch;
+        let stop_requested_before_render = state.folder_stop_flag.load(AtomicOrd::SeqCst);
 
         for p in prepared_pages {
             if state.folder_stop_flag.load(AtomicOrd::SeqCst) {
-                stopped_early = true;
-                break 'batch_loop;
+                let page_all_translated = p.blocks.iter().all(|b| {
+                    b.is_deleted
+                        || b.original_text.trim().is_empty()
+                        || !b.translated_text.trim().is_empty()
+                });
+                if !page_all_translated {
+                    stopped_early = true;
+                    break 'batch_loop;
+                }
             }
             let idx = p.global_idx;
             let fname = p.fname;
@@ -1727,6 +2160,15 @@ pub async fn process_chapter_folder_sync(
                 break 'batch_loop;
             }
         }
+        if stop_requested_before_render || state.folder_stop_flag.load(AtomicOrd::SeqCst) {
+            stopped_early = true;
+            break 'batch_loop;
+        }
+    }
+
+    if let Some(pf) = pending_prefetch.take() {
+        pf.abort_untriggered.store(true, AtomicOrd::SeqCst);
+        pf.abort_notify.notify_waiters();
     }
 
     ticker_alive.store(false, AtomicOrd::SeqCst);
@@ -2020,7 +2462,7 @@ pub async fn folder_stop(State(state): State<Arc<AppState>>) -> Json<Value> {
     let active = state
         .folder_job
         .read()
-        .is_ok_and(|j| matches!(j.status.as_str(), "running" | "stopping"));
+        .is_ok_and(|j| matches!(j.status.as_str(), "running" | "starting" | "stopping"));
     if !active {
         return Json(json!({
             "status": "idle",
@@ -2029,10 +2471,35 @@ pub async fn folder_stop(State(state): State<Arc<AppState>>) -> Json<Value> {
     }
     state.folder_stop_flag.store(true, AtomicOrd::SeqCst);
     state.folder_pause_flag.store(false, AtomicOrd::SeqCst);
+    state.folder_stop_notify.notify_waiters();
     push_folder_state(&state, |j| {
         j.status = "stopping".to_string();
         j.phase = "stopping".to_string();
         j.message = "Остановка и сохранение прогресса...".to_string();
+        let run_id_now = j
+            .live
+            .get("run_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let model_now = j.active_model.clone();
+        let cloud_only_now = j
+            .live
+            .get("cloud_only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        push_live_event_obj(
+            &mut j.live,
+            &run_id_now,
+            "stopping",
+            "⏸ Остановка: прерываю текущий запрос и сохраняю готовое...",
+            &model_now,
+            0,
+            0,
+            0,
+            cloud_only_now,
+            Some("⏸ Нажата пауза: сохраняю переведённые фразы в кэш и готовые страницы"),
+        );
     });
     Json(json!({
         "status": "stopping",

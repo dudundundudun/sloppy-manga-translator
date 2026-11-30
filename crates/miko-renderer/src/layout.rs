@@ -775,15 +775,23 @@ pub fn solve_bubble_layout_anchored<F: Fn(&str, f32, f32) -> f32>(
         if ok1 {
             return (true, lay1);
         }
-        // На кеглях <= якорного сначала пробуем чуть более плотный комиксный интервал (1.06) и мягкое сжатие ширины,
-        // чтобы удержать крупный читаемый размер букв вместо резкого уменьшения шрифта!
+        // На кеглях <= якорного пробуем плотный комиксный интервал (1.06) и сжатие ширины не сильнее стандарта 94%
+        // (до 88% допускается только для экстремально узких вертикальных столбиков < 76 px, вроде SFX).
         if !need_air {
             let (ok_tight, lay_tight) = try_fs_with_params(fs, 1.0, 1.06, false, allow_soft_hyphen);
             if ok_tight {
                 return (true, lay_tight);
             }
             if allow_condense {
-                for &sx in &[0.93f32, 0.88f32, 0.85f32] {
+                // Для нормальных бабблов не жмём текст сильнее стандарта сканлейта (94%);
+                // мягкий 88%-резерв разрешаем лишь для узких вертикальных японских колонок (< 140 px),
+                // чтобы длинные английские слова вроде "lecherous"/"strange" не рвались слоговым переносом.
+                let scales: &[f32] = if ref_w < 140 {
+                    &[0.94, 0.88, 0.85]
+                } else {
+                    &[0.94]
+                };
+                for &sx in scales {
                     let (ok_s, lay_s) = try_fs_with_params(fs, sx, 1.06, false, allow_soft_hyphen);
                     if ok_s {
                         return (true, lay_s);
@@ -796,7 +804,7 @@ pub fn solve_bubble_layout_anchored<F: Fn(&str, f32, f32) -> f32>(
                 }
             }
         } else if allow_condense {
-            let (ok_s, lay_s) = try_fs_with_params(fs, 0.93, 1.12, true, allow_soft_hyphen);
+            let (ok_s, lay_s) = try_fs_with_params(fs, 0.94, 1.12, true, allow_soft_hyphen);
             if ok_s {
                 return (true, lay_s);
             }
@@ -831,7 +839,7 @@ pub fn solve_bubble_layout_anchored<F: Fn(&str, f32, f32) -> f32>(
     }
 
     // Если максимальный кегль уложился только ценой слогового переноса (`LECH-EROUS`),
-    // предпочитаем сбросить кегль до уровня `anchor_fs - 4` (не ниже 16 px), чтобы все слова читались целиком!
+    // предпочитаем сбросить кегль до уровня `anchor_fs - 4` (не ниже 14 px), чтобы все слова читались целиком!
     if let Some(ref lay) = best_layout {
         if has_artificial_hyphen(&lay.lines, text) {
             let fs_best = lay.font_size;
@@ -839,7 +847,7 @@ pub fn solve_bubble_layout_anchored<F: Fn(&str, f32, f32) -> f32>(
                 Some(anc) => (anc - 4).min(fs_best - 2),
                 None => fs_best - 4,
             };
-            let floor_alt = raw_floor.max(lo_init.max(16));
+            let floor_alt = raw_floor.max(lo_init.max(14));
             for fs_alt in (floor_alt..=fs_best).rev() {
                 let (ok_no_hy, lay_no_hy) = try_fs_mode(fs_alt, false);
                 if ok_no_hy {
@@ -946,8 +954,8 @@ pub fn classify_bubble_role(
     BubbleTextRole::Dialogue
 }
 
-/// Вычисляет целевой «комфортный крупный» базовый кегль диалога под разрешение страницы:
-/// ~20–21 px для стандартного скана высотой 1650 px, с корректной обработкой двойных разворотов, вебтунов и тестовых кропов.
+/// Вычисляет единый базовый кегль диалога по стандарту сканлейта (~17 px для скана высотой 1650 px),
+/// оставляя воздух по краям баббла и корректно масштабируясь на двойные развороты, вебтуны и кропы.
 pub fn compute_page_target_base_fs(img_w: u32, img_h: u32, min_fs: i32, max_fs: i32) -> i32 {
     let max_dim = img_w.max(img_h);
     // Для небольших тестовых кропов (< 680 px) ориентируемся на стандартную страницу ~1650 px
@@ -955,15 +963,15 @@ pub fn compute_page_target_base_fs(img_w: u32, img_h: u32, min_fs: i32, max_fs: 
         1650.0f32
     } else if (img_w as f32) > (img_h as f32) * 1.15 {
         // Горизонтальный двойной разворот (например, 1280x904 или 2400x1700)
-        (img_h as f32).max(1220.0)
+        (img_h as f32).max(1320.0)
     } else if (img_h as f32) > (img_w as f32) * 2.2 {
         // Длинный вертикальный вебтун — масштаб чтения определяется шириной полосы
-        (img_w as f32 * 1.46).max(1450.0)
+        (img_w as f32 * 1.46).max(1600.0)
     } else {
         img_h as f32
     };
 
-    let raw_target = (eff_h * 0.0124).round() as i32;
+    let raw_target = (eff_h * 0.0106).round() as i32;
     let lo = min_fs.clamp(8, 120);
     let hi = max_fs.clamp(lo, 200);
     raw_target.clamp(lo, hi)
@@ -1001,6 +1009,9 @@ pub fn harmonize_page_roles(
         .map(|it| (it.raw_fs, (it.chars as f32).sqrt().max(1.0)))
         .collect();
 
+    let lo_bound = min_fs.clamp(8, 120);
+    let hi_bound = max_fs.clamp(lo_bound, 200);
+
     let page_base_fs = if weighted.len() >= 2 {
         weighted.sort_by_key(|&(fs, _)| fs);
         let total_w: f32 = weighted.iter().map(|&(_, w)| w).sum();
@@ -1014,41 +1025,36 @@ pub fn harmonize_page_roles(
                 break;
             }
         }
-        // Мягко привязываем базовый кегль к якорю разрешения, сдвигаясь на 1–2 px только если вся страница мелкая/крупная
-        ((anchor_fs * 2 + med_fs + 1) / 3).clamp(anchor_fs - 2, anchor_fs + 1)
+        // Жёстко удерживаем единый базовый кегль главы (сдвиг максимум на 1 px вниз на тесной странице, без раздува вверх)
+        ((anchor_fs * 3 + med_fs + 2) / 4).clamp((anchor_fs - 1).max(lo_bound), anchor_fs)
     } else {
         anchor_fs
     }
     .clamp(min_fs.max(10), max_fs.max(12));
-
-    let lo_bound = min_fs.clamp(8, 120);
-    let hi_bound = max_fs.clamp(lo_bound, 200);
 
     for (idx, it) in items.iter().enumerate() {
         if it.is_fixed {
             continue;
         }
         let cap = match it.role {
-            BubbleTextRole::Dialogue => {
-                // В огромных пустых бабблах даём +2 px, в обычных — строго page_base_fs + 1 px!
-                if it.cavity_area >= 48_000 {
-                    page_base_fs + 2
-                } else {
-                    page_base_fs + 1
-                }
-            }
+            // Строгий единый стандарт для всего обычного диалога — без раздувания в крупных пустых бабблах
+            BubbleTextRole::Dialogue => page_base_fs,
             BubbleTextRole::Shout => {
-                // Гигантский драматический крик на треть/половину страницы может расти до max_fs (30–32 px),
-                // обычные крики выделяются на +30% относительно диалога (~26–27 px при базе 20–21 px).
+                // Гигантский драматический крик (>27% высоты страницы или 1/14 площади) растёт до max_fs (32 px),
+                // обычные крики выделяются на +30% относительно основного диалога (~22 px при базе 17 px).
                 let is_mega_scream = page_h >= 680
-                    && (it.cav_h * 100 >= page_h * 32 || it.cavity_area * 14 >= page_area.max(1));
+                    && (it.cav_h * 100 >= page_h * 27 || it.cavity_area * 14 >= page_area.max(1));
                 if is_mega_scream {
                     hi_bound
                 } else {
                     ((page_base_fs as f32) * 1.30).round() as i32
                 }
             }
-            BubbleTextRole::Aside => (page_base_fs - 1).max(lo_bound),
+            // Шёпот, ремарки, мысли в скобках (~82% от базы, минимум на 2 px ниже диалога)
+            BubbleTextRole::Aside => ((page_base_fs as f32) * 0.82)
+                .round()
+                .clamp(lo_bound as f32, (page_base_fs - 2).max(lo_bound) as f32)
+                as i32,
         }
         .clamp(lo_bound, hi_bound);
 

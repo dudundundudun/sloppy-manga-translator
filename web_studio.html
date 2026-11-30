@@ -15608,6 +15608,7 @@ Style & Localization Guidelines:
     function updatePrimaryFolderButtonState() {
       const mainBtn = document.getElementById("btn-primary-folder");
       if (!mainBtn || isJobRunning) return;
+      mainBtn.disabled = false;
       mainBtn.classList.remove("stopping");
       const total = Array.isArray(folderPages) ? folderPages.length : 0;
       const done = Array.isArray(folderPages) ? folderPages.filter(p => Boolean(p.is_translated)).length : 0;
@@ -15636,8 +15637,13 @@ Style & Localization Guidelines:
 
     async function onPrimaryFolderButtonClick() {
       if (isJobRunning) {
+        const mainBtn = document.getElementById("btn-primary-folder");
+        if (mainBtn) {
+          mainBtn.disabled = true;
+          mainBtn.textContent = "⏳ Остановка и сохранение...";
+        }
         await fetch("/folder_stop", { method: "POST" });
-        sayMiko("Останавливаю перевод после текущей странички... Все переведенные страницы сохранены! ⏸");
+        sayMiko("Прерываю текущий запрос и сохраняю переведённые фразы и готовые страницы... ⏸");
         return;
       }
 
@@ -15827,8 +15833,9 @@ Style & Localization Guidelines:
       syncLiveMonitorExpandUi(Boolean(live.pause_after_batch) || Boolean(live.cloud_only));
 
       const dotEl = document.getElementById("lm-dot");
+      const isStopping = status === "stopping";
       if (dotEl) {
-        dotEl.className = "lm-dot " + (isStalled ? "stalled" : (isActive ? "running" : status));
+        dotEl.className = "lm-dot " + (isStopping ? "stopped" : (isStalled ? "stalled" : (isActive ? "running" : status)));
       }
 
       const closeBtn = document.getElementById("lm-btn-close");
@@ -15839,7 +15846,9 @@ Style & Localization Guidelines:
         const bIdx = Number(live.batch_index || 0);
         const bTot = Number(live.batches_total || 0);
         const stShort = LM_STAGE_SHORT_NAMES[curStage] ? ` · ${LM_STAGE_SHORT_NAMES[curStage]}` : "";
-        if (isActive) {
+        if (isStopping) {
+          badgeEl.textContent = bTot > 0 ? `⏸ Пачка ${bIdx}/${bTot} · Пауза…` : "⏸ Остановка и сохранение…";
+        } else if (isActive) {
           badgeEl.textContent = bTot > 0 ? `Пачка ${bIdx}/${bTot}${stShort}` : `В работе${stShort}`;
         } else if (status === "completed") {
           badgeEl.textContent = "✅ Перевод завершён";
@@ -16102,9 +16111,15 @@ Style & Localization Guidelines:
         isJobRunning = true;
         jobStartedClientTs = 0;
         const mainBtn = document.getElementById("btn-primary-folder");
-        if (mainBtn && !mainBtn.classList.contains("stopping")) {
+        if (mainBtn) {
           mainBtn.classList.add("stopping");
-          mainBtn.textContent = "⏸ Пауза (остановить и сохранить прогресс)";
+          if (status === "stopping") {
+            mainBtn.disabled = true;
+            mainBtn.textContent = "⏳ Остановка и сохранение...";
+          } else {
+            mainBtn.disabled = false;
+            mainBtn.textContent = "⏸ Пауза (остановить и сохранить прогресс)";
+          }
         }
         if (cur !== lastFolderPollCurrent && (cur > 0 || lastFolderPollCurrent > cur)) {
           lastFolderPollCurrent = cur;

@@ -499,11 +499,12 @@ impl RustRendererEngine {
                 blk.overflow_mode.as_deref().unwrap_or(&opts.overflow_mode) != "overflow";
 
             let cavity_area = cavity.iter().filter(|&&v| v > 0).count();
-            // В Проходе 1 сразу ограничиваем верхний поиск разумным потолком роли, а воздух требуем выше anchor_fs
+            // В Проходе 1 держим весь диалог строго у базового якорного кегля `anchor_fs`,
+            // не раздувая короткие реплики в больших бабблах; выше растут только крики (`Shout`).
             let pass1_max_fs = match role {
-                BubbleTextRole::Dialogue => (anchor_fs + 3).min(opts.max_font_size),
+                BubbleTextRole::Dialogue => anchor_fs.min(opts.max_font_size),
                 BubbleTextRole::Shout => opts.max_font_size,
-                BubbleTextRole::Aside => anchor_fs.min(opts.max_font_size),
+                BubbleTextRole::Aside => (anchor_fs - 2).clamp(opts.min_font_size, opts.max_font_size),
             }
             .max(opts.min_font_size);
 
@@ -527,7 +528,7 @@ impl RustRendererEngine {
             let is_fixed = blk.font_size.is_some();
 
             // Авто-спасатель мелкого шрифта (Auto-Rescue Pass < 1мс):
-            // срабатывает при аварийном провале кегля (`<= 13 px`) в т.ч. на уменьшенных разворотах (`cw >= 36 && ch >= 58`),
+            // срабатывает при провале кегля (`<= 13 px`) в узких колонках/разворотах (`cw >= 36 && ch >= 58`),
             // мягко возвращая 2 px запаса эрозии строго внутри реальной светлой полости баббла без захода на чёрные стенки!
             let rescue_floor = 13.max(opts.min_font_size);
             if !is_fixed && layout.font_size <= rescue_floor && cw >= 36 && ch >= 58 {
@@ -552,7 +553,7 @@ impl RustRendererEngine {
                 } else {
                     0.94f32
                 };
-                let rescue_cap = (anchor_fs - 2).clamp(15, pass1_max_fs);
+                let rescue_cap = (anchor_fs - 1).clamp(14, pass1_max_fs);
                 let rescued = solve_bubble_layout_anchored(
                     &formatted,
                     &relaxed_mask,

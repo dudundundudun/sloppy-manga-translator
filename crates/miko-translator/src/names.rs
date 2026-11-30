@@ -1,5 +1,4 @@
 use crate::canon::{builtin_canon_en, CanonCategory};
-use crate::prompts::kana_to_romaji;
 use miko_core::GlossaryEntry;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -98,6 +97,47 @@ const KATAKANA_STOPLIST: &[&str] = &[
     "サービス",
     "プレゼント",
     "メッセージ",
+    "アナタ",
+    "ワタシ",
+    "ボク",
+    "オレ",
+    "キミ",
+    "オマエ",
+    "カラダ",
+    "ココロ",
+    "ロリコン",
+    "タイムマシン",
+    "タイムパラドックス",
+    "タイムトラベル",
+    "タイムトラベラー",
+    "タイムワープ",
+    "ナノマシン",
+    "ワープゾーン",
+    "スマホ",
+    "テレビ",
+    "パソコン",
+    "デバイス",
+    "システム",
+    "システムダウン",
+    "テスト",
+    "リセット",
+    "クローン",
+    "エネルギー",
+    "マッサージ",
+    "コスチューム",
+    "トラウマ",
+    "ノーブラ",
+    "ブルマ",
+    "ペニス",
+    "ラッキー",
+    "ホールド",
+    "パパ",
+    "パパー",
+    "ママ",
+    "ママー",
+    "オラ",
+    "オラァ",
+    "ピーマン",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,23 +357,11 @@ pub fn extract_katakana_name_candidates(lines: &[String]) -> Vec<NameCandidate> 
     out
 }
 
-fn title_case_romaji_name(jp_kata: &str) -> String {
-    jp_kata
-        .split('・')
-        .filter(|part| !part.trim().is_empty())
-        .map(|part| {
-            let rom = kana_to_romaji(part.trim());
-            let mut chars = rom.chars();
-            match chars.next() {
-                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
-                None => String::new(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Строит автоматический `NameLock`-глоссарий для главы с учётом фандом-таблицы и пользовательского глоссария.
+/// Строит автоматический `NameLock`-глоссарий для главы по проверенной фандом-таблице
+/// с учётом приоритета пользовательского глоссария.
+///
+/// Неизвестные катакана-слова НЕ транслитерируются вслепую в ромадзи, чтобы не ломать
+/// заимствования и нарицательные термины (`タイムマシン`, `ロリコン`, `タイムパラドックス`, `アナタ`).
 pub fn resolve_name_lock(
     cands: &[NameCandidate],
     series_hint: Option<&str>,
@@ -359,18 +387,6 @@ pub fn resolve_name_lock(
                     src: src.to_string(),
                     dst: canon_name.clone(),
                     note: format!("auto-lock:fandom:{}", series.id),
-                });
-                continue;
-            }
-        }
-        if cand.count >= 2 {
-            let rom = title_case_romaji_name(src);
-            if rom.chars().count() >= 2 {
-                seen_src.insert(src.to_string());
-                out.push(GlossaryEntry {
-                    src: src.to_string(),
-                    dst: rom,
-                    note: "auto-lock:katakana".to_string(),
                 });
             }
         }

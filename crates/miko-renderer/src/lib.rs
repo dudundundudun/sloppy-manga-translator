@@ -755,8 +755,9 @@ mod tests {
 
     #[test]
     fn test_target_anchored_page_consistency_and_shout_hierarchy() {
-        // На полноценной странице манги (1168x1650) короткие и длинные диалоги должны держаться
-        // в ровном коридоре ~19..22px без раздувания "This one." до 30px, а крик "Whaaaaat?!" — быть заметно крупнее!
+        // На полноценной странице манги (1168x1650) весь обычный диалог (и короткий, и длинный)
+        // держится на едином базовом размере сканлейта (~17 px), ремарка в скобках ниже (~14 px),
+        // а крик "Whaaaaat?!" — отчётливо крупнее (~21–22 px)!
         let fonts_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -800,6 +801,14 @@ mod tests {
                 translated_text: "Whaaaaat?!".into(),
                 ..Default::default()
             },
+            TextBlock {
+                id: 5,
+                bbox: [100, 550, 260, 700],
+                bubble_polygon: Some(vec![[105, 555], [255, 555], [255, 695], [105, 695]]),
+                original_text: "（ひそひそ…）".into(),
+                translated_text: "(Whispering softly…)".into(),
+                ..Default::default()
+            },
         ];
 
         let opts = RenderOptions {
@@ -815,22 +824,27 @@ mod tests {
         let fs_long = blocks[1].rendered_font_size.unwrap();
         let fs_compound = blocks[2].rendered_font_size.unwrap();
         let fs_shout = blocks[3].rendered_font_size.unwrap();
+        let fs_aside = blocks[4].rendered_font_size.unwrap();
 
         assert!(
-            (18..=22).contains(&fs_short),
-            "short dialogue inflated too much: fs_short={fs_short}"
+            (16..=18).contains(&fs_short),
+            "short dialogue must lock to pro base ~17px: fs_short={fs_short}"
         );
         assert!(
-            (18..=22).contains(&fs_long),
-            "long dialogue out of base band: fs_long={fs_long}"
+            (16..=18).contains(&fs_long),
+            "long dialogue out of pro base band: fs_long={fs_long}"
         );
         assert!(
-            fs_compound >= 17,
+            fs_compound >= 15,
             "great-granddaughter compound crushed font size: fs_compound={fs_compound}"
         );
         assert!(
-            (fs_short - fs_long).abs() <= 3,
-            "dialogue sizes jumped too much: short={fs_short} vs long={fs_long}"
+            (fs_short - fs_long).abs() <= 1,
+            "dialogue sizes must stay virtually identical: short={fs_short} vs long={fs_long}"
+        );
+        assert!(
+            fs_aside <= fs_short - 2 && fs_aside >= 12,
+            "aside/whisper should be cleanly smaller than dialogue: aside={fs_aside} vs short={fs_short}"
         );
         assert!(
             fs_shout >= fs_short + 3,

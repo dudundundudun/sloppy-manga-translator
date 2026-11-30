@@ -8,15 +8,17 @@ use crate::prompts::{
 };
 use crate::qa_lint::{lint_pair, QaIssue, QaMode, QaResult};
 use crate::EndpointCircuitBreaker;
+use futures_util::stream::{self, StreamExt};
 use miko_core::{CanonOverride, GlossaryEntry, StudioDb, TextBlock};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
+use tokio::sync::Notify;
 
 #[derive(Debug, Error)]
 pub enum TranslatorError {
@@ -130,7 +132,81 @@ pub struct TranslateBatchResult {
     pub qa_fixed: usize,
     pub qa_retried: usize,
     pub fallback_warning: Option<String>,
+    pub cancelled: bool,
 }
+
+/// Управление немедленной безопасной отменой (паузой) внутрипачкового перевода.
+#[derive(Clone, Default)]
+pub struct TranslateRunControl {
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+    pub cancel_notify: Option<Arc<Notify>>,
+}
+
+impl TranslateRunControl {
+    pub fn new(cancel_flag: Arc<AtomicBool>, cancel_notify: Arc<Notify>) -> Self {
+        Self {
+            cancel_flag: Some(cancel_flag),
+            cancel_notify: Some(cancel_notify),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::SeqCst))
+    }
+
+    pub async fn wait_cancelled(&self) {
+        loop {
+            if self.is_cancelled() {
+                return;
+            }
+            if let Some(ref notify) = self.cancel_notify {
+                tokio::select! {
+                    _ = notify.notified() => {
+                        if self.is_cancelled() {
+                            return;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+            } else if self.cancel_flag.is_some() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    pub async fn await_or_cancel<F, T>(&self, fut: F) -> Option<T>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        if self.is_cancelled() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            _ = self.wait_cancelled() => None,
+            out = fut => Some(out),
+        }
+    }
+}
+
+/// Прогресс внутрипачкового перевода для живого монитора UI и лога операций.
+#[derive(Debug, Clone)]
+pub struct TranslateProgressEvent {
+    pub stage: &'static str,
+    pub stage_label: String,
+    pub model: String,
+    pub completed_phrases: usize,
+    pub total_phrases: usize,
+    pub nsfw_local_active: bool,
+    pub reset_step_timer: bool,
+    pub event_text: Option<String>,
+}
+
+pub type TranslateProgressCallback = Arc<dyn Fn(TranslateProgressEvent) + Send + Sync>;
 
 /// Нативный async HTTP-переводчик манги (OpenAI-compatible Cloud + Local Ollama + llama.cpp + SQLite WAL).
 pub struct RustTranslator {
@@ -165,6 +241,7 @@ struct ChunkRunConfig<'a> {
     t_lang: &'a str,
     cloud_model: &'a str,
     allow_local: bool,
+    is_explicit_local: bool,
     is_explicit_ollama: bool,
     is_explicit_llamacpp: bool,
     req_bare: &'a str,
@@ -174,6 +251,11 @@ struct ChunkRunConfig<'a> {
     canon_db: &'a crate::canon::CanonDb,
     eff_ctx_u32: u32,
     eff_n_moe: u32,
+    base_done_phrases: usize,
+    total_phrases: usize,
+    progress_cb: Option<&'a TranslateProgressCallback>,
+    db: Option<&'a StudioDb>,
+    ctrl: &'a TranslateRunControl,
 }
 
 struct ChunkRunCounters<'a> {
@@ -210,6 +292,134 @@ fn build_context_window(
     ctx
 }
 
+const MAX_CLOUD_CONCURRENCY: usize = 3;
+const CLOUD_REFUSAL_SUBCHUNK_SIZE: usize = 8;
+const CLOUD_REFUSAL_SUBSPLIT_MIN_MISSING: usize = 9;
+
+struct PreCloudOutcome {
+    parsed_map: HashMap<String, (String, String)>,
+    got_some: bool,
+    censored_chunk: bool,
+}
+
+fn commit_parsed_items_and_cache(
+    cfg: &ChunkRunConfig<'_>,
+    unique_items: &mut [UniqueBatchItem],
+    chunk_orig_indices: &[usize],
+    parsed_map: &HashMap<String, (String, String)>,
+    active_model: &str,
+) {
+    for (pos, &orig_idx) in chunk_orig_indices.iter().enumerate() {
+        let k = pos.to_string();
+        if let Some((tr, used_model)) = parsed_map.get(&k) {
+            let u_item = &mut unique_items[orig_idx];
+            let final_tr = restore_source_ellipses(&u_item.src, tr);
+            let already_same = u_item
+                .translated
+                .as_ref()
+                .is_some_and(|(prev_tr, prev_m)| prev_tr == &final_tr && prev_m == used_model);
+            u_item.translated = Some((final_tr.clone(), used_model.clone()));
+            if already_same {
+                continue;
+            }
+            if let Some(store) = cfg.db {
+                for cache_m in [active_model, used_model.as_str(), cfg.cloud_model] {
+                    if cache_m.trim().is_empty() {
+                        continue;
+                    }
+                    let ckey = compute_translation_cache_key_with_prompts(
+                        &u_item.src,
+                        cfg.t_lang,
+                        cache_m,
+                        &cfg.req.glossary,
+                        cfg.prompt_cfg,
+                    );
+                    let _ = store.put_cached_translation(
+                        &ckey,
+                        &u_item.src,
+                        cfg.t_lang,
+                        &final_tr,
+                        used_model,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_chunk_progress_with_extra(
+    cfg: &ChunkRunConfig<'_>,
+    unique_items: &[UniqueBatchItem],
+    chunk_orig_indices: &[usize],
+    parsed_map: &HashMap<String, (String, String)>,
+    extra_completed: usize,
+    stage: &'static str,
+    stage_label: String,
+    model: String,
+    nsfw_local_active: bool,
+    reset_step_timer: bool,
+    event_text: Option<String>,
+) {
+    let Some(cb) = cfg.progress_cb else {
+        return;
+    };
+    let already_done: usize = unique_items
+        .iter()
+        .filter(|it| it.translated.is_some())
+        .map(|it| it.block_indices.len())
+        .sum();
+    let in_chunk_done: usize = chunk_orig_indices
+        .iter()
+        .enumerate()
+        .filter(|(pos, &orig_idx)| {
+            unique_items[orig_idx].translated.is_none()
+                && parsed_map.contains_key(&pos.to_string())
+        })
+        .map(|(_, &orig_idx)| unique_items[orig_idx].block_indices.len())
+        .sum();
+    let completed_phrases = (cfg.base_done_phrases + already_done + in_chunk_done + extra_completed)
+        .min(cfg.total_phrases);
+    cb(TranslateProgressEvent {
+        stage,
+        stage_label,
+        model,
+        completed_phrases,
+        total_phrases: cfg.total_phrases,
+        nsfw_local_active,
+        reset_step_timer,
+        event_text,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_chunk_progress(
+    cfg: &ChunkRunConfig<'_>,
+    unique_items: &[UniqueBatchItem],
+    chunk_orig_indices: &[usize],
+    parsed_map: &HashMap<String, (String, String)>,
+    stage: &'static str,
+    stage_label: String,
+    model: String,
+    nsfw_local_active: bool,
+    reset_step_timer: bool,
+    event_text: Option<String>,
+) {
+    emit_chunk_progress_with_extra(
+        cfg,
+        unique_items,
+        chunk_orig_indices,
+        parsed_map,
+        0,
+        stage,
+        stage_label,
+        model,
+        nsfw_local_active,
+        reset_step_timer,
+        event_text,
+    );
+}
+
 impl LocalTarget {
     fn active_label(&self) -> String {
         match self {
@@ -241,9 +451,9 @@ impl RustTranslator {
             .to_string();
 
         let http_cloud = reqwest::Client::builder()
-            .timeout(Duration::from_secs(24))
-            .connect_timeout(Duration::from_secs(8))
-            .pool_idle_timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(90))
+            .connect_timeout(Duration::from_secs(12))
+            .pool_idle_timeout(Duration::from_secs(30))
             .tcp_keepalive(Duration::from_secs(15))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -259,7 +469,7 @@ impl RustTranslator {
             http_local,
             ollama_base_url: base,
             llamacpp: Arc::new(LlamaCppManager::new(base_dir)),
-            cloud_breaker: EndpointCircuitBreaker::new(2, Duration::from_secs(90)),
+            cloud_breaker: EndpointCircuitBreaker::new(3, Duration::from_secs(60)),
             ollama_breaker: EndpointCircuitBreaker::new(3, Duration::from_secs(30)),
             llamacpp_breaker: EndpointCircuitBreaker::new(3, Duration::from_secs(30)),
             censorship_breaker: EndpointCircuitBreaker::new(2, Duration::from_secs(180)),
@@ -664,6 +874,45 @@ impl RustTranslator {
         (chosen, warn_msg)
     }
 
+    /// Предварительно поднимает и прогревает локальный `llama-server`, если выбран/доступен GGUF.
+    /// Безопасно вызывать в фоне параллельно облачному запросу (`tokio::sync::Mutex` внутри `LlamaCppManager`).
+    pub async fn prewarm_local_target(
+        &self,
+        req_model: &str,
+        fallback_model: &str,
+        local_num_ctx: u32,
+        llamacpp_n_cpu_moe: u32,
+    ) -> Option<String> {
+        if !self.llamacpp.is_installed() {
+            return None;
+        }
+        let (req_prefix, req_bare) = strip_model_prefix(req_model);
+        let is_explicit_ollama = matches!(req_prefix, Some("ollama"));
+        let is_explicit_llamacpp = matches!(req_prefix, Some("llamacpp"));
+        let (target_opt, _) = self
+            .resolve_local_target(
+                is_explicit_ollama,
+                is_explicit_llamacpp,
+                req_bare,
+                fallback_model,
+            )
+            .await;
+        if let Some(LocalTarget::LlamaCpp(rel)) = target_opt {
+            let eff_ctx = self.effective_local_num_ctx(local_num_ctx);
+            let eff_moe = self.effective_llamacpp_n_cpu_moe(llamacpp_n_cpu_moe);
+            match self.llamacpp.ensure_running(&rel, eff_ctx, eff_moe).await {
+                Ok(_) => {
+                    tracing::info!("Фоновый прогрев llama-server завершён: llamacpp::{}", rel);
+                    return Some(format!("llamacpp::{rel}"));
+                }
+                Err(err) => {
+                    tracing::warn!("Фоновый прогрев llama-server ({}): {}", rel, err);
+                }
+            }
+        }
+        None
+    }
+
     /// Проверяет локальную Ollama и при необходимости автоматически поднимает `ollama serve` в фоне.
     pub async fn ensure_ollama_models(&self) -> Vec<String> {
         let initial = self.list_ollama_models().await;
@@ -731,9 +980,32 @@ impl RustTranslator {
     /// Переводит список блоков с детекцией языка, SQLite-кэшем, батчингом и Cloud->Ollama фоллбэком.
     pub async fn translate_blocks(
         &self,
-        mut req: TranslateBatchRequest,
+        req: TranslateBatchRequest,
         db: Option<&StudioDb>,
     ) -> Result<TranslateBatchResult, TranslatorError> {
+        self.translate_blocks_with_progress(req, db, None).await
+    }
+
+    /// Переводит список блоков с отчётом о ходе чанков/локальных допереводов в `progress_cb`.
+    pub async fn translate_blocks_with_progress(
+        &self,
+        req: TranslateBatchRequest,
+        db: Option<&StudioDb>,
+        progress_cb: Option<TranslateProgressCallback>,
+    ) -> Result<TranslateBatchResult, TranslatorError> {
+        self.translate_blocks_with_control(req, db, progress_cb, None)
+            .await
+    }
+
+    /// Переводит список блоков с отчётом о ходе перевода и токеном немедленной безопасной отмены.
+    pub async fn translate_blocks_with_control(
+        &self,
+        mut req: TranslateBatchRequest,
+        db: Option<&StudioDb>,
+        progress_cb: Option<TranslateProgressCallback>,
+        run_ctrl: Option<TranslateRunControl>,
+    ) -> Result<TranslateBatchResult, TranslatorError> {
+        let run_ctrl = run_ctrl.unwrap_or_default();
         let t0 = Instant::now();
         let prompt_cfg = req.prompt_config();
         let mut fb_prompt_cfg = prompt_cfg.clone();
@@ -904,6 +1176,7 @@ impl RustTranslator {
             let eff_n_moe = self.effective_llamacpp_n_cpu_moe(req.llamacpp_n_cpu_moe);
             let phrase_split_active =
                 has_cloud && allow_local && req.split_nsfw_phrases_to_local && !req.force_local_nsfw_bypass;
+            let total_batch_phrases = cache_hits + missing_indices.len();
 
             let mut local_target_resolved: Option<Option<LocalTarget>> = None;
             let mut cloud_used_any = false;
@@ -913,6 +1186,7 @@ impl RustTranslator {
                 t_lang: &t_lang,
                 cloud_model: &cloud_model,
                 allow_local,
+                is_explicit_local,
                 is_explicit_ollama,
                 is_explicit_llamacpp,
                 req_bare,
@@ -922,6 +1196,11 @@ impl RustTranslator {
                 canon_db,
                 eff_ctx_u32,
                 eff_n_moe,
+                base_done_phrases: cache_hits,
+                total_phrases: total_batch_phrases,
+                progress_cb: progress_cb.as_ref(),
+                db,
+                ctrl: &run_ctrl,
             };
 
             if phrase_split_active {
@@ -932,34 +1211,30 @@ impl RustTranslator {
                     .map(|(i, _)| i)
                     .collect();
 
-                if !normal_idxs.is_empty() {
-                    let tot_norm_chunks = normal_idxs.len().div_ceil(30).max(1);
-                    for (c_idx, sub_idxs) in normal_idxs.chunks(30).enumerate() {
-                        let mut st = ChunkRunCounters {
-                            active_model: &mut active_model,
-                            api_calls: &mut api_calls,
-                            censored_fallback: &mut censored_fallback,
-                            qa_issues: &mut qa_issues,
-                            qa_fixed: &mut qa_fixed,
-                            qa_retried: &mut qa_retried,
-                            fallback_warning: &mut fallback_warning,
-                            local_target_resolved: &mut local_target_resolved,
-                            cloud_used_any: &mut cloud_used_any,
-                            local_used_any: &mut local_used_any,
-                        };
-                        self.process_chunk_indices(
-                            &mut unique_items,
-                            sub_idxs,
-                            c_idx,
-                            tot_norm_chunks,
-                            !self.cloud_breaker.is_open(),
-                            false,
-                            false,
-                            &run_cfg,
-                            &mut st,
-                        )
-                        .await;
-                    }
+                if !normal_idxs.is_empty() && !run_ctrl.is_cancelled() {
+                    let norm_chunks: Vec<&[usize]> = normal_idxs.chunks(30).collect();
+                    let mut st = ChunkRunCounters {
+                        active_model: &mut active_model,
+                        api_calls: &mut api_calls,
+                        censored_fallback: &mut censored_fallback,
+                        qa_issues: &mut qa_issues,
+                        qa_fixed: &mut qa_fixed,
+                        qa_retried: &mut qa_retried,
+                        fallback_warning: &mut fallback_warning,
+                        local_target_resolved: &mut local_target_resolved,
+                        cloud_used_any: &mut cloud_used_any,
+                        local_used_any: &mut local_used_any,
+                    };
+                    self.run_chunk_groups(
+                        &mut unique_items,
+                        &norm_chunks,
+                        !self.cloud_breaker.is_open(),
+                        false,
+                        false,
+                        &run_cfg,
+                        &mut st,
+                    )
+                    .await;
                 }
 
                 let local_idxs: Vec<usize> = unique_items
@@ -969,28 +1244,69 @@ impl RustTranslator {
                     .map(|(i, _)| i)
                     .collect();
 
-                if !local_idxs.is_empty() {
+                if !local_idxs.is_empty() && !run_ctrl.is_cancelled() {
                     censored_fallback = true;
+                    let empty_map: HashMap<String, (String, String)> = HashMap::new();
+                    let local_rem_phrases: usize = local_idxs
+                        .iter()
+                        .map(|&idx| unique_items[idx].block_indices.len())
+                        .sum();
                     if local_target_resolved.is_none() {
-                        let (picked, warn) = self
-                            .resolve_local_target(false, false, req_bare, &req.fallback_model)
-                            .await;
-                        if fallback_warning.is_none() {
-                            fallback_warning = warn;
+                        emit_chunk_progress(
+                            &run_cfg,
+                            &unique_items,
+                            &[],
+                            &empty_map,
+                            "micro_retry",
+                            format!("⚡ Облако готово · запуск локальной 18+ ИИ ({local_rem_phrases} фраз)"),
+                            active_model.clone(),
+                            true,
+                            true,
+                            Some(format!(
+                                "⚡ Облако + 18+: осталось {local_rem_phrases} фраз → локальная модель"
+                            )),
+                        );
+                        if let Some((picked, warn)) = run_ctrl
+                            .await_or_cancel(self.resolve_local_target(
+                                false,
+                                false,
+                                req_bare,
+                                &req.fallback_model,
+                            ))
+                            .await
+                        {
+                            if fallback_warning.is_none() {
+                                fallback_warning = warn;
+                            }
+                            local_target_resolved = Some(picked);
                         }
-                        local_target_resolved = Some(picked);
+                    } else {
+                        emit_chunk_progress(
+                            &run_cfg,
+                            &unique_items,
+                            &[],
+                            &empty_map,
+                            "micro_retry",
+                            format!("🔥 Переход к локальной 18+ ИИ ({local_rem_phrases} фраз)"),
+                            local_used_any.clone().unwrap_or_else(|| active_model.clone()),
+                            true,
+                            true,
+                            Some(format!(
+                                "⚡ Облако + 18+: осталось {local_rem_phrases} фраз → локальная модель"
+                            )),
+                        );
                     }
-                    let loc_chunk_sz = local_target_resolved
-                        .as_ref()
-                        .and_then(|o| o.as_ref())
-                        .map(|t| {
-                            inference_profile_for_model(&t.active_label(), eff_num_ctx)
-                                .recommended_chunk_size
-                                .max(8)
-                        })
-                        .unwrap_or(14);
-                    let tot_loc_chunks = local_idxs.len().div_ceil(loc_chunk_sz).max(1);
-                    for (c_idx, sub_idxs) in local_idxs.chunks(loc_chunk_sz).enumerate() {
+                    if !run_ctrl.is_cancelled() {
+                        let loc_chunk_sz = local_target_resolved
+                            .as_ref()
+                            .and_then(|o| o.as_ref())
+                            .map(|t| {
+                                inference_profile_for_model(&t.active_label(), eff_num_ctx)
+                                    .recommended_chunk_size
+                                    .max(8)
+                            })
+                            .unwrap_or(14);
+                        let loc_chunks: Vec<&[usize]> = local_idxs.chunks(loc_chunk_sz).collect();
                         let mut st = ChunkRunCounters {
                             active_model: &mut active_model,
                             api_calls: &mut api_calls,
@@ -1003,11 +1319,9 @@ impl RustTranslator {
                             cloud_used_any: &mut cloud_used_any,
                             local_used_any: &mut local_used_any,
                         };
-                        self.process_chunk_indices(
+                        self.run_chunk_groups(
                             &mut unique_items,
-                            sub_idxs,
-                            c_idx,
-                            tot_loc_chunks,
+                            &loc_chunks,
                             false,
                             true,
                             false,
@@ -1050,33 +1364,29 @@ impl RustTranslator {
                     censored_fallback = true;
                 }
                 let all_idxs: Vec<usize> = (0..unique_items.len()).collect();
-                let total_chunks = all_idxs.len().div_ceil(chunk_size).max(1);
-                for (c_idx, sub_idxs) in all_idxs.chunks(chunk_size).enumerate() {
-                    let mut st = ChunkRunCounters {
-                        active_model: &mut active_model,
-                        api_calls: &mut api_calls,
-                        censored_fallback: &mut censored_fallback,
-                        qa_issues: &mut qa_issues,
-                        qa_fixed: &mut qa_fixed,
-                        qa_retried: &mut qa_retried,
-                        fallback_warning: &mut fallback_warning,
-                        local_target_resolved: &mut local_target_resolved,
-                        cloud_used_any: &mut cloud_used_any,
-                        local_used_any: &mut local_used_any,
-                    };
-                    self.process_chunk_indices(
-                        &mut unique_items,
-                        sub_idxs,
-                        c_idx,
-                        total_chunks,
-                        has_cloud && !bypass_censored_cloud,
-                        allow_local,
-                        true,
-                        &run_cfg,
-                        &mut st,
-                    )
-                    .await;
-                }
+                let all_chunks: Vec<&[usize]> = all_idxs.chunks(chunk_size).collect();
+                let mut st = ChunkRunCounters {
+                    active_model: &mut active_model,
+                    api_calls: &mut api_calls,
+                    censored_fallback: &mut censored_fallback,
+                    qa_issues: &mut qa_issues,
+                    qa_fixed: &mut qa_fixed,
+                    qa_retried: &mut qa_retried,
+                    fallback_warning: &mut fallback_warning,
+                    local_target_resolved: &mut local_target_resolved,
+                    cloud_used_any: &mut cloud_used_any,
+                    local_used_any: &mut local_used_any,
+                };
+                self.run_chunk_groups(
+                    &mut unique_items,
+                    &all_chunks,
+                    has_cloud && !bypass_censored_cloud,
+                    allow_local,
+                    true,
+                    &run_cfg,
+                    &mut st,
+                )
+                .await;
             }
 
             for u_item in &unique_items {
@@ -1122,11 +1432,12 @@ impl RustTranslator {
                 .filter(|&&i| !blocks[i].translated_text.trim().is_empty())
                 .count();
             untranslated_count = missing_indices.len().saturating_sub(translated_now);
-            if translated_now == 0 && t_lang != "romaji" {
+            if translated_now == 0 && t_lang != "romaji" && !run_ctrl.is_cancelled() {
                 return Err(TranslatorError::UnavailableOrRefused);
             }
         }
 
+        let cancelled = run_ctrl.is_cancelled();
         Ok(TranslateBatchResult {
             blocks,
             active_model,
@@ -1140,7 +1451,567 @@ impl RustTranslator {
             qa_fixed,
             qa_retried,
             fallback_warning,
+            cancelled,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_chunk_groups(
+        &self,
+        unique_items: &mut [UniqueBatchItem],
+        chunks: &[&[usize]],
+        try_cloud: bool,
+        fallback_to_local: bool,
+        trip_censorship_breaker: bool,
+        cfg: &ChunkRunConfig<'_>,
+        st: &mut ChunkRunCounters<'_>,
+    ) {
+        let total_chunks = chunks.len().max(1);
+        let mut pre_clouds = if try_cloud
+            && chunks.len() > 1
+            && !self.cloud_breaker.is_open()
+            && !cfg.ctrl.is_cancelled()
+        {
+            self.run_cloud_chunks_parallel(unique_items, chunks, trip_censorship_breaker, cfg, st)
+                .await
+        } else {
+            (0..chunks.len()).map(|_| None).collect()
+        };
+
+        let mut allow_refusal_subsplit = true;
+        for (c_idx, &sub_idxs) in chunks.iter().enumerate() {
+            let pre = pre_clouds[c_idx].take();
+            if cfg.ctrl.is_cancelled() {
+                if let Some(ref pre_out) = pre {
+                    commit_parsed_items_and_cache(
+                        cfg,
+                        unique_items,
+                        sub_idxs,
+                        &pre_out.parsed_map,
+                        st.active_model,
+                    );
+                }
+                continue;
+            }
+            self.process_chunk_indices(
+                unique_items,
+                sub_idxs,
+                c_idx,
+                total_chunks,
+                try_cloud,
+                fallback_to_local,
+                trip_censorship_breaker,
+                &mut allow_refusal_subsplit,
+                pre,
+                cfg,
+                st,
+            )
+            .await;
+        }
+    }
+
+    async fn run_cloud_chunks_parallel(
+        &self,
+        unique_items: &mut [UniqueBatchItem],
+        chunks: &[&[usize]],
+        trip_censorship_breaker: bool,
+        cfg: &ChunkRunConfig<'_>,
+        st: &mut ChunkRunCounters<'_>,
+    ) -> Vec<Option<PreCloudOutcome>> {
+        let total_chunks = chunks.len();
+        let total_cloud_phrases: usize = chunks
+            .iter()
+            .flat_map(|c| c.iter())
+            .map(|&oi| unique_items[oi].block_indices.len())
+            .sum();
+
+        struct CloudChunkSpec {
+            chunk_idx: usize,
+            expected_keys: Vec<String>,
+            chunk_phrases: usize,
+            sys_p: String,
+            user_p: String,
+        }
+
+        let mut specs = Vec::with_capacity(total_chunks);
+        for (c_idx, &sub_idxs) in chunks.iter().enumerate() {
+            if sub_idxs.is_empty() {
+                continue;
+            }
+            let rolling_ctx = build_context_window(&cfg.req.context_lines, unique_items, sub_idxs[0]);
+            let mut items = Vec::with_capacity(sub_idxs.len());
+            let mut expected_keys = Vec::with_capacity(sub_idxs.len());
+            let mut chunk_phrases = 0usize;
+            for (pos, &orig_idx) in sub_idxs.iter().enumerate() {
+                let k = pos.to_string();
+                expected_keys.push(k.clone());
+                chunk_phrases += unique_items[orig_idx].block_indices.len();
+                items.push((
+                    k,
+                    unique_items[orig_idx].src.clone(),
+                    unique_items[orig_idx].budget,
+                ));
+            }
+            let (sys_p, user_p) = build_translation_prompts_with_config(
+                cfg.t_lang,
+                &items,
+                &cfg.req.glossary,
+                &rolling_ctx,
+                cfg.prompt_cfg,
+            );
+            specs.push(CloudChunkSpec {
+                chunk_idx: c_idx,
+                expected_keys,
+                chunk_phrases,
+                sys_p,
+                user_p,
+            });
+        }
+
+        let empty_map = HashMap::new();
+        emit_chunk_progress(
+            cfg,
+            unique_items,
+            &[],
+            &empty_map,
+            "llm",
+            format!(
+                "☁️ Облако · параллельно {total_chunks} чанка(ов) ({total_cloud_phrases} фраз)"
+            ),
+            cfg.cloud_model.to_string(),
+            *st.censored_fallback,
+            true,
+            Some(format!(
+                "⚡ Облако: старт {total_chunks} чанков параллельно (до {MAX_CLOUD_CONCURRENCY} одновременно)"
+            )),
+        );
+
+        let cloud_url = cfg.req.cloud_url.as_str();
+        let cloud_api_key = cfg.req.cloud_api_key.as_str();
+        let cloud_model = cfg.cloud_model;
+        let retry_on_timeout = !cfg.allow_local;
+
+        let mut stream = stream::iter(specs.into_iter().map(|spec| async move {
+            if cfg.ctrl.is_cancelled() || self.cloud_breaker.is_open() {
+                return (spec.chunk_idx, spec.expected_keys, spec.chunk_phrases, None, 0.0);
+            }
+            let t0 = Instant::now();
+            let res = self
+                .call_cloud_openai(
+                    cloud_url,
+                    cloud_api_key,
+                    cloud_model,
+                    &spec.sys_p,
+                    &spec.user_p,
+                    retry_on_timeout,
+                )
+                .await;
+            (
+                spec.chunk_idx,
+                spec.expected_keys,
+                spec.chunk_phrases,
+                Some(res),
+                t0.elapsed().as_secs_f32(),
+            )
+        }))
+        .buffer_unordered(MAX_CLOUD_CONCURRENCY);
+
+        let mut outcomes: Vec<Option<PreCloudOutcome>> = (0..total_chunks).map(|_| None).collect();
+        let mut parallel_done_phrases = 0usize;
+        while let Some(Some((chunk_idx, expected_keys, chunk_phrases, res_opt, elapsed_sec))) =
+            cfg.ctrl.await_or_cancel(stream.next()).await
+        {
+            if let Some(cloud_res) = res_opt {
+                *st.api_calls += 1;
+                let (outcome, got_phrases) = self.apply_cloud_chunk_outcome(
+                    cloud_res,
+                    &expected_keys,
+                    chunks[chunk_idx],
+                    unique_items,
+                    chunk_idx,
+                    total_chunks,
+                    chunk_phrases,
+                    elapsed_sec,
+                    trip_censorship_breaker,
+                    cfg,
+                    st,
+                    parallel_done_phrases,
+                );
+                if !outcome.parsed_map.is_empty() {
+                    commit_parsed_items_and_cache(
+                        cfg,
+                        unique_items,
+                        chunks[chunk_idx],
+                        &outcome.parsed_map,
+                        st.active_model,
+                    );
+                }
+                parallel_done_phrases += got_phrases;
+                outcomes[chunk_idx] = Some(outcome);
+            }
+        }
+        outcomes
+    }
+
+    /// Дробит отказной 18+ облачный чанк (>=9 фраз) на мелкие подчанки по 8 фраз,
+    /// чтобы локальной модели достались только реально цензурируемые реплики, а не весь чанк.
+    #[allow(clippy::too_many_arguments)]
+    async fn try_cloud_refusal_subsplit(
+        &self,
+        unique_items: &mut [UniqueBatchItem],
+        chunk_orig_indices: &[usize],
+        chunk_idx: usize,
+        total_chunks: usize,
+        items: &[(String, String, Option<usize>)],
+        rolling_ctx: &[String],
+        parsed_map: &mut HashMap<String, (String, String)>,
+        cfg: &ChunkRunConfig<'_>,
+        st: &mut ChunkRunCounters<'_>,
+    ) -> bool {
+        let missing_items: Vec<(String, String, Option<usize>)> = items
+            .iter()
+            .filter(|(k, _, _)| !parsed_map.contains_key(k))
+            .cloned()
+            .collect();
+        if missing_items.len() < CLOUD_REFUSAL_SUBSPLIT_MIN_MISSING
+            || cfg.ctrl.is_cancelled()
+            || self.cloud_breaker.is_open()
+        {
+            return false;
+        }
+
+        let subchunks: Vec<Vec<(String, String, Option<usize>)>> = missing_items
+            .chunks(CLOUD_REFUSAL_SUBCHUNK_SIZE)
+            .map(|c| c.to_vec())
+            .collect();
+        let total_sub = subchunks.len();
+
+        emit_chunk_progress(
+            cfg,
+            unique_items,
+            chunk_orig_indices,
+            parsed_map,
+            "llm",
+            format!(
+                "🔀 Дробление 18+ чанка {}/{total_chunks} → {total_sub} облачных подчанка",
+                chunk_idx + 1
+            ),
+            cfg.cloud_model.to_string(),
+            *st.censored_fallback,
+            false,
+            Some(format!(
+                "🔀 Чанк {}/{total_chunks}: дробим {} отказных фраз на {total_sub} подчанка по ≤{CLOUD_REFUSAL_SUBCHUNK_SIZE} для облака",
+                chunk_idx + 1,
+                missing_items.len()
+            )),
+        );
+
+        let cloud_url = cfg.req.cloud_url.as_str();
+        let cloud_api_key = cfg.req.cloud_api_key.as_str();
+        let cloud_model = cfg.cloud_model;
+        let sub_ctx = rolling_ctx.to_vec();
+
+        let specs: Vec<_> = subchunks
+            .into_iter()
+            .map(|sub| {
+                let sub_keys: Vec<String> = sub.iter().map(|(k, _, _)| k.clone()).collect();
+                let (sys_p, user_p) = build_translation_prompts_with_config(
+                    cfg.t_lang,
+                    &sub,
+                    &cfg.req.glossary,
+                    &sub_ctx,
+                    cfg.prompt_cfg,
+                );
+                (sub_keys, sys_p, user_p)
+            })
+            .collect();
+
+        let mut stream = stream::iter(specs.into_iter().map(|(sub_keys, sys_p, user_p)| async move {
+            if cfg.ctrl.is_cancelled() || self.cloud_breaker.is_open() {
+                return (sub_keys, None);
+            }
+            let res = self
+                .call_cloud_openai(cloud_url, cloud_api_key, cloud_model, &sys_p, &user_p, false)
+                .await;
+            (sub_keys, Some(res))
+        }))
+        .buffer_unordered(MAX_CLOUD_CONCURRENCY);
+
+        let mut rescued_keys = 0usize;
+        let mut rescued_phrases = 0usize;
+        while let Some(Some((sub_keys, res_opt))) = cfg.ctrl.await_or_cancel(stream.next()).await {
+            let Some(cloud_res) = res_opt else {
+                continue;
+            };
+            *st.api_calls += 1;
+            match cloud_res {
+                Ok(raw) => {
+                    let m = parse_flat_json_translations_for_lang(
+                        &raw,
+                        &sub_keys,
+                        cfg.t_lang,
+                        false,
+                    );
+                    if !m.is_empty() {
+                        self.cloud_breaker.record_success();
+                        *st.cloud_used_any = true;
+                        for (k, v) in m {
+                            if let Some(pos) = k.parse::<usize>().ok() {
+                                if let Some(&oi) = chunk_orig_indices.get(pos) {
+                                    rescued_phrases += unique_items[oi].block_indices.len();
+                                }
+                            }
+                            parsed_map.insert(k, (v, cfg.cloud_model.to_string()));
+                            rescued_keys += 1;
+                        }
+                        commit_parsed_items_and_cache(
+                            cfg,
+                            unique_items,
+                            chunk_orig_indices,
+                            parsed_map,
+                            st.active_model,
+                        );
+                    }
+                }
+                Err(TranslatorError::Refused) => {}
+                Err(err) => {
+                    tracing::warn!("Облачный подчанк при дроблении отказа не ответил: {}", err);
+                    self.cloud_breaker.record_failure();
+                }
+            }
+        }
+
+        if rescued_keys > 0 {
+            emit_chunk_progress(
+                cfg,
+                unique_items,
+                chunk_orig_indices,
+                parsed_map,
+                "llm",
+                format!(
+                    "✓ Облако дожало подчанками (+{rescued_phrases} фраз в чанке {}/{total_chunks})",
+                    chunk_idx + 1
+                ),
+                cfg.cloud_model.to_string(),
+                *st.censored_fallback,
+                false,
+                Some(format!(
+                    "✓ Облако ({}) дожало подчанками {rescued_phrases} фраз (локальной модели осталось меньше)",
+                    strip_model_prefix(cfg.cloud_model).1
+                )),
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_cloud_chunk_outcome(
+        &self,
+        cloud_res: Result<String, TranslatorError>,
+        expected_keys: &[String],
+        chunk_orig_indices: &[usize],
+        unique_items: &[UniqueBatchItem],
+        chunk_idx: usize,
+        total_chunks: usize,
+        cloud_chunk_phrases: usize,
+        elapsed_sec: f32,
+        trip_censorship_breaker: bool,
+        cfg: &ChunkRunConfig<'_>,
+        st: &mut ChunkRunCounters<'_>,
+        extra_completed_so_far: usize,
+    ) -> (PreCloudOutcome, usize) {
+        let mut parsed_map: HashMap<String, (String, String)> = HashMap::new();
+        let mut cloud_got_some = false;
+        let mut cloud_censored_chunk = false;
+        let mut got_now = 0usize;
+
+        match cloud_res {
+            Ok(raw) => {
+                let m = parse_flat_json_translations_for_lang(
+                    &raw,
+                    expected_keys,
+                    cfg.t_lang,
+                    false,
+                );
+                let raw_has_refusal = is_refusal_response(&raw);
+                if !m.is_empty() {
+                    cloud_got_some = true;
+                    *st.cloud_used_any = true;
+                    self.cloud_breaker.record_success();
+                    if m.len() == expected_keys.len() {
+                        if trip_censorship_breaker {
+                            self.censorship_breaker.record_success();
+                        }
+                    } else {
+                        if raw_has_refusal {
+                            cloud_censored_chunk = true;
+                        }
+                        if cfg.allow_local {
+                            *st.censored_fallback = true;
+                            if trip_censorship_breaker {
+                                self.censorship_breaker.record_failure();
+                            }
+                        }
+                    }
+                    *st.active_model = cfg.cloud_model.to_string();
+                    for (k, v) in m {
+                        parsed_map.insert(k, (v, cfg.cloud_model.to_string()));
+                    }
+                    got_now = chunk_orig_indices
+                        .iter()
+                        .enumerate()
+                        .filter(|(pos, _)| parsed_map.contains_key(&pos.to_string()))
+                        .map(|(_, &orig_idx)| unique_items[orig_idx].block_indices.len())
+                        .sum();
+                    let short_cm = strip_model_prefix(cfg.cloud_model).1;
+                    emit_chunk_progress_with_extra(
+                        cfg,
+                        unique_items,
+                        chunk_orig_indices,
+                        &parsed_map,
+                        extra_completed_so_far,
+                        "llm",
+                        format!(
+                            "☁️ Облако · чанк {}/{total_chunks} ({got_now}/{cloud_chunk_phrases} фраз)",
+                            chunk_idx + 1,
+                        ),
+                        cfg.cloud_model.to_string(),
+                        *st.censored_fallback,
+                        false,
+                        Some(format!(
+                            "✓ Облако ({short_cm}): чанк {}/{total_chunks} → {got_now}/{cloud_chunk_phrases} фраз за {elapsed_sec:.1}с",
+                            chunk_idx + 1,
+                        )),
+                    );
+                } else if !raw_has_refusal {
+                    self.cloud_breaker.record_failure();
+                    emit_chunk_progress_with_extra(
+                        cfg,
+                        unique_items,
+                        chunk_orig_indices,
+                        &parsed_map,
+                        extra_completed_so_far,
+                        "llm",
+                        format!(
+                            "⚠️ Облако не вернуло JSON (чанк {}/{total_chunks})",
+                            chunk_idx + 1,
+                        ),
+                        cfg.cloud_model.to_string(),
+                        *st.censored_fallback,
+                        false,
+                        Some(format!(
+                            "⚠️ Облако: пустой/невалидный ответ (чанк {}/{total_chunks})",
+                            chunk_idx + 1,
+                        )),
+                    );
+                } else {
+                    cloud_censored_chunk = true;
+                    *st.censored_fallback = true;
+                    let refusal_ev = if trip_censorship_breaker
+                        && cfg.allow_local
+                        && self.censorship_breaker.record_failure()
+                    {
+                        tracing::info!(
+                            "Облако ({}) зацензурило 2 страницы подряд — включаю прямой 18+ режим через локальную ИИ на 3 мин",
+                            cfg.cloud_model
+                        );
+                        "🚫 Облако зацензурило 2 пачки подряд → прямой перевод 18+ через локальную ИИ".to_string()
+                    } else {
+                        tracing::info!(
+                            "Облако ({}) зацензурило батч — переводим отказные фразы локально",
+                            cfg.cloud_model
+                        );
+                        format!(
+                            "🚫 Облако отказало в 18+ (чанк {}/{total_chunks}): {cloud_chunk_phrases} фраз → локальная ИИ",
+                            chunk_idx + 1,
+                        )
+                    };
+                    emit_chunk_progress_with_extra(
+                        cfg,
+                        unique_items,
+                        chunk_orig_indices,
+                        &parsed_map,
+                        extra_completed_so_far,
+                        "micro_retry",
+                        refusal_ev.clone(),
+                        cfg.cloud_model.to_string(),
+                        true,
+                        true,
+                        Some(refusal_ev),
+                    );
+                }
+            }
+            Err(TranslatorError::Refused) => {
+                cloud_censored_chunk = true;
+                *st.censored_fallback = true;
+                let refusal_ev = if trip_censorship_breaker
+                    && cfg.allow_local
+                    && self.censorship_breaker.record_failure()
+                {
+                    tracing::info!(
+                        "Облако ({}) вернуло 2 отказа цензуры подряд — прямой переход на локальную ИИ на 3 мин",
+                        cfg.cloud_model
+                    );
+                    "🚫 Облако вернуло 2 отказа 18+ подряд → переход на локальную ИИ".to_string()
+                } else {
+                    tracing::info!(
+                        "Облако ({}) вернуло отказ цензуры — отложенный перевод локальной моделью",
+                        cfg.cloud_model
+                    );
+                    format!(
+                        "🚫 Облако отклонило 18+ (чанк {}/{total_chunks}): {cloud_chunk_phrases} фраз → локальная ИИ",
+                        chunk_idx + 1,
+                    )
+                };
+                emit_chunk_progress_with_extra(
+                    cfg,
+                    unique_items,
+                    chunk_orig_indices,
+                    &parsed_map,
+                    extra_completed_so_far,
+                    "micro_retry",
+                    refusal_ev.clone(),
+                    cfg.cloud_model.to_string(),
+                    true,
+                    true,
+                    Some(refusal_ev),
+                );
+            }
+            Err(err) => {
+                tracing::warn!("Облачный переводчик не ответил: {}", err);
+                self.cloud_breaker.record_failure();
+                emit_chunk_progress_with_extra(
+                    cfg,
+                    unique_items,
+                    chunk_orig_indices,
+                    &parsed_map,
+                    extra_completed_so_far,
+                    "llm",
+                    format!(
+                        "⚠️ Ошибка облака (чанк {}/{total_chunks}): передача в резерв",
+                        chunk_idx + 1,
+                    ),
+                    cfg.cloud_model.to_string(),
+                    *st.censored_fallback,
+                    true,
+                    Some(format!(
+                        "⚠️ Облако не ответило (чанк {}/{total_chunks}): {err}",
+                        chunk_idx + 1,
+                    )),
+                );
+            }
+        }
+
+        (
+            PreCloudOutcome {
+                parsed_map,
+                got_some: cloud_got_some,
+                censored_chunk: cloud_censored_chunk,
+            },
+            got_now,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1153,6 +2024,8 @@ impl RustTranslator {
         try_cloud: bool,
         fallback_to_local: bool,
         trip_censorship_breaker: bool,
+        allow_refusal_subsplit: &mut bool,
+        pre_cloud: Option<PreCloudOutcome>,
         cfg: &ChunkRunConfig<'_>,
         st: &mut ChunkRunCounters<'_>,
     ) {
@@ -1174,122 +2047,155 @@ impl RustTranslator {
             ));
         }
 
-        let (sys_p, user_p) = build_translation_prompts_with_config(
-            cfg.t_lang,
-            &items,
-            &cfg.req.glossary,
-            &rolling_ctx,
-            cfg.prompt_cfg,
-        );
-
-        let mut parsed_map: HashMap<String, (String, String)> = HashMap::new();
-        let mut cloud_got_some = false;
-        let mut cloud_censored_chunk = false;
-        if try_cloud && !self.cloud_breaker.is_open() {
-            *st.api_calls += 1;
-            match self
-                .call_cloud_openai(
+        let cloud_chunk_phrases: usize = chunk_orig_indices
+            .iter()
+            .map(|&idx| unique_items[idx].block_indices.len())
+            .sum();
+        let (mut parsed_map, cloud_got_some, cloud_censored_chunk) = if let Some(pre) = pre_cloud {
+            (pre.parsed_map, pre.got_some, pre.censored_chunk)
+        } else if try_cloud && !self.cloud_breaker.is_open() && !cfg.ctrl.is_cancelled() {
+            let (sys_p, user_p) = build_translation_prompts_with_config(
+                cfg.t_lang,
+                &items,
+                &cfg.req.glossary,
+                &rolling_ctx,
+                cfg.prompt_cfg,
+            );
+            let empty_map = HashMap::new();
+            emit_chunk_progress(
+                cfg,
+                unique_items,
+                chunk_orig_indices,
+                &empty_map,
+                "llm",
+                format!(
+                    "☁️ Облако · чанк {}/{} ({} фраз)",
+                    chunk_idx + 1,
+                    total_chunks,
+                    cloud_chunk_phrases
+                ),
+                cfg.cloud_model.to_string(),
+                *st.censored_fallback,
+                true,
+                None,
+            );
+            let t_cloud = Instant::now();
+            if let Some(cloud_res) = cfg
+                .ctrl
+                .await_or_cancel(self.call_cloud_openai(
                     &cfg.req.cloud_url,
                     &cfg.req.cloud_api_key,
                     cfg.cloud_model,
                     &sys_p,
                     &user_p,
                     !cfg.allow_local,
-                )
+                ))
                 .await
             {
-                Ok(raw) => {
-                    let m = parse_flat_json_translations_for_lang(
-                        &raw,
-                        &expected_keys,
-                        cfg.t_lang,
-                        false,
-                    );
-                    let raw_has_refusal = is_refusal_response(&raw);
-                    if !m.is_empty() {
-                        cloud_got_some = true;
-                        *st.cloud_used_any = true;
-                        self.cloud_breaker.record_success();
-                        if m.len() == expected_keys.len() {
-                            if trip_censorship_breaker {
-                                self.censorship_breaker.record_success();
-                            }
-                        } else {
-                            if raw_has_refusal {
-                                cloud_censored_chunk = true;
-                            }
-                            if cfg.allow_local {
-                                *st.censored_fallback = true;
-                                if trip_censorship_breaker {
-                                    self.censorship_breaker.record_failure();
-                                }
-                            }
-                        }
-                        *st.active_model = cfg.cloud_model.to_string();
-                        for (k, v) in m {
-                            parsed_map.insert(k, (v, cfg.cloud_model.to_string()));
-                        }
-                    } else if !raw_has_refusal {
-                        self.cloud_breaker.record_failure();
-                    } else {
-                        cloud_censored_chunk = true;
-                        *st.censored_fallback = true;
-                        if trip_censorship_breaker
-                            && cfg.allow_local
-                            && self.censorship_breaker.record_failure()
-                        {
-                            tracing::info!(
-                                "Облако ({}) зацензурило 2 страницы подряд — включаю прямой 18+ режим через локальную ИИ на 3 мин",
-                                cfg.cloud_model
-                            );
-                        } else {
-                            tracing::info!(
-                                "Облако ({}) зацензурило батч — переводим отказные фразы локально",
-                                cfg.cloud_model
-                            );
-                        }
-                    }
-                }
-                Err(TranslatorError::Refused) => {
-                    cloud_censored_chunk = true;
-                    *st.censored_fallback = true;
-                    if trip_censorship_breaker
-                        && cfg.allow_local
-                        && self.censorship_breaker.record_failure()
-                    {
-                        tracing::info!(
-                            "Облако ({}) вернуло 2 отказа цензуры подряд — прямой переход на локальную ИИ на 3 мин",
-                            cfg.cloud_model
-                        );
-                    } else {
-                        tracing::info!(
-                            "Облако ({}) вернуло отказ цензуры — отложенный перевод локальной моделью",
-                            cfg.cloud_model
-                        );
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!("Облачный переводчик не ответил: {}", err);
-                    self.cloud_breaker.record_failure();
-                }
+                *st.api_calls += 1;
+                let (out, _) = self.apply_cloud_chunk_outcome(
+                    cloud_res,
+                    &expected_keys,
+                    chunk_orig_indices,
+                    unique_items,
+                    chunk_idx,
+                    total_chunks,
+                    cloud_chunk_phrases,
+                    t_cloud.elapsed().as_secs_f32(),
+                    trip_censorship_breaker,
+                    cfg,
+                    st,
+                    0,
+                );
+                (out.parsed_map, out.got_some, out.censored_chunk)
+            } else {
+                (HashMap::new(), false, false)
             }
+        } else {
+            (HashMap::new(), false, false)
+        };
+
+        if !parsed_map.is_empty() {
+            commit_parsed_items_and_cache(
+                cfg,
+                unique_items,
+                chunk_orig_indices,
+                &parsed_map,
+                st.active_model,
+            );
+        }
+        if cfg.ctrl.is_cancelled() {
+            return;
+        }
+
+        // Шаг 1.5: Если облако отклонило 18+ большой чанк — расщепляем на подчанки по 8 фраз,
+        // чтобы в локальную модель уходили только действительно цензурируемые реплики.
+        if parsed_map.len() < expected_keys.len()
+            && try_cloud
+            && cloud_censored_chunk
+            && *allow_refusal_subsplit
+            && !self.cloud_breaker.is_open()
+            && !cfg.ctrl.is_cancelled()
+        {
+            let rescued_any = self
+                .try_cloud_refusal_subsplit(
+                    unique_items,
+                    chunk_orig_indices,
+                    chunk_idx,
+                    total_chunks,
+                    &items,
+                    &rolling_ctx,
+                    &mut parsed_map,
+                    cfg,
+                    st,
+                )
+                .await;
+            if !rescued_any {
+                *allow_refusal_subsplit = false;
+            }
+        }
+        if cfg.ctrl.is_cancelled() {
+            return;
         }
 
         // Шаг 2: Локальный перевод (фоллбэк или прямой 18+ проход)
         if parsed_map.len() < expected_keys.len() && fallback_to_local && cfg.allow_local {
+            let loc_stage = if cfg.is_explicit_local && !try_cloud {
+                "llm"
+            } else {
+                "micro_retry"
+            };
+            let is_nsfw_flag = !cfg.is_explicit_local || *st.censored_fallback;
             if st.local_target_resolved.is_none() {
-                let (picked, warn) = self
-                    .resolve_local_target(
+                emit_chunk_progress(
+                    cfg,
+                    unique_items,
+                    chunk_orig_indices,
+                    &parsed_map,
+                    loc_stage,
+                    "⏳ Подготовка и загрузка локальной модели...".to_string(),
+                    cfg.req.fallback_model.clone(),
+                    is_nsfw_flag,
+                    true,
+                    None,
+                );
+                if let Some((picked, warn)) = cfg
+                    .ctrl
+                    .await_or_cancel(self.resolve_local_target(
                         cfg.is_explicit_ollama,
                         cfg.is_explicit_llamacpp,
                         cfg.req_bare,
                         &cfg.req.fallback_model,
-                    )
-                    .await;
-                if st.fallback_warning.is_none() {
-                    *st.fallback_warning = warn;
+                    ))
+                    .await
+                {
+                    if st.fallback_warning.is_none() {
+                        *st.fallback_warning = warn;
+                    }
+                    *st.local_target_resolved = Some(picked);
+                } else {
+                    return;
                 }
-                *st.local_target_resolved = Some(picked);
             }
             let target_opt = st.local_target_resolved.as_ref().and_then(|o| o.clone());
 
@@ -1319,13 +2225,45 @@ impl RustTranslator {
                             fb_ctx.drain(0..d);
                         }
                         let t_label = target.active_label();
+                        let short_t = strip_model_prefix(&t_label).1;
+                        let loc_icon = if try_cloud { "🔥 Локально 18+" } else { "🏠 Локально" };
                         let fb_chunk_size =
                             inference_profile_for_model(&t_label, Some(cfg.eff_ctx_u32))
                                 .recommended_chunk_size
                                 .max(8);
-                        for fb_sub in fb_items.chunks(fb_chunk_size) {
+                        let fb_total = fb_items.chunks(fb_chunk_size).len();
+                        for (fb_idx, fb_sub) in fb_items.chunks(fb_chunk_size).enumerate() {
+                            if cfg.ctrl.is_cancelled() {
+                                return;
+                            }
                             let fb_keys: Vec<String> =
                                 fb_sub.iter().map(|(k, _, _)| k.clone()).collect();
+                            let fb_sub_phrases: usize = fb_sub
+                                .iter()
+                                .filter_map(|(k, _, _)| {
+                                    k.parse::<usize>()
+                                        .ok()
+                                        .and_then(|pos| chunk_orig_indices.get(pos))
+                                        .map(|&oi| unique_items[oi].block_indices.len())
+                                })
+                                .sum();
+                            emit_chunk_progress(
+                                cfg,
+                                unique_items,
+                                chunk_orig_indices,
+                                &parsed_map,
+                                loc_stage,
+                                format!(
+                                    "{loc_icon} · чанк {}/{total_chunks} · подчанк {}/{} ({fb_sub_phrases} фраз)",
+                                    chunk_idx + 1,
+                                    fb_idx + 1,
+                                    fb_total
+                                ),
+                                t_label.clone(),
+                                is_nsfw_flag,
+                                true,
+                                None,
+                            );
                             let (fb_sys, fb_user) = build_translation_prompts_with_config(
                                 cfg.t_lang,
                                 fb_sub,
@@ -1333,17 +2271,22 @@ impl RustTranslator {
                                 &fb_ctx,
                                 cfg.fb_prompt_cfg,
                             );
-                            *st.api_calls += 1;
-                            match self
-                                .call_local_target(
+                            let t_loc = Instant::now();
+                            let Some(loc_res) = cfg
+                                .ctrl
+                                .await_or_cancel(self.call_local_target(
                                     &target,
                                     &fb_sys,
                                     &fb_user,
                                     cfg.eff_ctx_u32,
                                     cfg.eff_n_moe,
-                                )
+                                ))
                                 .await
-                            {
+                            else {
+                                return;
+                            };
+                            *st.api_calls += 1;
+                            match loc_res {
                                 Ok(raw) => {
                                     let m = parse_flat_json_translations_for_lang(
                                         &raw,
@@ -1355,9 +2298,44 @@ impl RustTranslator {
                                         self.record_local_target_result(&target, true);
                                         *st.active_model = t_label.clone();
                                         *st.local_used_any = Some(t_label.clone());
+                                        let mut sub_got_phrases = 0usize;
                                         for (k, v) in m {
+                                            if let Some(pos) = k.parse::<usize>().ok() {
+                                                if let Some(&oi) = chunk_orig_indices.get(pos) {
+                                                    sub_got_phrases +=
+                                                        unique_items[oi].block_indices.len();
+                                                }
+                                            }
                                             parsed_map.insert(k, (v, t_label.clone()));
                                         }
+                                        commit_parsed_items_and_cache(
+                                            cfg,
+                                            unique_items,
+                                            chunk_orig_indices,
+                                            &parsed_map,
+                                            st.active_model,
+                                        );
+                                        emit_chunk_progress(
+                                            cfg,
+                                            unique_items,
+                                            chunk_orig_indices,
+                                            &parsed_map,
+                                            loc_stage,
+                                            format!(
+                                                "{loc_icon} · подчанк {}/{} завершён",
+                                                fb_idx + 1,
+                                                fb_total
+                                            ),
+                                            t_label.clone(),
+                                            is_nsfw_flag,
+                                            false,
+                                            Some(format!(
+                                                "✓ {short_t}: +{sub_got_phrases} фраз за {:.1}с (чанк {}/{})",
+                                                t_loc.elapsed().as_secs_f32(),
+                                                chunk_idx + 1,
+                                                total_chunks
+                                            )),
+                                        );
                                     } else {
                                         self.record_local_target_result(&target, false);
                                     }
@@ -1369,6 +2347,18 @@ impl RustTranslator {
                                         err
                                     );
                                     self.record_local_target_result(&target, false);
+                                    emit_chunk_progress(
+                                        cfg,
+                                        unique_items,
+                                        chunk_orig_indices,
+                                        &parsed_map,
+                                        loc_stage,
+                                        format!("⚠️ Ошибка {short_t} (подчанк {}/{fb_total})", fb_idx + 1),
+                                        t_label.clone(),
+                                        is_nsfw_flag,
+                                        false,
+                                        Some(format!("⚠️ Локальная модель ({short_t}): {err}")),
+                                    );
                                 }
                             }
                         }
@@ -1376,9 +2366,12 @@ impl RustTranslator {
                 }
             }
         }
+        if cfg.ctrl.is_cancelled() {
+            return;
+        }
 
         // Шаг 3 (micro_retry): добираем единичные пропуски микро-пачками по 6 фраз
-        if parsed_map.len() < expected_keys.len() {
+        if parsed_map.len() < expected_keys.len() && !cfg.ctrl.is_cancelled() {
             let missing_items: Vec<(String, String, Option<usize>)> = items
                 .iter()
                 .filter(|(k, _, _)| !parsed_map.contains_key(k))
@@ -1386,6 +2379,9 @@ impl RustTranslator {
                 .collect();
 
             for sub in missing_items.chunks(6) {
+                if cfg.ctrl.is_cancelled() {
+                    return;
+                }
                 let sub_keys: Vec<String> = sub.iter().map(|(k, _, _)| k.clone()).collect();
                 let mut mr_ctx = rolling_ctx.clone();
                 for (pos, &orig_idx) in chunk_orig_indices.iter().enumerate() {
@@ -1404,6 +2400,7 @@ impl RustTranslator {
                     && !self.cloud_breaker.is_open()
                     && !cloud_censored_chunk
                     && cloud_got_some
+                    && !cfg.ctrl.is_cancelled()
                 {
                     let (mr_sys, mr_user) = build_translation_prompts_with_config(
                         cfg.t_lang,
@@ -1412,18 +2409,22 @@ impl RustTranslator {
                         &mr_ctx,
                         cfg.prompt_cfg,
                     );
-                    *st.api_calls += 1;
-                    match self
-                        .call_cloud_openai(
+                    let Some(cloud_res) = cfg
+                        .ctrl
+                        .await_or_cancel(self.call_cloud_openai(
                             &cfg.req.cloud_url,
                             &cfg.req.cloud_api_key,
                             cfg.cloud_model,
                             &mr_sys,
                             &mr_user,
                             !cfg.allow_local,
-                        )
+                        ))
                         .await
-                    {
+                    else {
+                        return;
+                    };
+                    *st.api_calls += 1;
+                    match cloud_res {
                         Ok(raw) => {
                             let m = parse_flat_json_translations_for_lang(
                                 &raw,
@@ -1437,6 +2438,13 @@ impl RustTranslator {
                                 for (k, v) in m {
                                     parsed_map.insert(k, (v, cfg.cloud_model.to_string()));
                                 }
+                                commit_parsed_items_and_cache(
+                                    cfg,
+                                    unique_items,
+                                    chunk_orig_indices,
+                                    &parsed_map,
+                                    st.active_model,
+                                );
                             } else if is_refusal_response(&raw) {
                                 *st.censored_fallback = true;
                             }
@@ -1456,16 +2464,24 @@ impl RustTranslator {
                     .filter(|(k, _, _)| !parsed_map.contains_key(k))
                     .cloned()
                     .collect();
-                if !still_missing.is_empty() && fallback_to_local && cfg.allow_local {
+                if !still_missing.is_empty()
+                    && fallback_to_local
+                    && cfg.allow_local
+                    && !cfg.ctrl.is_cancelled()
+                {
                     if st.local_target_resolved.is_none() {
-                        let (picked, warn) = self
-                            .resolve_local_target(
+                        let Some((picked, warn)) = cfg
+                            .ctrl
+                            .await_or_cancel(self.resolve_local_target(
                                 cfg.is_explicit_ollama,
                                 cfg.is_explicit_llamacpp,
                                 cfg.req_bare,
                                 &cfg.req.fallback_model,
-                            )
-                            .await;
+                            ))
+                            .await
+                        else {
+                            return;
+                        };
                         if st.fallback_warning.is_none() {
                             *st.fallback_warning = warn;
                         }
@@ -1476,8 +2492,21 @@ impl RustTranslator {
                     if let Some(target) = target_opt {
                         if !self.is_local_target_breaker_open(&target) {
                             let t_label = target.active_label();
+                            let short_t = strip_model_prefix(&t_label).1;
                             let still_keys: Vec<String> =
                                 still_missing.iter().map(|(k, _, _)| k.clone()).collect();
+                            emit_chunk_progress(
+                                cfg,
+                                unique_items,
+                                chunk_orig_indices,
+                                &parsed_map,
+                                "micro_retry",
+                                format!("🔄 Доперевод пропусков · {short_t} ({} фраз)", still_missing.len()),
+                                t_label.clone(),
+                                *st.censored_fallback || !cfg.is_explicit_local,
+                                true,
+                                None,
+                            );
                             let (fb_sys, fb_user) = build_translation_prompts_with_config(
                                 cfg.t_lang,
                                 &still_missing,
@@ -1485,17 +2514,21 @@ impl RustTranslator {
                                 &mr_ctx,
                                 cfg.fb_prompt_cfg,
                             );
-                            *st.api_calls += 1;
-                            match self
-                                .call_local_target(
+                            let Some(loc_res) = cfg
+                                .ctrl
+                                .await_or_cancel(self.call_local_target(
                                     &target,
                                     &fb_sys,
                                     &fb_user,
                                     cfg.eff_ctx_u32,
                                     cfg.eff_n_moe,
-                                )
+                                ))
                                 .await
-                            {
+                            else {
+                                return;
+                            };
+                            *st.api_calls += 1;
+                            match loc_res {
                                 Ok(raw) => {
                                     let mut m = parse_flat_json_translations_for_lang(
                                         &raw,
@@ -1523,6 +2556,13 @@ impl RustTranslator {
                                         for (k, v) in m {
                                             parsed_map.insert(k, (v, t_label.clone()));
                                         }
+                                        commit_parsed_items_and_cache(
+                                            cfg,
+                                            unique_items,
+                                            chunk_orig_indices,
+                                            &parsed_map,
+                                            st.active_model,
+                                        );
                                     } else {
                                         self.record_local_target_result(&target, false);
                                     }
@@ -1540,6 +2580,9 @@ impl RustTranslator {
                     }
                 }
             }
+        }
+        if cfg.ctrl.is_cancelled() {
+            return;
         }
 
         // Шаг 4 (Post-QA Linter для EN): детерминированные фиксы + микро-переперевод (<= 6 строк)
@@ -1587,6 +2630,18 @@ impl RustTranslator {
             }
 
             if !qa_retries.is_empty() {
+                emit_chunk_progress(
+                    cfg,
+                    unique_items,
+                    chunk_orig_indices,
+                    &parsed_map,
+                    "proofread",
+                    format!("🔍 Вычитка QA · доперевод {} фраз", qa_retries.len()),
+                    st.active_model.clone(),
+                    *st.censored_fallback,
+                    true,
+                    None,
+                );
                 let retry_keys: Vec<String> = qa_retries.iter().map(|r| r.key.clone()).collect();
                 let retry_items: Vec<(String, String, Option<usize>)> = qa_retries
                     .iter()
@@ -1632,6 +2687,7 @@ impl RustTranslator {
                     && !self.cloud_breaker.is_open()
                     && !cloud_censored_chunk
                     && cloud_got_some
+                    && !cfg.ctrl.is_cancelled()
                 {
                     let (q_sys, q_user) = build_translation_prompts_with_config(
                         cfg.t_lang,
@@ -1640,26 +2696,29 @@ impl RustTranslator {
                         &qa_ctx,
                         &qa_cloud_cfg,
                     );
-                    *st.api_calls += 1;
-                    if let Ok(raw) = self
-                        .call_cloud_openai(
+                    if let Some(cloud_res) = cfg
+                        .ctrl
+                        .await_or_cancel(self.call_cloud_openai(
                             &cfg.req.cloud_url,
                             &cfg.req.cloud_api_key,
                             cfg.cloud_model,
                             &q_sys,
                             &q_user,
                             !cfg.allow_local,
-                        )
+                        ))
                         .await
                     {
-                        let m = parse_flat_json_translations_for_lang(
-                            &raw,
-                            &retry_keys,
-                            cfg.t_lang,
-                            false,
-                        );
-                        for (k, v) in m {
-                            retried_map.insert(k, (v, cfg.cloud_model.to_string()));
+                        *st.api_calls += 1;
+                        if let Ok(raw) = cloud_res {
+                            let m = parse_flat_json_translations_for_lang(
+                                &raw,
+                                &retry_keys,
+                                cfg.t_lang,
+                                false,
+                            );
+                            for (k, v) in m {
+                                retried_map.insert(k, (v, cfg.cloud_model.to_string()));
+                            }
                         }
                     }
                 }
@@ -1669,24 +2728,31 @@ impl RustTranslator {
                     .filter(|(k, _, _)| !retried_map.contains_key(k))
                     .cloned()
                     .collect();
-                if !still_qa.is_empty() && fallback_to_local && cfg.allow_local {
+                if !still_qa.is_empty()
+                    && fallback_to_local
+                    && cfg.allow_local
+                    && !cfg.ctrl.is_cancelled()
+                {
                     if st.local_target_resolved.is_none() {
-                        let (picked, warn) = self
-                            .resolve_local_target(
+                        if let Some((picked, warn)) = cfg
+                            .ctrl
+                            .await_or_cancel(self.resolve_local_target(
                                 cfg.is_explicit_ollama,
                                 cfg.is_explicit_llamacpp,
                                 cfg.req_bare,
                                 &cfg.req.fallback_model,
-                            )
-                            .await;
-                        if st.fallback_warning.is_none() {
-                            *st.fallback_warning = warn;
+                            ))
+                            .await
+                        {
+                            if st.fallback_warning.is_none() {
+                                *st.fallback_warning = warn;
+                            }
+                            *st.local_target_resolved = Some(picked);
                         }
-                        *st.local_target_resolved = Some(picked);
                     }
                     let target_opt = st.local_target_resolved.as_ref().and_then(|o| o.clone());
                     if let Some(target) = target_opt {
-                        if !self.is_local_target_breaker_open(&target) {
+                        if !self.is_local_target_breaker_open(&target) && !cfg.ctrl.is_cancelled() {
                             let t_label = target.active_label();
                             let still_keys: Vec<String> =
                                 still_qa.iter().map(|(k, _, _)| k.clone()).collect();
@@ -1697,25 +2763,28 @@ impl RustTranslator {
                                 &qa_ctx,
                                 &qa_fb_cfg,
                             );
-                            *st.api_calls += 1;
-                            if let Ok(raw) = self
-                                .call_local_target(
+                            if let Some(loc_res) = cfg
+                                .ctrl
+                                .await_or_cancel(self.call_local_target(
                                     &target,
                                     &q_sys,
                                     &q_user,
                                     cfg.eff_ctx_u32,
                                     cfg.eff_n_moe,
-                                )
+                                ))
                                 .await
                             {
-                                let m = parse_flat_json_translations_for_lang(
-                                    &raw,
-                                    &still_keys,
-                                    cfg.t_lang,
-                                    false,
-                                );
-                                for (k, v) in m {
-                                    retried_map.insert(k, (v, t_label.clone()));
+                                *st.api_calls += 1;
+                                if let Ok(raw) = loc_res {
+                                    let m = parse_flat_json_translations_for_lang(
+                                        &raw,
+                                        &still_keys,
+                                        cfg.t_lang,
+                                        false,
+                                    );
+                                    for (k, v) in m {
+                                        retried_map.insert(k, (v, t_label.clone()));
+                                    }
                                 }
                             }
                         }
@@ -1775,10 +2844,14 @@ impl RustTranslator {
             );
         }
 
-        for (pos, &orig_idx) in chunk_orig_indices.iter().enumerate() {
-            if let Some((tr, used_model)) = parsed_map.remove(&pos.to_string()) {
-                unique_items[orig_idx].translated = Some((tr, used_model));
-            }
+        if !parsed_map.is_empty() {
+            commit_parsed_items_and_cache(
+                cfg,
+                unique_items,
+                chunk_orig_indices,
+                &parsed_map,
+                st.active_model,
+            );
         }
     }
 

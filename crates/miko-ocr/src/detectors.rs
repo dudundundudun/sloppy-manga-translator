@@ -54,11 +54,7 @@ pub fn box_iomin(a: [i32; 4], b: [i32; 4]) -> f32 {
 }
 
 pub fn nms_boxes(cands: &mut Vec<BubbleDetection>, iou_thresh: f32) {
-    cands.sort_by(|a, b| {
-        b.confidence
-            .partial_cmp(&a.confidence)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    cands.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
     let mut kept: Vec<BubbleDetection> = Vec::with_capacity(cands.len());
     for c in cands.drain(..) {
         if !kept.iter().any(|k| box_iou(k.bbox, c.bbox) >= iou_thresh) {
@@ -458,11 +454,7 @@ impl YoloSegDetector {
             });
         }
 
-        raw_dets.sort_by(|a, b| {
-            b.conf
-                .partial_cmp(&a.conf)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        raw_dets.sort_by(|a, b| b.conf.total_cmp(&a.conf));
         let mut out = Vec::new();
         let stride = mh * mw;
         let scale_to_proto = (mw as f32) / 640.0;
@@ -572,9 +564,7 @@ impl YoloSegDetector {
         all.sort_by(|a, b| {
             let score_a = a.confidence * (polygon_area_abs(&a.polygon).sqrt() as f32).max(1.0);
             let score_b = b.confidence * (polygon_area_abs(&b.polygon).sqrt() as f32).max(1.0);
-            score_b
-                .partial_cmp(&score_a)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            score_b.total_cmp(&score_a)
         });
         let mut merged: Vec<BalloonPolygon> = Vec::with_capacity(all.len());
         for cand in all {

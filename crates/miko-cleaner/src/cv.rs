@@ -352,7 +352,7 @@ pub fn fill_polygon(poly: &[[i32; 2]], width: usize, height: usize) -> Vec<u8> {
                 xs.push(xi);
             }
         }
-        xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        xs.sort_by(f32::total_cmp);
         for pair in xs.chunks_exact(2) {
             let sx = (pair[0].ceil() as i32).clamp(0, width as i32) as usize;
             let ex = (pair[1].floor() as i32)

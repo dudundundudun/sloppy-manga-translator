@@ -142,11 +142,7 @@ impl NeuralStrokeSegmenter {
             });
         }
 
-        cands.sort_by(|a, b| {
-            b.conf
-                .partial_cmp(&a.conf)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        cands.sort_by(|a, b| b.conf.total_cmp(&a.conf));
 
         let mut kept: Vec<Cand> = Vec::with_capacity(cands.len().min(200));
         for c in cands {

@@ -259,6 +259,9 @@ pub fn lint_pair(
 
     // 1. NameDrift + Fandom Terms
     for g in glossary {
+        if g.note.trim().eq_ignore_ascii_case("auto-lock:katakana") {
+            continue;
+        }
         let g_src = g.src.trim();
         let g_dst = g.dst.trim();
         if g_src.is_empty() || g_dst.is_empty() || !src_jp.contains(g_src) {

@@ -43,6 +43,8 @@ pub struct LlamaCppStatus {
 
 struct RunningLlamaProcess {
     child: Child,
+    #[cfg(windows)]
+    _job: Option<win_job::WinJobHandle>,
     model_path: PathBuf,
     rel_model_name: String,
     port: u16,
@@ -54,6 +56,111 @@ impl Drop for RunningLlamaProcess {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    pub(crate) struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            h_job: *mut c_void,
+            job_object_information_class: i32,
+            lp_job_object_info: *const c_void,
+            cb_job_object_info_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    /// Хэндл Win32 Job Object с флагом `KILL_ON_JOB_CLOSE` для авто-уборки дочернего `llama-server`.
+    pub(crate) struct WinJobHandle(*mut c_void);
+
+    unsafe impl Send for WinJobHandle {}
+    unsafe impl Sync for WinJobHandle {}
+
+    impl Drop for WinJobHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn create_kill_on_close_job() -> Option<WinJobHandle> {
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JobObjectExtendedLimitInformation = zeroed();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&raw const info).cast::<c_void>(),
+                size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            if ok == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(WinJobHandle(job))
+        }
+    }
+
+    pub(crate) fn attach_child_kill_on_close(child: &Child) -> Option<WinJobHandle> {
+        let job = create_kill_on_close_job()?;
+        let ok = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) };
+        if ok == 0 {
+            tracing::warn!("Не удалось привязать llama-server к Win32 Job Object");
+            return None;
+        }
+        Some(job)
     }
 }
 
@@ -451,6 +558,8 @@ impl LlamaCppManager {
             let mut child = cmd
                 .spawn()
                 .map_err(|e| format!("Не удалось запустить llama-server: {e}"))?;
+            #[cfg(windows)]
+            let child_job = win_job::attach_child_kill_on_close(&child);
 
             let base_url = format!("http://127.0.0.1:{port}");
             let started = Instant::now();
@@ -520,6 +629,8 @@ impl LlamaCppManager {
 
             *guard = Some(RunningLlamaProcess {
                 child,
+                #[cfg(windows)]
+                _job: child_job,
                 model_path,
                 rel_model_name: rel_name,
                 port,
@@ -806,5 +917,20 @@ mod tests {
         assert!(fallback_dense
             .iter()
             .any(|s| s == "--chat-template-kwargs"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_win_job_object_creation_and_kill_on_close_layout() {
+        assert_eq!(
+            std::mem::size_of::<win_job::JobObjectExtendedLimitInformation>(),
+            if cfg!(target_pointer_width = "64") {
+                144
+            } else {
+                112
+            }
+        );
+        let job = win_job::create_kill_on_close_job();
+        assert!(job.is_some(), "CreateJobObjectW + SetInformationJobObject must succeed");
     }
 }

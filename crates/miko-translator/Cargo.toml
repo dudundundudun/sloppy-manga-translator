@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+futures-util.workspace = true
 hex.workspace = true
 miko-core = { path = "../miko-core" }
 regex.workspace = true

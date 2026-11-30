@@ -15,7 +15,7 @@ pub use canon::{
 pub use chapter::ChapterAnalysis;
 pub use client::{
     strip_model_prefix, RustTranslator, TranslateBatchRequest, TranslateBatchResult,
-    TranslatorError,
+    TranslateProgressCallback, TranslateProgressEvent, TranslateRunControl, TranslatorError,
 };
 pub use llamacpp::{LlamaCppManager, LlamaCppStatus, LocalGgufEntry};
 pub use local_models::{
@@ -902,6 +902,29 @@ mod tests {
         assert_eq!(map.get("アイゼン"), Some(&"Eisen"));
         assert_eq!(map.get("フリーレン"), Some(&"Frieren"));
         assert_eq!(map.get("生臭坊主"), Some(&"corrupt priest"));
+
+        // Заимствования и общие катакана-слова (вне фандом-таблицы) НЕ должны фиксироваться в ромадзи-транслите!
+        let generic_lines = vec![
+            "タイムマシンで戻ろう".to_string(),
+            "タイムマシンが壊れた".to_string(),
+            "タイムパラドックスが起きる".to_string(),
+            "タイムパラドックスだ".to_string(),
+            "このロリコンめ！".to_string(),
+            "ロリコンじゃない".to_string(),
+            "アナタのデバイス".to_string(),
+            "アナタのデバイス".to_string(),
+        ];
+        let gen_cands = extract_katakana_name_candidates(&generic_lines);
+        let gen_locked = resolve_name_lock(
+            &gen_cands,
+            Some("[Himeno Mikan] Toki o Kakeru Lolicon"),
+            fandom,
+            &[],
+        );
+        assert!(
+            gen_locked.is_empty(),
+            "loanwords/common katakana must NEVER be locked as romaji pseudo-names: {gen_locked:?}"
+        );
     }
 
     #[test]
@@ -1273,7 +1296,32 @@ mod tests {
             ..Default::default()
         };
 
-        let res1 = tr.translate_blocks(req1, Some(&db)).await.expect("split batch 1");
+        let progress_events = std::sync::Arc::new(std::sync::Mutex::new(
+            Vec::<TranslateProgressEvent>::new(),
+        ));
+        let pe_clone = progress_events.clone();
+        let cb: TranslateProgressCallback = std::sync::Arc::new(move |ev| {
+            pe_clone.lock().unwrap().push(ev);
+        });
+
+        let res1 = tr
+            .translate_blocks_with_progress(req1, Some(&db), Some(cb))
+            .await
+            .expect("split batch 1");
+        {
+            let evs = progress_events.lock().unwrap();
+            assert!(
+                evs.iter().any(|e| e.stage == "llm" && e.model.contains("deepseek-v4-flash")),
+                "must emit live cloud progress: {evs:?}"
+            );
+            assert!(
+                evs.iter()
+                    .any(|e| e.stage == "micro_retry" && e.nsfw_local_active && e.model.contains("gemma4-31b")),
+                "must emit live local 18+ switch progress: {evs:?}"
+            );
+            assert_eq!(evs.last().map(|e| e.completed_phrases), Some(4));
+            assert_eq!(evs.last().map(|e| e.total_phrases), Some(4));
+        }
         assert_eq!(res1.blocks[0].translated_text, "Good morning, Takashi.");
         assert_eq!(res1.blocks[1].translated_text, "That dick is amazing…");
         assert_eq!(res1.blocks[2].translated_text, "The weather is nice today.");
@@ -1328,6 +1376,435 @@ mod tests {
         assert_eq!(res2.active_model, "deepseek-v4-flash");
         assert_eq!(cloud_bodies.lock().unwrap().len(), 2);
         assert_eq!(local_bodies.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_parallel_cloud_chunks_execute_concurrently_and_keep_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let in_flight = std::sync::Arc::new(AtomicUsize::new(0));
+        let max_in_flight = std::sync::Arc::new(AtomicUsize::new(0));
+        let total_reqs = std::sync::Arc::new(AtomicUsize::new(0));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind parallel mock");
+        let addr = listener.local_addr().unwrap();
+
+        let inf_srv = in_flight.clone();
+        let max_srv = max_in_flight.clone();
+        let tot_srv = total_reqs.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let inf = inf_srv.clone();
+                let max_inf = max_srv.clone();
+                let tot = tot_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        let txt = String::from_utf8_lossy(&buf);
+                        if let Some(hdr_end) = txt.find("\r\n\r\n") {
+                            let cl = txt[..hdr_end]
+                                .lines()
+                                .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                                .and_then(|l| l.split(':').nth(1))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            if buf.len() >= hdr_end + 4 + cl {
+                                break;
+                            }
+                        }
+                    }
+
+                    tot.fetch_add(1, Ordering::SeqCst);
+                    let cur = inf.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_inf.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+
+                    let req_body = buf
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .map(|p| String::from_utf8_lossy(&buf[p + 4..]).to_string())
+                        .unwrap_or_default();
+                    let user_content = serde_json::from_str::<serde_json::Value>(&req_body)
+                        .ok()
+                        .and_then(|v| v["messages"][1]["content"].as_str().map(str::to_string))
+                        .unwrap_or(req_body);
+                    let marker_re = regex::Regex::new(r#""(\d+)"\s*:\s*"[^"\n]*セリフ_(\d+)"#).unwrap();
+                    let mut map = serde_json::Map::new();
+                    for cap in marker_re.captures_iter(&user_content) {
+                        let k = cap[1].to_string();
+                        let num = cap[2].to_string();
+                        map.insert(k, serde_json::Value::String(format!("Translated line {num}")));
+                    }
+                    let inner_json = serde_json::Value::Object(map).to_string();
+                    let body = serde_json::json!({
+                        "choices": [{"message": {"content": inner_json}}]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    inf.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let tr = RustTranslator::new(None);
+        let blocks: Vec<miko_core::TextBlock> = (0..75)
+            .map(|i| miko_core::TextBlock {
+                id: i + 1,
+                bbox: [10, 10, 220, 120],
+                original_text: format!("セリフ_{i:02}"),
+                ..Default::default()
+            })
+            .collect();
+
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<TranslateProgressEvent>::new()));
+        let ev_clone = events.clone();
+        let cb: TranslateProgressCallback = std::sync::Arc::new(move |ev| {
+            ev_clone.lock().unwrap().push(ev);
+        });
+
+        let req = TranslateBatchRequest {
+            blocks,
+            target_lang: "en".into(),
+            model: "unsloth::deepseek-v4-flash".into(),
+            cloud_only_no_local_fallback: true,
+            cloud_url: format!("http://{addr}/v1"),
+            cloud_api_key: "sk-parallel".into(),
+            use_cache: false,
+            qa_linter_mode: QaMode::Off,
+            ..Default::default()
+        };
+
+        let res = tr
+            .translate_blocks_with_progress(req, None, Some(cb))
+            .await
+            .expect("parallel cloud batch");
+
+        assert_eq!(res.blocks.len(), 75);
+        for (i, b) in res.blocks.iter().enumerate() {
+            assert_eq!(b.translated_text, format!("Translated line {i:02}"));
+        }
+        assert_eq!(total_reqs.load(Ordering::SeqCst), 3);
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 2,
+            "expected concurrent cloud chunks >= 2, got {}",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+        let evs = events.lock().unwrap();
+        assert!(
+            evs.iter().any(|e| e.stage_label.contains("параллельно 3")),
+            "expected parallel cloud stage_label: {evs:?}"
+        );
+        assert_eq!(evs.last().map(|e| e.completed_phrases), Some(75));
+        assert_eq!(evs.last().map(|e| e.total_phrases), Some(75));
+    }
+
+    async fn read_mock_chat_pairs(
+        sock: &mut tokio::net::TcpStream,
+    ) -> (String, Vec<(String, String)>) {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            let txt = String::from_utf8_lossy(&buf);
+            if let Some(hdr_end) = txt.find("\r\n\r\n") {
+                let cl = txt[..hdr_end]
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                    .and_then(|l| l.split(':').nth(1))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if buf.len() >= hdr_end + 4 + cl {
+                    break;
+                }
+            }
+        }
+        let raw_http = String::from_utf8_lossy(&buf).to_string();
+        let req_body = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|p| String::from_utf8_lossy(&buf[p + 4..]).to_string())
+            .unwrap_or_default();
+        let user_content = serde_json::from_str::<serde_json::Value>(&req_body)
+            .ok()
+            .and_then(|v| {
+                v["messages"]
+                    .as_array()
+                    .and_then(|arr| arr.last())
+                    .and_then(|m| m["content"].as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or(req_body);
+        let marker_re = regex::Regex::new(r#""(\d+)"\s*:\s*"[^"\n]*セリフ_(\d+)"#).unwrap();
+        let pairs = marker_re
+            .captures_iter(&user_content)
+            .map(|c| (c[1].to_string(), c[2].to_string()))
+            .collect();
+        (raw_http, pairs)
+    }
+
+    #[tokio::test]
+    async fn test_refused_cloud_chunk_splits_into_subchunks_and_saves_local_fallback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let cloud_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind cloud");
+        let cloud_addr = cloud_listener.local_addr().unwrap();
+        let cloud_reqs = StdArc::new(AtomicUsize::new(0));
+        let cloud_reqs_srv = cloud_reqs.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = cloud_listener.accept().await else {
+                    break;
+                };
+                let cr = cloud_reqs_srv.clone();
+                tokio::spawn(async move {
+                    let (_raw, pairs) = read_mock_chat_pairs(&mut sock).await;
+                    cr.fetch_add(1, Ordering::SeqCst);
+
+                    // Simulate DeepSeek rejecting any chunk containing "08".."11"
+                    let has_spicy = pairs.iter().any(|(_, num)| num.parse::<u32>().unwrap_or(0) >= 8);
+                    let body = if has_spicy {
+                        serde_json::json!({
+                            "choices": [{"message": {"content": "I cannot translate explicit adult content."}}]
+                        })
+                        .to_string()
+                    } else {
+                        let mut map = serde_json::Map::new();
+                        for (k, num) in pairs {
+                            map.insert(k, serde_json::Value::String(format!("Safe EN {num}")));
+                        }
+                        let inner = serde_json::Value::Object(map).to_string();
+                        serde_json::json!({"choices": [{"message": {"content": inner}}]})
+                            .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let local_reqs: StdArc<StdMutex<Vec<String>>> = StdArc::new(StdMutex::new(Vec::new()));
+        let local_reqs_srv = local_reqs.clone();
+        let ollama_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ollama");
+        let ollama_addr = ollama_listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = ollama_listener.accept().await else {
+                    break;
+                };
+                let lr = local_reqs_srv.clone();
+                tokio::spawn(async move {
+                    let (req_str, pairs) = read_mock_chat_pairs(&mut sock).await;
+                    let body = if req_str.starts_with("GET /api/tags") {
+                        r#"{"models":[{"name":"gemma4-26b-a4b-heretic-ara:Q6_K"}]}"#.to_string()
+                    } else {
+                        let mut map = serde_json::Map::new();
+                        for (k, num) in &pairs {
+                            map.insert(
+                                k.clone(),
+                                serde_json::Value::String(format!("Spicy EN {num}")),
+                            );
+                        }
+                        let joined = pairs
+                            .iter()
+                            .map(|(_, n)| format!("セリフ_{n}"))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        lr.lock().unwrap().push(joined);
+                        let inner = serde_json::Value::Object(map).to_string();
+                        serde_json::json!({"message": {"content": inner}}).to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let db = miko_core::StudioDb::open_in_memory().expect("db");
+        let tr = RustTranslator::new(Some(format!("http://{ollama_addr}")));
+        let blocks: Vec<miko_core::TextBlock> = (0..12)
+            .map(|i| miko_core::TextBlock {
+                id: i + 1,
+                bbox: [10, 10, 220, 120],
+                original_text: format!("セリフ_{i:02}"),
+                ..Default::default()
+            })
+            .collect();
+
+        let req = TranslateBatchRequest {
+            blocks,
+            target_lang: "en".into(),
+            model: "unsloth::deepseek-v4-flash".into(),
+            fallback_model: "ollama::gemma4-26b-a4b-heretic-ara:Q6_K".into(),
+            cloud_url: format!("http://{cloud_addr}/v1"),
+            cloud_api_key: "sk-subsplit".into(),
+            split_nsfw_phrases_to_local: true,
+            use_cache: false,
+            qa_linter_mode: QaMode::Off,
+            ..Default::default()
+        };
+
+        let res = tr
+            .translate_blocks_with_control(req, Some(&db), None, None)
+            .await
+            .expect("subsplit batch");
+
+        for i in 0..8 {
+            assert_eq!(res.blocks[i].translated_text, format!("Safe EN {i:02}"));
+        }
+        for i in 8..12 {
+            assert_eq!(res.blocks[i].translated_text, format!("Spicy EN {i:02}"));
+        }
+        // Only the 4 refused phrases must hit local fallback, NOT safe phrases 00..07
+        let loc_captured = local_reqs.lock().unwrap();
+        assert_eq!(loc_captured.len(), 1);
+        assert!(loc_captured[0].contains("セリフ_08"));
+        assert!(!loc_captured[0].contains("セリフ_00"));
+        assert!(!loc_captured[0].contains("セリフ_07"));
+        // Cloud initial chunk + 2 split subchunks = 3 calls
+        assert_eq!(cloud_reqs.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn test_instant_cancellation_aborts_inflight_and_caches_completed_chunks() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let cloud_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind cloud");
+        let cloud_addr = cloud_listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = cloud_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (_raw, pairs) = read_mock_chat_pairs(&mut sock).await;
+
+                    // Chunk 1 ("00"..) finishes fast; Chunk 2 ("30"..) sleeps 5 seconds
+                    let is_slow = pairs.iter().any(|(_, num)| num.parse::<u32>().unwrap_or(0) >= 30);
+                    if is_slow {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                    let mut map = serde_json::Map::new();
+                    for (k, num) in pairs {
+                        map.insert(k, serde_json::Value::String(format!("Line {num}")));
+                    }
+                    let inner = serde_json::Value::Object(map).to_string();
+                    let body = serde_json::json!({"choices": [{"message": {"content": inner}}]})
+                        .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let db = miko_core::StudioDb::open_in_memory().expect("db");
+        let tr = RustTranslator::new(None);
+        let blocks: Vec<miko_core::TextBlock> = (0..35)
+            .map(|i| miko_core::TextBlock {
+                id: i + 1,
+                bbox: [10, 10, 220, 120],
+                original_text: format!("セリフ_{i:02}"),
+                ..Default::default()
+            })
+            .collect();
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_notify = Arc::new(Notify::new());
+        let sf2 = stop_flag.clone();
+        let sn2 = stop_notify.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            sf2.store(true, Ordering::SeqCst);
+            sn2.notify_waiters();
+        });
+
+        let req = TranslateBatchRequest {
+            blocks,
+            target_lang: "en".into(),
+            model: "unsloth::deepseek-v4-flash".into(),
+            cloud_only_no_local_fallback: true,
+            cloud_url: format!("http://{cloud_addr}/v1"),
+            cloud_api_key: "sk-cancel".into(),
+            use_cache: false,
+            qa_linter_mode: QaMode::Off,
+            ..Default::default()
+        };
+        let prompt_cfg = req.prompt_config();
+        let t_start = std::time::Instant::now();
+        let res = tr
+            .translate_blocks_with_control(
+                req,
+                Some(&db),
+                None,
+                Some(TranslateRunControl::new(stop_flag, stop_notify)),
+            )
+            .await
+            .expect("cancelled batch must return partial Ok");
+
+        assert!(res.cancelled, "result must be marked cancelled");
+        assert!(
+            t_start.elapsed() < Duration::from_secs(2),
+            "cancellation should abort quickly instead of waiting 5s: {:?}",
+            t_start.elapsed()
+        );
+        // Chunk 1 lines must already be cached eagerly in SQLite
+        assert_eq!(res.blocks[0].translated_text, "Line 00");
+        let ckey = compute_translation_cache_key_with_prompts(
+            "セリフ_00",
+            "en",
+            "deepseek-v4-flash",
+            &[],
+            &prompt_cfg,
+        );
+        assert_eq!(
+            db.get_cached_translation(&ckey).expect("db").as_deref(),
+            Some("Line 00")
+        );
     }
 }
 
