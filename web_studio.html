@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Miko-chan Manga Studio v6.1.0</title>
+  <title>Miko-chan Manga Studio v7.1.0</title>
   <style>
     :root {
       --bg-deep: #0f0d18;
@@ -3921,7 +3921,7 @@
       <div class="brand">
         <span class="brand-sparkle">🌸</span>
         <span>Miko-chan Manga Studio</span>
-        <span style="font-size:11px; color:var(--mint); font-weight:700;">v6.1.0 UX</span>
+        <span style="font-size:11px; color:var(--mint); font-weight:700;">v7.1.0</span>
       </div>
       <button type="button" class="topbar-fox-btn" id="btn-topbar-fox" onclick="onTopbarFoxClick(event)" oncontextmenu="onTopbarFoxContext(event)" title="Пиксельная лисичка-помощница Сэнко-Мико! ЛКМ — позвать / показать, ПКМ — меню действий и угощений">
         <span>🦊</span>
@@ -7105,7 +7105,7 @@ Style & Localization Guidelines:
           cardsEl.innerHTML =
             `<div style="background:#110e1c; padding:10px 12px; border-radius:10px; border:1px solid rgba(255,255,255,0.08);">` +
               `<b style="color:var(--sakura);">🦀 Ядро Rust v7:</b><br>` +
-              `Версия: <b>${escapeHtml(d.version || h.version || "7.0.0")}</b> · Старт: <b>${startupMs} мс</b><br>` +
+              `Версия: <b>${escapeHtml(d.version || h.version || "7.1.0")}</b> · Старт: <b>${startupMs} мс</b><br>` +
               `Uptime: <b>${uptimeSec} сек</b> · Шрифтов в <code>fonts/</code>: <b>${Number(d.fonts_count) || 0}</b>` +
             `</div>` +
             `<div style="background:#110e1c; padding:10px 12px; border-radius:10px; border:1px solid rgba(255,255,255,0.08);">` +
@@ -7138,7 +7138,7 @@ Style & Localization Guidelines:
 
         const headerSummary = [
           `=== MIKO STUDIO RUST v7 DIAGNOSTICS ===`,
-          `Version: ${d.version || h.version || "7.0.0"} | GPU: ${gpuName} | ONNX: ${onnxCnt}/6 | Startup: ${startupMs}ms | Uptime: ${uptimeSec}s`,
+          `Version: ${d.version || h.version || "7.1.0"} | GPU: ${gpuName} | ONNX: ${onnxCnt}/6 | Startup: ${startupMs}ms | Uptime: ${uptimeSec}s`,
           `Model: ${h.selected_model || "auto"} | Fallback: ${h.local_fallback_model_multilang || "auto"} | CloudOnly: ${Boolean(h.cloud_only_no_local_fallback)} | BatchPages: ${h.batch_pages || 15}`,
           `SQLite Cache: ${sq.translation_cache_rows || 0} rows | Glossary: ${sq.glossary_rows || 0} rows | PageStates: ${sq.page_state_rows || 0}`,
           `--- Recent Server Log (${rep.log_path || "logs/miko_studio.log"}) ---`,

@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Notify};
 
-pub const APP_VERSION_RS: &str = "7.0.0-rust-alpha";
+pub const APP_VERSION_RS: &str = "7.1.0";
 
 pub struct AppState {
     pub base_dir: PathBuf,
