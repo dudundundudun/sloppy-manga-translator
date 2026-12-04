@@ -8,7 +8,7 @@
  * 4. Проверка sender.id / структуры msg и корректная передача clear_api_key.
  */
 
-const SERVER_URLS = ["http://127.0.0.1:5000", "http://localhost:5000"];
+const SERVER_URLS = ["http://127.0.0.1:8000", "http://localhost:8000"];
 const MAX_REMOTE_IMAGE_BYTES = 25 * 1024 * 1024;
 let activeServerBase = SERVER_URLS[0];
 const activeTranslateControllers = new Map();
@@ -205,7 +205,7 @@ async function callLocalServer(endpoint, options = {}, timeoutMs = 180000, exter
     }
   }
 
-  throw lastError || new Error("Локальный сервер (127.0.0.1:5000) недоступен");
+  throw lastError || new Error("Локальный сервер (127.0.0.1:8000) недоступен");
 }
 
 async function fetchImageAsDataUrl(imageUrl) {

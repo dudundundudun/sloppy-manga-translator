@@ -66,7 +66,7 @@
   let resolvedServerModel = "";
   let serverHasApiKey = false;
   let serverMaskedApiKey = "";
-  let activeServerBaseUrl = "http://127.0.0.1:5000";
+  let activeServerBaseUrl = "http://127.0.0.1:8000";
   let showingOriginal = false;
   let folderPollTimer = null;
   let pullPollTimer = null;
@@ -815,7 +815,7 @@
         <span class="mt-ver-tag">v6.1.0</span>
       </div>
       <div style="display:flex; gap:4px;">
-        <button id="mt-web-ui-btn" class="mt-icon-btn" title="Открыть локальную Веб-Студию (http://127.0.0.1:5000/)">🌐</button>
+        <button id="mt-web-ui-btn" class="mt-icon-btn" title="Открыть локальную Веб-Студию (http://127.0.0.1:8000/)">🌐</button>
         <button id="mt-refresh-btn" class="mt-icon-btn" title="Обновить статус и список моделей">🔄</button>
         <button id="mt-settings-toggle" class="mt-icon-btn" title="Настройки API, шрифта, фильтрации и сохранений">⚙️</button>
         <button id="mt-minimize-btn" class="mt-icon-btn" title="Свернуть/развернуть панель">—</button>
