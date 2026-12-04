@@ -1416,6 +1416,7 @@ pub async fn process_chapter_folder_sync(
                             }
                             let src = b.original_text.trim();
                             if src.is_empty()
+                                || miko_core::is_text_already_in_target_lang(src, &opts.target_lang)
                                 || chapter_phrase_memo.contains_key(src)
                                 || is_explicit_nsfw_line(canon_ref, src)
                                 || !seen_pf.insert(src.to_string())

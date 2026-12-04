@@ -1806,6 +1806,131 @@ mod tests {
             Some("Line 00")
         );
     }
+
+    #[tokio::test]
+    async fn test_skips_english_text_when_target_is_en_without_llm_call() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let cloud_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind cloud");
+        let cloud_addr = cloud_listener.local_addr().unwrap();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let saw_family = Arc::new(AtomicUsize::new(0));
+        let req_count_srv = req_count.clone();
+        let saw_family_srv = saw_family.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = cloud_listener.accept().await else {
+                    break;
+                };
+                let rc = req_count_srv.clone();
+                let sf = saw_family_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        let txt = String::from_utf8_lossy(&buf);
+                        if let Some(hdr_end) = txt.find("\r\n\r\n") {
+                            let cl = txt[..hdr_end]
+                                .lines()
+                                .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                                .and_then(|l| l.split(':').nth(1))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            if buf.len() >= hdr_end + 4 + cl {
+                                break;
+                            }
+                        }
+                    }
+                    rc.fetch_add(1, Ordering::SeqCst);
+                    let req_body = String::from_utf8_lossy(&buf).to_string();
+                    if req_body.contains("Family Restaurant") {
+                        sf.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let inner = r#"{"0":"...Marie, are you listening?"}"#;
+                    let body = serde_json::json!({"choices": [{"message": {"content": inner}}]})
+                        .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tr = RustTranslator::new(None);
+        let req = TranslateBatchRequest {
+            blocks: vec![
+                miko_core::TextBlock {
+                    id: 1,
+                    bbox: [10, 10, 120, 80],
+                    original_text: "Family Restaurant".into(),
+                    is_free_text: true,
+                    ..Default::default()
+                },
+                miko_core::TextBlock {
+                    id: 2,
+                    bbox: [150, 10, 280, 120],
+                    original_text: "…マリー 聞いてんの？".into(),
+                    ..Default::default()
+                },
+            ],
+            target_lang: "en".into(),
+            model: "unsloth::deepseek-v4-flash".into(),
+            cloud_only_no_local_fallback: true,
+            cloud_url: format!("http://{cloud_addr}/v1"),
+            cloud_api_key: "sk-test".into(),
+            use_cache: false,
+            qa_linter_mode: QaMode::Off,
+            ..Default::default()
+        };
+        let res = tr.translate_blocks(req, None).await.expect("mixed page ok");
+        assert!(res.blocks[0].is_deleted);
+        assert!(res.blocks[0].translated_text.is_empty());
+        assert_eq!(res.blocks[0].skip_reason.as_deref(), Some("already_target_lang"));
+        assert!(!res.blocks[1].is_deleted);
+        assert_eq!(res.blocks[1].translated_text, "...Marie, are you listening?");
+        assert_eq!(saw_family.load(Ordering::SeqCst), 0);
+
+        // Страница целиком только из английской вывески не должна дёргать LLM и падать с UnavailableOrRefused
+        let calls_before = req_count.load(Ordering::SeqCst);
+        let eng_only = tr
+            .translate_blocks(
+                TranslateBatchRequest {
+                    blocks: vec![miko_core::TextBlock {
+                        id: 1,
+                        bbox: [10, 10, 120, 80],
+                        original_text: "Family Restaurant".into(),
+                        is_free_text: true,
+                        ..Default::default()
+                    }],
+                    target_lang: "en".into(),
+                    model: "unsloth::deepseek-v4-flash".into(),
+                    cloud_only_no_local_fallback: true,
+                    cloud_url: format!("http://{cloud_addr}/v1"),
+                    cloud_api_key: "sk-test".into(),
+                    use_cache: false,
+                    qa_linter_mode: QaMode::Off,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("english-only page must succeed cleanly");
+        assert_eq!(req_count.load(Ordering::SeqCst), calls_before);
+        assert!(eng_only.blocks[0].is_deleted);
+        assert_eq!(eng_only.untranslated_count, 0);
+    }
 }
 
 pub fn export_glossary_to_tsv(entries: &[GlossaryEntry]) -> String {

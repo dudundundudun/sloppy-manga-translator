@@ -898,3 +898,115 @@ impl Default for FolderJobState {
         }
     }
 }
+
+#[inline]
+fn is_cjk_kana_or_hangul_char(ch: char) -> bool {
+    let cp = ch as u32;
+    (0x3040..=0x30FF).contains(&cp)
+        || (0x31F0..=0x31FF).contains(&cp)
+        || (0xFF65..=0xFF9F).contains(&cp)
+        || (0x4E00..=0x9FFF).contains(&cp)
+        || (0x3400..=0x4DBF).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0xAC00..=0xD7AF).contains(&cp)
+        || (0x1100..=0x11FF).contains(&cp)
+        || (0x3130..=0x318F).contains(&cp)
+}
+
+/// Возвращает `true`, если в строке присутствует хотя бы один японский, китайский или корейский символ.
+pub fn has_cjk_kana_or_hangul(text: &str) -> bool {
+    text.chars().any(is_cjk_kana_or_hangul_char)
+}
+
+/// Проверяет, написан ли исходный текст блока уже на целевом языке (или состоит только из цифр),
+/// чтобы не переводить, не затирать и не перерисовывать английские вывески вроде `Family Restaurant` при переводе на `en`.
+pub fn is_text_already_in_target_lang(text: &str, target_lang: &str) -> bool {
+    let mut has_cjk = false;
+    let mut has_cyrillic = false;
+    let mut has_latin = false;
+    let mut has_alnum = false;
+
+    for ch in text.chars() {
+        let cp = ch as u32;
+        if is_cjk_kana_or_hangul_char(ch) {
+            has_cjk = true;
+            has_alnum = true;
+        } else if (0x0400..=0x04FF).contains(&cp) {
+            has_cyrillic = true;
+            has_alnum = true;
+        } else if ch.is_ascii_alphabetic()
+            || (0x00C0..=0x024F).contains(&cp)
+            || (0xFF21..=0xFF3A).contains(&cp)
+            || (0xFF41..=0xFF5A).contains(&cp)
+        {
+            has_latin = true;
+            has_alnum = true;
+        } else if ch.is_alphanumeric() || (0xFF10..=0xFF19).contains(&cp) {
+            has_alnum = true;
+        }
+    }
+
+    if !has_alnum {
+        return false;
+    }
+    if !has_cjk && !has_cyrillic && !has_latin {
+        return true;
+    }
+
+    let lang = target_lang.trim().to_ascii_lowercase();
+    if lang == "en" || lang.starts_with("en-") || lang.starts_with("en_") || lang == "romaji" {
+        return !has_cjk && !has_cyrillic;
+    }
+    if lang == "ru" || lang.starts_with("ru-") || lang.starts_with("ru_") {
+        return !has_cjk && !has_latin;
+    }
+    false
+}
+
+fn normalize_comparable_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_space = false;
+    for ch in text.trim().chars() {
+        let cp = ch as u32;
+        let mapped = if (0xFF01..=0xFF5E).contains(&cp) {
+            char::from_u32(cp - 0xFEE0).unwrap_or(ch)
+        } else {
+            match ch {
+                '\u{3000}' => ' ',
+                '’' | '‘' | 'ʼ' => '\'',
+                '“' | '”' | '«' | '»' => '"',
+                c if c.is_whitespace() => ' ',
+                c => c,
+            }
+        };
+        if mapped == ' ' {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else if matches!(mapped, '…' | '‥') {
+            out.push_str("...");
+            prev_space = false;
+        } else {
+            for lc in mapped.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Возвращает `true`, если `translated_text` совпадает с `original_text` (без учёта регистра, ширины ASCII и лишних пробелов) —
+/// такой блок бессмысленно затирать и рисовать поверх оригинала.
+pub fn is_translation_effectively_unchanged(block: &TextBlock) -> bool {
+    let orig = normalize_comparable_text(&block.original_text);
+    let tr = normalize_comparable_text(&block.translated_text);
+    !orig.is_empty()
+        && !tr.is_empty()
+        && orig.chars().any(|c| c.is_alphanumeric())
+        && orig == tr
+}

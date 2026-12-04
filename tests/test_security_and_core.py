@@ -4382,6 +4382,49 @@ def test_ocr_and_cleaner_audit_p0_p2_fixes():
     assert seen_gate_shapes == [(36, 36)], f"pre_ocr_stroke_gate должен вызываться 1 раз по сырому кропу 36x36 без pad: {seen_gate_shapes}"
 
 
+def test_renderer_max_one_hyphen_and_hyphenless_scream_wrap():
+    from PIL import Image, ImageDraw, ImageFont
+
+    renderer_mod = _load_real_module("renderer")
+    mr = renderer_mod.MangaRenderer(fonts_dir=REPO_ROOT / "fonts")
+    canvas = Image.new("RGB", (300, 300), (255, 255, 255))
+    draw = ImageDraw.Draw(canvas)
+    font = mr._get_font(18)
+
+    for scream in ("АААААААААА!", "ОООООООО!", "Whaaaaaaat?!", "ХАХАХАХА!"):
+        wrapped = mr._wrap_text_contour_dp(
+            draw,
+            scream,
+            font,
+            max_width=58,
+            target_h=240,
+            allow_hyphenation=True,
+            elliptical_shaping=False,
+        )
+        lines = [ln for ln in wrapped.splitlines() if ln.strip()]
+        assert len(lines) >= 2, f"Ожидался перенос крика {scream!r}, получено: {lines!r}"
+        assert all("-" not in ln for ln in lines), f"Протяжка должна переноситься без дефиса: {lines!r}"
+        assert "".join(lines) == scream, f"Склейка крика нарушена: {lines!r}"
+
+    with patch.object(mr, "_split_long_word", return_value=["won-", "der-", "ful"]):
+        wrapped_won = mr._wrap_text_contour_dp(
+            draw,
+            "wonderful",
+            font,
+            max_width=70,
+            target_h=200,
+            allow_hyphenation=True,
+            elliptical_shaping=False,
+        )
+        won_lines = [ln for ln in wrapped_won.splitlines() if ln.strip()]
+        hy_cnt = sum(1 for ln in won_lines if ln.endswith("-"))
+        assert hy_cnt <= 1, f"Обычное слово нельзя переносить дважды: {won_lines!r}"
+
+    sota = renderer_mod.SotaShapeAwareRenderer()
+    toks, wids, sg = sota._tokenize_with_meta("АААААААААА!")
+    assert len(toks) >= 2 and all(w == 0 for w in wids) and sg[-1] is False and all(sg[:-1])
+
+
 if __name__ == "__main__":
     test_funcs = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for fn in test_funcs:

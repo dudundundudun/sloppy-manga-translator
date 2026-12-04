@@ -9,7 +9,7 @@ use crate::prompts::{
 use crate::qa_lint::{lint_pair, QaIssue, QaMode, QaResult};
 use crate::EndpointCircuitBreaker;
 use futures_util::stream::{self, StreamExt};
-use miko_core::{CanonOverride, GlossaryEntry, StudioDb, TextBlock};
+use miko_core::{is_text_already_in_target_lang, CanonOverride, GlossaryEntry, StudioDb, TextBlock};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -1064,6 +1064,16 @@ impl RustTranslator {
             }
             let src = blk.original_text.trim().to_string();
             if src.is_empty() {
+                continue;
+            }
+
+            // Если блок уже написан на целевом языке (например, английская вывеска `Family Restaurant` при переводе на `en`),
+            // не отправляем его в LLM и помечаем пропущенным, чтобы не затирать и не перерисовывать оригинал.
+            if is_text_already_in_target_lang(&src, &t_lang) {
+                blk.is_deleted = true;
+                blk.translated_text.clear();
+                blk.skip_reason = Some("already_target_lang".to_string());
+                cache_hits += 1;
                 continue;
             }
 
@@ -2938,6 +2948,13 @@ impl RustTranslator {
             .map(|b| b.translated_text.clone())
             .unwrap_or_default();
         if translated.trim().is_empty() && !text.trim().is_empty() {
+            if res
+                .blocks
+                .first()
+                .is_some_and(|b| b.skip_reason.as_deref() == Some("already_target_lang"))
+            {
+                return Ok((text.trim().to_string(), res));
+            }
             return Err(TranslatorError::UnavailableOrRefused);
         }
         Ok((translated, res))

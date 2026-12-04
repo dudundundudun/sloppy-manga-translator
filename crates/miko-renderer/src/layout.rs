@@ -1,5 +1,6 @@
 use crate::typography::{
-    auto_diamond_wrap_lines_opts, join_wrap_tokens, tokenize_word_for_wrap, WrapToken,
+    auto_diamond_wrap_lines_opts, build_paragraph_wrap_tokens, join_wrap_tokens, superellipse_factor,
+    wrap_transition_penalty, WrapToken,
 };
 use miko_cleaner::distance_transform_l2;
 
@@ -311,13 +312,14 @@ fn wrap_lines_to_chords<F: Fn(&str, f32, f32) -> f32>(
 
     let is_narrow_col = cav_h >= ref_w.saturating_mul(2) || ref_w < 115;
     let hy_width_ratio = if is_narrow_col { 0.82 } else { 0.88 };
-    let mut tokens: Vec<WrapToken> = Vec::new();
-    for w in words {
-        let w_px = measure_scaled(w, fs_f, scale_x);
-        let has_compound_hyphen = w.contains('-') && !w.contains("--");
-        let allow_hy =
-            has_compound_hyphen || (allow_soft_hyphen && w_px > (ref_w as f32 * hy_width_ratio));
-        tokens.extend(tokenize_word_for_wrap(w, allow_hy));
+    let (_, tokens): (Vec<String>, Vec<WrapToken>) = build_paragraph_wrap_tokens(
+        clean,
+        (ref_w as f32) * hy_width_ratio,
+        allow_soft_hyphen,
+        |s| measure_scaled(s, fs_f, scale_x),
+    );
+    if tokens.is_empty() {
+        return None;
     }
 
     let n = tokens.len();
@@ -378,14 +380,14 @@ fn wrap_lines_to_chords<F: Fn(&str, f32, f32) -> f32>(
             let mut dp = vec![vec![inf; k_lines + 1]; n + 1];
             let mut parent = vec![vec![usize::MAX; k_lines + 1]; n + 1];
             dp[0][0] = 0.0;
+            let mid_idx = (k_lines as f32 - 1.0) * 0.5;
 
             for k in 1..=k_lines {
                 let lim = limits[k - 1];
-                let rel_pos = ((k as f32 - 0.5) / (k_lines as f32) - 0.5).abs() * 2.0;
-                let target_fill = 0.88 - 0.14 * rel_pos.powf(1.4);
+                let target_fill = 0.90 * superellipse_factor(k - 1, k_lines);
 
-                for i in 1..=n {
-                    for j in (0..i).rev() {
+                for i in k..=(n - (k_lines - k)) {
+                    for j in (k - 1..i).rev() {
                         let w = span_w[j][i];
                         if w > lim {
                             if i > j + 1 {
@@ -396,26 +398,28 @@ fn wrap_lines_to_chords<F: Fn(&str, f32, f32) -> f32>(
                         if dp[j][k - 1] >= inf * 0.5 {
                             continue;
                         }
+                        let Some(mut typ_pen) =
+                            wrap_transition_penalty(&tokens, j, i, k - 1, k_lines, true)
+                        else {
+                            continue;
+                        };
                         let fill = (w / lim.max(1.0)).clamp(0.0, 1.0);
                         let slack_pen = (1.0 - fill).powi(2) * 45.0;
-                        let shape_pen = (fill - target_fill).powi(2) * 28.0;
-                        let hy_pen = if i < n && tokens[i - 1].soft_hyphen_after {
-                            120.0
-                        } else if i < n && tokens[i - 1].glue_next {
-                            6.0
-                        } else {
-                            0.0
-                        };
-                        let orphan_pen = if k == k_lines
-                            && (i - j) == 1
-                            && tokens[j].text.chars().count() <= 3
-                            && j > 0
-                        {
-                            35.0
-                        } else {
-                            0.0
-                        };
-                        let cost = dp[j][k - 1] + slack_pen + shape_pen + hy_pen + orphan_pen;
+                        let shape_pen = (fill - target_fill).powi(2) * 32.0;
+
+                        if k >= 2 && k_lines >= 3 {
+                            let prev_q = parent[j][k - 1];
+                            if prev_q < j {
+                                let prev_w = span_w[prev_q][j];
+                                if ((k - 1) as f32) <= mid_idx && w < prev_w * 0.88 {
+                                    typ_pen += 140.0;
+                                } else if ((k - 1) as f32) > mid_idx && w > prev_w * 1.10 {
+                                    typ_pen += 140.0;
+                                }
+                            }
+                        }
+
+                        let cost = dp[j][k - 1] + slack_pen + shape_pen + typ_pen;
                         if cost < dp[i][k] {
                             dp[i][k] = cost;
                             parent[i][k] = j;
@@ -839,7 +843,7 @@ pub fn solve_bubble_layout_anchored<F: Fn(&str, f32, f32) -> f32>(
     }
 
     // Если максимальный кегль уложился только ценой слогового переноса (`LECH-EROUS`),
-    // предпочитаем сбросить кегль до уровня `anchor_fs - 4` (не ниже 14 px), чтобы все слова читались целиком!
+    // предпочитаем сбросить кегль до уровня `anchor_fs - 4` (не ниже 12 px), чтобы все слова читались целиком!
     if let Some(ref lay) = best_layout {
         if has_artificial_hyphen(&lay.lines, text) {
             let fs_best = lay.font_size;
@@ -847,7 +851,7 @@ pub fn solve_bubble_layout_anchored<F: Fn(&str, f32, f32) -> f32>(
                 Some(anc) => (anc - 4).min(fs_best - 2),
                 None => fs_best - 4,
             };
-            let floor_alt = raw_floor.max(lo_init.max(14));
+            let floor_alt = raw_floor.max(lo_init.max(12)).min(fs_best);
             for fs_alt in (floor_alt..=fs_best).rev() {
                 let (ok_no_hy, lay_no_hy) = try_fs_mode(fs_alt, false);
                 if ok_no_hy {

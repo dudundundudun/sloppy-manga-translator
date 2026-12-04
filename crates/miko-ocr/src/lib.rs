@@ -13,7 +13,8 @@ pub use detectors::{
 pub use filter::{
     classify_filter_reason, is_dialogue_whitelist, is_drawn_sfx_text, is_drawn_sfx_with_shape,
     is_hallucinated_ocr_text, is_likely_sfx_text, is_punct_only, is_pure_sigh_text,
-    is_screentone_dialogue_text, sanitize_nar_stutter, FilterReason, OcrBackendInfo,
+    is_screentone_dialogue_text, sanitize_nar_stutter, should_skip_sfx_block, FilterReason,
+    OcrBackendInfo,
 };
 pub use nar::{NarError, NarRecognizer, NarVocabulary};
 pub use pipeline::{
@@ -388,6 +389,11 @@ mod tests {
                 "SFX or noise '{sfx}' must be filtered out on background"
             );
         }
+        assert!(
+            classify_filter_reason("Family Restaurant", true, "dialogue_only", 2, 0.90, false)
+                .is_some(),
+            "Latin background signage must NOT be treated as screentone CJK dialogue"
+        );
     }
 
     #[test]
@@ -503,5 +509,19 @@ mod tests {
         assert!(!is_pure_sigh_text("は?"));
         assert!(!is_pure_sigh_text("イクッ!!"));
         assert!(!is_pure_sigh_text("ほほう〜絶頂しましたね"));
+
+        // Озвученные звуки/стоны в закрытом речевом баббле (84x355) НЕ должны отсеиваться skip_sfx,
+        // а на фоне без рамки — должны отсеиваться.
+        let narrow_bubble = [10, 10, 94, 365];
+        for vocal in ["んちゅるうぅ〜っ…!!", "んぢゅるぅう〜〜っ……!!"] {
+            assert!(
+                !should_skip_sfx_block(vocal, narrow_bubble, false, true, 0.85),
+                "vocalized sound '{vocal}' inside enclosed speech bubble must be preserved"
+            );
+            assert!(
+                should_skip_sfx_block(vocal, narrow_bubble, true, false, 0.85),
+                "unframed drawn SFX '{vocal}' outside bubble should still be skipped"
+            );
+        }
     }
 }

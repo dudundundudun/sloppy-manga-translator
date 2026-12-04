@@ -474,6 +474,80 @@ def _apply_crossbar_i_rule(text: str) -> str:
     return re.sub(r"[A-Za-z'’\.]+", _repl, text.upper())
 
 
+def _split_scream_or_sfx_stretch(word: str) -> list[str] | None:
+    """
+    Определяет звуковую протяжку / крик / повторяющийся SFX (`АААААААААА!`, `ОООООООО`, `Whaaaaaat?!`, `ХАХАХАХА!`)
+    и разбивает её строго внутри повторяющегося участка (без дефисов и без одиноких крайних букв).
+    """
+    if not word:
+        return None
+    m = re.match(r"^([^A-Za-zА-Яа-яЁё]*)([A-Za-zА-Яа-яЁё]+)(.*)$", word)
+    if not m:
+        return None
+    lead, core, trail = m.group(1), m.group(2), m.group(3)
+    n = len(core)
+    if n < 6:
+        return None
+
+    low = core.lower()
+    best_len = 0
+    best_start = 0
+    best_end = 0
+    cur_len = 0
+    cur_start = 0
+    prev_ch = ""
+    for idx, ch in enumerate(low):
+        if ch == prev_ch:
+            cur_len += 1
+        else:
+            prev_ch = ch
+            cur_len = 1
+            cur_start = idx
+        if cur_len > best_len:
+            best_len = cur_len
+            best_start = cur_start
+            best_end = idx + 1
+
+    distinct = len(set(low))
+    is_repeat_scream = best_len >= 4 or (best_len == 3 and (n <= 7 or distinct <= 3 or best_len * 2 >= n))
+    if is_repeat_scream:
+        lo = max(2, best_start + (2 if best_start == 0 else 1))
+        hi = min(n - 2, best_end - (2 if best_end == n else 1))
+        if lo <= hi:
+            cuts = [lo]
+            cur = lo
+            while cur + 2 <= hi:
+                cur += 2
+                cuts.append(cur)
+            parts: list[str] = []
+            start = 0
+            for idx_c, cp in enumerate(cuts):
+                chunk = core[start:cp]
+                parts.append(f"{lead}{chunk}" if idx_c == 0 else chunk)
+                start = cp
+            parts.append(f"{core[start:]}{trail}")
+            return parts
+
+    if n >= 6 and distinct <= 3:
+        full_rep = (n % 2 == 0) and all(low[i : i + 2] == low[0:2] for i in range(0, n, 2))
+        offset_rep = (n >= 7) and ((n - 1) % 2 == 0) and all(low[i : i + 2] == low[1:3] for i in range(1, n, 2))
+        if full_rep or offset_rep:
+            first_end = 3 if offset_rep else 2
+            cuts = [first_end]
+            cur = first_end
+            while cur + 2 <= n - 2:
+                cur += 2
+                cuts.append(cur)
+            parts = []
+            start = 0
+            for idx_c, cp in enumerate(cuts):
+                chunk = core[start:cp]
+                parts.append(f"{lead}{chunk}" if idx_c == 0 else chunk)
+                start = cp
+            parts.append(f"{core[start:]}{trail}")
+            return parts
+
+    return None
 
 
 @dataclass
@@ -840,11 +914,23 @@ class SotaShapeAwareRenderer:
             centroid_y=centroid_y,
         )
 
-    def _tokenize_with_syllables(self, text: str, min_hyphen_len: int = 8) -> List[str]:
-        """Разбивает длинные слова (>= 8 букв) на слоги с суффиксом '-' для 2D-DP."""
+    def _tokenize_with_meta(
+        self, text: str, min_hyphen_len: int = 8
+    ) -> tuple[List[str], List[int], List[bool]]:
+        """Разбивает длинные слова (с лимитом <=1 переноса на слово) и бездефисные крики-протяжки для 2D-DP."""
         raw_words = text.strip().split()
         tokens: List[str] = []
-        for w in raw_words:
+        word_ids: List[int] = []
+        is_scream_glue: List[bool] = []
+        for wid, w in enumerate(raw_words):
+            scream_parts = _split_scream_or_sfx_stretch(w)
+            if scream_parts is not None and len(scream_parts) > 1:
+                for p_i, sp in enumerate(scream_parts):
+                    tokens.append(sp)
+                    word_ids.append(wid)
+                    is_scream_glue.append(p_i < len(scream_parts) - 1)
+                continue
+
             clean_w = w.strip(".,!?;:\"'()[]«»—-")
             if len(clean_w) >= min_hyphen_len:
                 if self.hyphenator is not None:
@@ -864,7 +950,10 @@ class SotaShapeAwareRenderer:
                         else:
                             valid_parts.append(acc)
                     if len(valid_parts) > 1:
-                        tokens.extend(valid_parts)
+                        for p in valid_parts:
+                            tokens.append(p)
+                            word_ids.append(wid)
+                            is_scream_glue.append(False)
                         continue
 
                 # Морфемно-фонетический фоллбэк, если pyphen не установлен
@@ -879,9 +968,17 @@ class SotaShapeAwareRenderer:
                         best_idx = min(split_idxs, key=lambda idx: abs(idx - mid_target))
                         tokens.append(f"{lead_p}{core_w[:best_idx]}-")
                         tokens.append(f"{core_w[best_idx:]}{trail_p}")
+                        word_ids.extend([wid, wid])
+                        is_scream_glue.extend([False, False])
                         continue
             tokens.append(w)
-        return tokens
+            word_ids.append(wid)
+            is_scream_glue.append(False)
+        return tokens, word_ids, is_scream_glue
+
+    def _tokenize_with_syllables(self, text: str, min_hyphen_len: int = 8) -> List[str]:
+        """Разбивает длинные слова (>= 8 букв) на слоги с суффиксом '-' для 2D-DP."""
+        return self._tokenize_with_meta(text, min_hyphen_len=min_hyphen_len)[0]
 
     def _load_font(self, font_size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
         if self.font_path and Path(self.font_path).exists():
@@ -932,7 +1029,7 @@ class SotaShapeAwareRenderer:
                 chord_left[y] = int(row_xs[0])
                 chord_right[y] = int(row_xs[-1])
 
-        tokens = self._tokenize_with_syllables(text, min_hyphen_len=8)
+        tokens, word_ids, is_scream_glue = self._tokenize_with_meta(text, min_hyphen_len=8)
         n_chars = max(1, len(text.strip()))
 
         f_upper = int(np.sqrt((0.62 * safe_area) / (n_chars * 0.54 * self.line_spacing_ratio)) * 1.25)
@@ -947,7 +1044,7 @@ class SotaShapeAwareRenderer:
             space_w = float(font.getlength(" "))
             hyphen_w = float(font.getlength("-"))
 
-            tok_widths = [float(font.getlength(t[:-1] if t.endswith("-") else t)) for t in tokens]
+            tok_widths = [float(font.getlength(t[:-1] if (t.endswith("-") and not sg) else t)) for t, sg in zip(tokens, is_scream_glue)]
             total_linear_w = sum(tok_widths) + space_w * max(0, len(tokens) - 1)
 
             max_chord_w = float(np.max(chord_right - chord_left))
@@ -984,6 +1081,8 @@ class SotaShapeAwareRenderer:
                         rx1,
                         ry1,
                         font_size,
+                        word_ids=word_ids,
+                        is_scream_glue=is_scream_glue,
                     )
                     if dp_res is not None:
                         candidates_at_f.append(dp_res)
@@ -1009,9 +1108,13 @@ class SotaShapeAwareRenderer:
         rx1: int,
         ry1: int,
         font_size: int,
+        word_ids: Optional[List[int]] = None,
+        is_scream_glue: Optional[List[bool]] = None,
     ) -> Optional[TypesetLayoutResult]:
         """2D-DP Кнута — Пласса по точным хордам каждой строки внутри safe_mask."""
         N = len(tokens)
+        w_ids = word_ids if (word_ids is not None and len(word_ids) == N) else list(range(N))
+        sg_flags = is_scream_glue if (is_scream_glue is not None and len(is_scream_glue) == N) else [False] * N
         rh = len(chord_left)
         total_h = K * line_h
         y_start = cy_roi - total_h // 2
@@ -1045,13 +1148,14 @@ class SotaShapeAwareRenderer:
             target_fill = 0.88 - 0.12 * (rel_pos ** 1.5)
 
             for i in range(1, N + 1):
+                starts_mid_word = False
                 for j in range(i - 1, -1, -1):
                     w_line = 0.0
                     for m in range(j, i):
                         is_last = m == i - 1
-                        if not is_last and tokens[m].endswith("-"):
+                        if not is_last and (tokens[m].endswith("-") or sg_flags[m]):
                             w_line += tok_widths[m]
-                        elif is_last and tokens[m].endswith("-"):
+                        elif is_last and tokens[m].endswith("-") and not sg_flags[m]:
                             w_line += tok_widths[m] + hyphen_w
                         else:
                             w_line += tok_widths[m] + (0.0 if is_last else space_w)
@@ -1061,12 +1165,17 @@ class SotaShapeAwareRenderer:
                     if dp[j, k - 1] >= INF / 2:
                         continue
 
+                    starts_mid_word = j > 0 and tokens[j - 1].endswith("-") and not sg_flags[j - 1]
+                    ends_mid_word = k < K and tokens[i - 1].endswith("-") and not sg_flags[i - 1]
+                    if starts_mid_word and ends_mid_word and w_ids[j - 1] == w_ids[i - 1]:
+                        continue
+
                     fill_ratio = w_line / limit_k
                     slack_pen = ((1.0 - fill_ratio) ** 2) * 50.0
                     shape_pen = ((fill_ratio - target_fill) ** 2) * 30.0
-                    hyphen_pen = 8.0 if tokens[i - 1].endswith("-") else 0.0
+                    hyphen_pen = (38.0 + (220.0 if starts_mid_word else 0.0)) if ends_mid_word else (2.0 if (k < K and sg_flags[i - 1]) else 0.0)
                     last_tok_clean = tokens[i - 1].lower().strip(".,!?;:")
-                    orphan_pen = 18.0 if (k < K and last_tok_clean in short_orphans) else 0.0
+                    orphan_pen = 45.0 if (k < K and not sg_flags[i - 1] and last_tok_clean in short_orphans) else 0.0
 
                     cost = dp[j, k - 1] + slack_pen + shape_pen + hyphen_pen + orphan_pen
                     if cost < dp[i, k]:
@@ -1084,10 +1193,13 @@ class SotaShapeAwareRenderer:
         for k in range(K, 0, -1):
             prev_i = int(parent[curr_i, k])
             sub_toks = tokens[prev_i:curr_i]
+            sub_sg = sg_flags[prev_i:curr_i]
             line_str = ""
-            for idx_t, t in enumerate(sub_toks):
+            for idx_t, (t, sg) in enumerate(zip(sub_toks, sub_sg)):
                 is_last = idx_t == len(sub_toks) - 1
-                if not is_last and t.endswith("-"):
+                if not is_last and sg:
+                    line_str += t
+                elif not is_last and t.endswith("-"):
                     line_str += t[:-1]
                 else:
                     line_str += t + ("" if is_last else " ")
@@ -2333,6 +2445,10 @@ class MangaRenderer:
         if "'" in word or "’" in word:
             return [word]
 
+        scream_parts = _split_scream_or_sfx_stretch(word)
+        if scream_parts is not None and len(scream_parts) >= 2:
+            return scream_parts
+
         m = re.match(r"^([^A-Za-zА-Яа-яЁё0-9]*)([A-Za-zА-Яа-яЁё0-9]+)(.*)$", word)
         if not m:
             return [word]
@@ -2529,13 +2645,17 @@ class MangaRenderer:
         words: list[str] = []
         is_soft_hyph: list[bool] = []
         is_hard_hyph: list[bool] = []
-        for w in tokens:
+        is_scream_glue: list[bool] = []
+        word_ids: list[int] = []
+        for wid, w in enumerate(tokens):
             w_len = self._measure_line_width(draw, w, font)
             has_inner_hyph = ("-" in w and not w.startswith("-") and not w.endswith("-") and len(w) > 6)
+            is_scream_w = _split_scream_or_sfx_stretch(w) is not None
             should_try_split = (
                 " " not in w
                 and (
                     has_inner_hyph
+                    or (is_scream_w and w_len > safe_w * 0.85)
                     or (
                         eff_allow_hyph
                         and (
@@ -2551,17 +2671,23 @@ class MangaRenderer:
                     for pt_i, pt in enumerate(parts):
                         is_non_last = pt_i < (len(parts) - 1)
                         words.append(pt)
+                        word_ids.append(wid)
                         is_soft_hyph.append(bool(is_non_last and (not has_inner_hyph) and pt.endswith("-")))
                         is_hard_hyph.append(bool(is_non_last and has_inner_hyph and pt.endswith("-")))
+                        is_scream_glue.append(bool(is_non_last and (not has_inner_hyph) and not pt.endswith("-")))
                 else:
                     for pt in parts:
                         words.append(pt)
+                        word_ids.append(wid)
                         is_soft_hyph.append(False)
                         is_hard_hyph.append(False)
+                        is_scream_glue.append(False)
             else:
                 words.append(w)
+                word_ids.append(wid)
                 is_soft_hyph.append(False)
                 is_hard_hyph.append(False)
+                is_scream_glue.append(False)
 
         n = len(words)
         if n == 1:
@@ -2587,7 +2713,10 @@ class MangaRenderer:
             idx = p_idx
             while idx < i_idx:
                 cur = words[idx]
-                while (idx + 1) < i_idx and cur.endswith("-") and (is_soft_hyph[idx] or is_hard_hyph[idx]):
+                while (idx + 1) < i_idx and (
+                    (cur.endswith("-") and (is_soft_hyph[idx] or is_hard_hyph[idx]))
+                    or is_scream_glue[idx]
+                ):
                     if is_soft_hyph[idx]:
                         cur = cur[:-1] + words[idx + 1]
                     else:
@@ -2603,7 +2732,10 @@ class MangaRenderer:
             idx = p_idx
             while idx < i_idx:
                 seg_w = word_widths[idx]
-                while (idx + 1) < i_idx and words[idx].endswith("-") and (is_soft_hyph[idx] or is_hard_hyph[idx]):
+                while (idx + 1) < i_idx and (
+                    (words[idx].endswith("-") and (is_soft_hyph[idx] or is_hard_hyph[idx]))
+                    or is_scream_glue[idx]
+                ):
                     if is_soft_hyph[idx]:
                         seg_w = seg_w - word_widths[idx] + stem_widths[idx] + word_widths[idx + 1]
                     else:
@@ -2679,21 +2811,42 @@ class MangaRenderer:
                     last_tok = words[i - 1]
                     hanging_pen = (
                         (35.0 if (k == 1 and elliptical_shaping and K >= 5 and bubble_aspect < 0.58) else 110.0)
-                        if (not is_last_line and self._is_hanging_short_word(last_tok))
+                        if (not is_last_line and not is_scream_glue[i - 1] and self._is_hanging_short_word(last_tok))
                         else 0.0
                     )
-                    hyph_pen = 28.0 if (not is_last_line and (is_soft_hyph[i - 1] or is_hard_hyph[i - 1])) else 0.0
+                    pause_bonus = (
+                        -16.0
+                        if (
+                            not is_last_line
+                            and not is_scream_glue[i - 1]
+                            and (last_tok.endswith((",", ";", ":", "…", "—", ".", "!", "?", "»", '"')) or last_tok.endswith("--"))
+                        )
+                        else 0.0
+                    )
+                    hyph_pen = (
+                        75.0
+                        if (not is_last_line and (is_soft_hyph[i - 1] or is_hard_hyph[i - 1]))
+                        else (4.0 if (not is_last_line and is_scream_glue[i - 1]) else 0.0)
+                    )
 
                     candidates_for_i: list[tuple[float, int, float, int]] = []
                     for p in range(k - 1, i):
                         prev_list = dp_states[k - 1][p]
                         if not prev_list:
                             continue
+                        if (
+                            not is_last_line
+                            and p > 0
+                            and is_soft_hyph[p - 1]
+                            and is_soft_hyph[i - 1]
+                            and word_ids[p - 1] == word_ids[i - 1]
+                        ):
+                            continue
                         lw = seg_lw[p][i]
                         if i > p + 1 and lw > w_cap:
                             continue
 
-                        base_step = hanging_pen + hyph_pen
+                        base_step = hanging_pen + pause_bonus + hyph_pen
                         if lw > w_cap:
                             base_step += ((lw - w_cap) / w_base) ** 2 * 900.0
 

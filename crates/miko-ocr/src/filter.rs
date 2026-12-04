@@ -314,6 +314,24 @@ pub fn is_drawn_sfx_text(text: &str) -> bool {
     is_drawn_sfx_with_shape(text, None)
 }
 
+/// Определяет, нужно ли пропускать блок по флагу `skip_sfx`:
+/// внутри подтверждённых замкнутых речевых бабблов (`!is_free_text && has_enclosing_frame && confidence >= 0.50`)
+/// озвученные персонажем звуки и вокализации (`んぢゅるぅう〜〜っ……!!`, `ちゅっ♡`) сохраняются,
+/// а вне рамки / на фоне (`is_free_text || !has_enclosing_frame`) рисованные SFX отсекаются.
+pub fn should_skip_sfx_block(
+    text: &str,
+    bbox: [i32; 4],
+    is_free_text: bool,
+    has_enclosing_frame: bool,
+    confidence: f32,
+) -> bool {
+    let is_confirmed_bubble = !is_free_text && has_enclosing_frame && confidence >= 0.50;
+    if is_confirmed_bubble {
+        return false;
+    }
+    is_drawn_sfx_with_shape(text, Some(bbox)) && !is_dialogue_whitelist(text)
+}
+
 /// Расширенная проверка рисованного SFX с опциональным усиливающим признаком узкого вертикального бокса.
 pub fn is_drawn_sfx_with_shape(text: &str, bbox: Option<[i32; 4]>) -> bool {
     let trimmed = text.trim();
@@ -440,7 +458,8 @@ pub fn is_screentone_dialogue_text(text: &str) -> bool {
         return false;
     }
     let core = strip_punct_re().replace_all(text.trim(), "");
-    if core.is_empty() || digits_only_re().is_match(&core) {
+    if core.is_empty() || digits_only_re().is_match(&core) || !miko_core::has_cjk_kana_or_hangul(&core)
+    {
         return false;
     }
     let char_len = core.chars().count();

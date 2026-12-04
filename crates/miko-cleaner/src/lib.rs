@@ -778,4 +778,37 @@ mod tests {
         );
         assert_ne!(h_empty, h_done);
     }
+
+    #[test]
+    fn test_cleaner_skips_unchanged_translation_to_preserve_original_signage() {
+        let mut img = image::RgbImage::from_pixel(120, 120, image::Rgb([240, 240, 240]));
+        for y in 40..80 {
+            for x in 30..90 {
+                img.put_pixel(x, y, image::Rgb([15, 15, 15]));
+            }
+        }
+        let blk = TextBlock {
+            id: 1,
+            bbox: [20, 20, 100, 100],
+            original_text: "Family Restaurant".into(),
+            translated_text: "FAMILY RESTAURANT".into(),
+            is_free_text: true,
+            ..Default::default()
+        };
+        let mut engine =
+            RustCleanerEngine::new_cv_only(std::env::temp_dir().join("miko_t_unchanged_clean"));
+        let res = engine.clean_image_with_neural_mask(
+            &img,
+            &[blk],
+            None,
+            &CleanOptions {
+                use_neural_segmenter: false,
+                use_cache: false,
+                skip_untranslated: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(res.blocks_cleaned, 0);
+        assert_eq!(res.cleaned.get_pixel(60, 60), &image::Rgb([15, 15, 15]));
+    }
 }

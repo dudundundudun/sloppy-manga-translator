@@ -10,7 +10,7 @@ use crate::typography::{compact_scream_for_narrow_bubble, format_comic_typograph
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use image::RgbImage;
 use miko_cleaner::{compute_rgb_median_and_std, dilate_ellipse, erode_ellipse, fill_polygon};
-use miko_core::{clip_polygon_to_rect, TextBlock};
+use miko_core::{clip_polygon_to_rect, is_translation_effectively_unchanged, TextBlock};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -402,7 +402,11 @@ impl RustRendererEngine {
         let mut harm_inputs: Vec<PageHarmonizeInput> = Vec::new();
 
         for (idx, blk) in blocks.iter().enumerate() {
-            if blk.is_deleted {
+            let has_strokes = blk
+                .custom_mask_strokes
+                .as_ref()
+                .is_some_and(|s| !s.is_empty());
+            if blk.is_deleted || (!has_strokes && is_translation_effectively_unchanged(blk)) {
                 continue;
             }
             let raw_text = if !blk.translated_text.trim().is_empty() {

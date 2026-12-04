@@ -19,7 +19,7 @@ pub use painter::{
 };
 pub use typography::{
     auto_diamond_wrap_lines, auto_diamond_wrap_lines_opts, compact_scream_for_narrow_bubble,
-    format_comic_typography, hyphenate_word,
+    format_comic_typography, hyphenate_word, is_scream_stretch_word,
 };
 
 use serde::{Deserialize, Serialize};
@@ -1188,5 +1188,115 @@ mod tests {
             format_comic_typography("Mr. Smith went home.", false),
             "Mr. Smith went home."
         );
+    }
+
+    #[test]
+    fn test_max_one_hyphen_per_word_and_hyphenless_scream_wrapping() {
+        // 1. Обычное слово вроде "wonderful" даже в узком окне переносится МАКСИМУМ 1 раз (никогда `won- / der- / ful`)
+        let wrapped_won = auto_diamond_wrap_lines("wonderful", 72.0, |s| {
+            (s.chars().count() as f32) * 10.0
+        });
+        assert!(
+            wrapped_won.len() <= 2,
+            "regular word must never split into 3+ hyphenated lines: {wrapped_won:?}"
+        );
+        if wrapped_won.len() == 2 {
+            assert!(wrapped_won[0].ends_with('-'), "{wrapped_won:?}");
+            assert!(!wrapped_won[1].ends_with('-'), "{wrapped_won:?}");
+        }
+
+        // Проверка через полный решатель полости баббла
+        let (nw, nh) = (84usize, 210usize);
+        let narrow_mask = vec![255u8; nw * nh];
+        let lay_won = solve_bubble_layout_anchored(
+            "What a wonderful morning!",
+            &narrow_mask,
+            nw,
+            nh,
+            10,
+            24,
+            None,
+            Some(17),
+            true,
+            |s, fs, sx| (s.chars().count() as f32) * fs * 0.58 * sx,
+        );
+        let hyphen_endings = lay_won.lines.iter().filter(|l| l.ends_with('-')).count();
+        assert!(
+            hyphen_endings <= 1,
+            "expected at most 1 hyphenated line in narrow bubble, got {:?}",
+            lay_won.lines
+        );
+
+        // 2. Протяжки и восклицания ("АААААААААА!", "ОООООООО!", "Whaaaaaaat?!") переносятся на 2-3+ строки БЕЗ дефисов!
+        assert!(is_scream_stretch_word("АААААААААА!"));
+        assert!(is_scream_stretch_word("ОООООООО"));
+        assert!(is_scream_stretch_word("ХАХАХАХА!"));
+        assert!(!is_scream_stretch_word("длинношеее"));
+
+        // Чистые крики в узком вертикальном баббле не схлопываются до 2 букв
+        assert_eq!(
+            compact_scream_for_narrow_bubble("АААААААААА!", 70, 240),
+            "АААААААА!"
+        );
+
+        for scream in ["АААААААААА!", "ОООООООО!", "Whaaaaaaat?!", "ХАХАХАХА!"] {
+            let lines = auto_diamond_wrap_lines(scream, 50.0, |s| {
+                (s.chars().count() as f32) * 10.0
+            });
+            assert!(
+                lines.len() >= 2,
+                "expected scream {scream:?} to wrap across >=2 lines at 50px, got {lines:?}"
+            );
+            for l in &lines {
+                assert!(
+                    !l.contains('-'),
+                    "scream line must wrap WITHOUT hyphens, got {lines:?}"
+                );
+                assert!(
+                    l.chars().filter(|c| c.is_alphabetic()).count() >= 2,
+                    "scream line must not leave 1-letter orphan: {lines:?}"
+                );
+            }
+            assert_eq!(lines.join(""), scream);
+        }
+
+        // 3. Предлоги и форма овала: "в" и "с" не зависают на конце нефинальной строки
+        let ru_lines = auto_diamond_wrap_lines(
+            "Я пошёл гулять в лес с другом",
+            160.0,
+            |s| (s.chars().count() as f32) * 10.0,
+        );
+        for line in ru_lines.iter().take(ru_lines.len().saturating_sub(1)) {
+            let last_w = line.split_whitespace().last().unwrap_or("");
+            assert!(
+                !matches!(last_w, "в" | "с"),
+                "hanging preposition {last_w:?} at end of line in {ru_lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_renderer_skips_unchanged_translation_block() {
+        let fonts_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("fonts");
+        let engine = RustRendererEngine::new(fonts_dir);
+        let img = image::RgbImage::from_pixel(240, 160, image::Rgb([245, 245, 245]));
+        let mut blocks = vec![TextBlock {
+            id: 1,
+            bbox: [20, 20, 220, 140],
+            original_text: "Family Restaurant".into(),
+            translated_text: "Family Restaurant".into(),
+            is_free_text: true,
+            ..Default::default()
+        }];
+        let res = engine
+            .render_page(&img, &mut blocks, &RenderOptions::default())
+            .expect("render_page");
+        assert_eq!(res.blocks_rendered, 0);
+        assert_eq!(res.rendered.as_raw(), img.as_raw());
     }
 }

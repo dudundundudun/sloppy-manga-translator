@@ -3,8 +3,9 @@ pub mod security;
 pub mod storage;
 
 pub use models::{
-    clip_polygon_to_rect, normalize_clean_bbox, polygon_area_abs, AppConfig, AutoFixRaw,
-    CanonOverride, FolderJobState, GlossaryEntry, MaskStroke, TextBlock,
+    clip_polygon_to_rect, has_cjk_kana_or_hangul, is_text_already_in_target_lang,
+    is_translation_effectively_unchanged, normalize_clean_bbox, polygon_area_abs, AppConfig,
+    AutoFixRaw, CanonOverride, FolderJobState, GlossaryEntry, MaskStroke, TextBlock,
 };
 pub use security::{
     is_blocked_ip, is_filesystem_root, is_trusted_host_header, is_trusted_local_origin,
@@ -110,5 +111,39 @@ mod tests {
             assert!((46..=54).contains(&py));
             assert!((38..=62).contains(&px), "convex bleed at x={px}");
         }
+    }
+
+    #[test]
+    fn test_already_in_target_lang_and_unchanged_guard() {
+        assert!(is_text_already_in_target_lang("Family Restaurant", "en"));
+        assert!(is_text_already_in_target_lang("Ｆａｍｉｌｙ　Ｒｅｓｔａｕｒａｎｔ", "en"));
+        assert!(is_text_already_in_target_lang("OK! 100%", "en"));
+        assert!(is_text_already_in_target_lang("2026", "ru"));
+        assert!(is_text_already_in_target_lang("Семейный ресторан", "ru"));
+        assert!(!is_text_already_in_target_lang("Family Restaurant", "ru"));
+        assert!(!is_text_already_in_target_lang("…マリー 聞いてんの？", "en"));
+        assert!(!is_text_already_in_target_lang("あー… A", "en"));
+        assert!(!is_text_already_in_target_lang("...", "en"));
+
+        let unchanged = TextBlock {
+            original_text: "Family Restaurant".into(),
+            translated_text: "FAMILY  RESTAURANT".into(),
+            ..Default::default()
+        };
+        assert!(is_translation_effectively_unchanged(&unchanged));
+
+        let translated = TextBlock {
+            original_text: "Family Restaurant".into(),
+            translated_text: "Семейный ресторан".into(),
+            ..Default::default()
+        };
+        assert!(!is_translation_effectively_unchanged(&translated));
+
+        let empty_orig = TextBlock {
+            original_text: String::new(),
+            translated_text: "Привет".into(),
+            ..Default::default()
+        };
+        assert!(!is_translation_effectively_unchanged(&empty_orig));
     }
 }

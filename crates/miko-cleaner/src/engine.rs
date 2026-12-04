@@ -8,7 +8,7 @@ use crate::disk_cache::CleanDiskCache;
 use crate::lama::AnimeLamaInpainter;
 use crate::segmenter::NeuralStrokeSegmenter;
 use image::RgbImage;
-use miko_core::{clip_polygon_to_rect, TextBlock};
+use miko_core::{clip_polygon_to_rect, is_translation_effectively_unchanged, TextBlock};
 use miko_ort::OrtError;
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -96,14 +96,15 @@ fn is_block_skipped(blk: &TextBlock, skip_untranslated: bool) -> bool {
     {
         return true;
     }
-    if skip_untranslated && blk.translated_text.trim().is_empty() {
-        let has_strokes = blk
-            .custom_mask_strokes
-            .as_ref()
-            .is_some_and(|s| !s.is_empty());
-        if !has_strokes {
-            return true;
-        }
+    let has_strokes = blk
+        .custom_mask_strokes
+        .as_ref()
+        .is_some_and(|s| !s.is_empty());
+    if !has_strokes && is_translation_effectively_unchanged(blk) {
+        return true;
+    }
+    if skip_untranslated && blk.translated_text.trim().is_empty() && !has_strokes {
+        return true;
     }
     false
 }

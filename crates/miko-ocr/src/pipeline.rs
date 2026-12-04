@@ -1,8 +1,7 @@
 use crate::detectors::{fuse_detections, RtDetrDetector, YoloBubbleDetector, YoloSegDetector};
 use crate::filter::{
-    classify_filter_reason, is_dialogue_whitelist, is_drawn_sfx_with_shape,
-    is_hallucinated_ocr_text, is_likely_sfx_text, is_punct_only, is_pure_sigh_text,
-    sanitize_nar_stutter,
+    classify_filter_reason, is_hallucinated_ocr_text, is_likely_sfx_text, is_punct_only,
+    is_pure_sigh_text, sanitize_nar_stutter, should_skip_sfx_block,
 };
 use crate::nar::{NarError, NarRecognizer};
 use crate::preprocess::crop_with_padding;
@@ -240,15 +239,23 @@ impl RustOcrEngine {
                 continue;
             }
             if opts.skip_sfx
-                && is_drawn_sfx_with_shape(&recognized, Some(det.bbox))
-                && !is_dialogue_whitelist(&recognized)
+                && should_skip_sfx_block(
+                    &recognized,
+                    det.bbox,
+                    det.is_free_text,
+                    det.has_enclosing_frame,
+                    det.confidence,
+                )
             {
                 continue;
             }
             if opts.skip_sighs && det.is_free_text && is_pure_sigh_text(&recognized) {
                 continue;
             }
+            let is_confirmed_bubble =
+                !det.is_free_text && det.has_enclosing_frame && det.confidence >= 0.50;
             if mode_lc == "dialogue_only"
+                && !is_confirmed_bubble
                 && det.bubble_polygon.is_none()
                 && is_likely_sfx_text(&recognized)
             {
