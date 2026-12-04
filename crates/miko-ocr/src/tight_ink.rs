@@ -25,7 +25,7 @@ pub fn has_meaningful_ink(crop: &RgbImage, is_free_text: bool) -> (bool, usize) 
     }
     let mut lumas = Vec::with_capacity(n);
     let mut chromas = Vec::with_capacity(n);
-    for px in raw.chunks_exact(3) {
+    for px in raw.as_chunks::<3>().0 {
         lumas.push(luma_u8(px[0], px[1], px[2]));
         let max_c = px[0].max(px[1]).max(px[2]);
         let min_c = px[0].min(px[1]).min(px[2]);

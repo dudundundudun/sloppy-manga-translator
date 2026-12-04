@@ -75,6 +75,7 @@ impl RtDetrDetector {
         Ok(Self { session, ep })
     }
 
+    #[allow(clippy::type_complexity)]
     fn run_slice(
         &mut self,
         slice_rgb: &RgbImage,
@@ -109,7 +110,7 @@ impl RtDetrDetector {
 
         let sw = slice_rgb.width() as f32;
         let sh = slice_rgb.height() as f32;
-        let low_thresh = conf_thresh.min(0.25).max(0.18);
+        let low_thresh = conf_thresh.clamp(0.18, 0.25);
 
         let mut cls0 = Vec::new();
         let mut cls1 = Vec::new();
@@ -160,6 +161,7 @@ impl RtDetrDetector {
         Ok((cls0, cls1, cls2))
     }
 
+    #[allow(clippy::type_complexity)]
     pub fn detect(
         &mut self,
         img: &RgbImage,
@@ -220,6 +222,7 @@ impl YoloBubbleDetector {
         Ok(Self { session, ep })
     }
 
+    #[allow(clippy::type_complexity)]
     pub fn detect(
         &mut self,
         img: &RgbImage,
@@ -677,14 +680,13 @@ pub fn suppress_parent_containers(bubbles: &mut Vec<BubbleDetection>) {
             if areas[j] >= area_p * 0.86 {
                 continue;
             }
-            if box_iomin(bubbles[i].bbox, bubbles[j].bbox) >= 0.72 {
-                if !children
+            if box_iomin(bubbles[i].bbox, bubbles[j].bbox) >= 0.72
+                && !children
                     .iter()
                     .any(|&ck| box_iou(bubbles[ck].bbox, bubbles[j].bbox) >= 0.35)
                 {
                     children.push(j);
                 }
-            }
         }
         if children.len() >= 2 {
             let sum_child_area: f32 = children.iter().map(|&ck| areas[ck]).sum();

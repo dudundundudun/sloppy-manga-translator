@@ -172,17 +172,34 @@ pub async fn auto_diamond_wrap(
 
 #[derive(Debug, Deserialize)]
 pub struct RetranslateSinglePayload {
-    pub text: String,
+    pub text: Option<String>,
     pub target_lang: Option<String>,
     pub model: Option<String>,
+    pub ollama_model: Option<String>,
     pub folder_path: Option<String>,
+    pub source_dir: Option<String>,
+    pub source_path: Option<String>,
+    pub dest_path: Option<String>,
+    pub block_id: Option<i64>,
+    pub uppercase: Option<bool>,
+    pub min_font_size: Option<u32>,
+    pub max_font_size: Option<u32>,
+    pub overflow_mode: Option<String>,
+    pub return_image: Option<bool>,
+    pub image_format: Option<String>,
+    #[serde(default)]
+    pub blocks: Vec<TextBlock>,
 }
 
 pub async fn retranslate_single_block(
     State(state): State<Arc<AppState>>,
-    Json(payload): Json<RetranslateSinglePayload>,
+    Json(mut payload): Json<RetranslateSinglePayload>,
 ) -> Response {
-    if let Some(ref fp) = payload.folder_path {
+    let eff_folder = payload
+        .folder_path
+        .clone()
+        .or_else(|| payload.source_dir.clone());
+    if let Some(ref fp) = eff_folder {
         if let Err(err) = reject_unc_path(Some(fp), "folder_path") {
             return (
                 StatusCode::BAD_REQUEST,
@@ -191,6 +208,41 @@ pub async fn retranslate_single_block(
                 .into_response();
         }
     }
+    if let Some(ref sp) = payload.source_path {
+        if let Err(err) = reject_unc_path(Some(sp), "source_path") {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"detail": err.to_string()})),
+            )
+                .into_response();
+        }
+    }
+    if let Some(ref dp) = payload.dest_path {
+        if let Err(err) = reject_unc_path(Some(dp), "dest_path") {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"detail": err.to_string()})),
+            )
+                .into_response();
+        }
+    }
+
+    let target_idx = payload
+        .block_id
+        .and_then(|bid| payload.blocks.iter().position(|b| b.id == bid));
+    let src_text = if let Some(idx) = target_idx {
+        payload.blocks[idx].original_text.trim().to_string()
+    } else {
+        payload.text.as_deref().unwrap_or("").trim().to_string()
+    };
+    if src_text.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"detail": "У выбранного блока отсутствует исходный текст для перевода"})),
+        )
+            .into_response();
+    }
+
     let cfg = state
         .config
         .read()
@@ -199,31 +251,38 @@ pub async fn retranslate_single_block(
     let mut prompt_cfg = crate::prompt_config_from_app(&cfg);
     prompt_cfg.custom_context_prompt = miko_translator::compose_context_with_series_hint(
         &cfg.custom_context_prompt,
-        payload.folder_path.as_deref().map(Path::new),
+        eff_folder.as_deref().map(Path::new),
     );
     let global_g = state
         .db
         .load_glossary("global")
         .unwrap_or_else(|_| cfg.glossary.clone());
-    let folder_g = payload
-        .folder_path
+    let folder_g = eff_folder
         .as_deref()
+        .filter(|s| !s.trim().is_empty())
         .map(|fp| {
+            let src_dir = crate::folder_job::unwrap_source_folder(Path::new(fp.trim()));
             state
                 .db
-                .load_glossary(&format!("folder:{}", fp.trim().to_ascii_lowercase()))
+                .load_glossary(&format!(
+                    "folder:{}",
+                    src_dir.to_string_lossy().trim().to_ascii_lowercase()
+                ))
                 .unwrap_or_default()
         })
         .unwrap_or_default();
     let merged = merge_glossaries(&global_g, &folder_g);
 
     let t_lang = payload.target_lang.unwrap_or_else(|| "ru".to_string());
-    let model = payload.model.unwrap_or_else(|| cfg.selected_model.clone());
+    let model = payload
+        .ollama_model
+        .or(payload.model)
+        .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("auto"))
+        .unwrap_or_else(|| cfg.selected_model.clone());
     prompt_cfg.canon_overrides = state.db.load_canon_overrides("en").unwrap_or_default();
 
     let auto_lock_g: Vec<miko_core::GlossaryEntry> = if cfg.name_lock {
-        payload
-            .folder_path
+        eff_folder
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .and_then(|fp| {
@@ -240,10 +299,10 @@ pub async fn retranslate_single_block(
     };
     let merged = merge_glossaries(&auto_lock_g, &merged);
 
-    match state
+    let (translated, res) = match state
         .translator
         .translate_single_text_with_prompts(
-            &payload.text,
+            &src_text,
             &t_lang,
             &model,
             &cfg.local_fallback_model_multilang,
@@ -257,16 +316,208 @@ pub async fn retranslate_single_block(
         )
         .await
     {
-        Ok((translated, res)) => Json(json!({
+        Ok(pair) => pair,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"detail": e.to_string()})),
+            )
+                .into_response()
+        }
+    };
+
+    let Some(idx) = target_idx else {
+        return Json(json!({
             "status": "ok",
-            "original_text": payload.text,
+            "original_text": src_text,
             "translated_text": translated,
             "target_lang": t_lang,
             "active_model": res.active_model,
         }))
+        .into_response();
+    };
+
+    payload.blocks[idx].translated_text = translated.clone();
+    payload.blocks[idx].is_deleted = false;
+    payload.blocks[idx].skip_reason = None;
+    let updated_blk = payload.blocks[idx].clone();
+
+    let Some(raw_sp) = payload.source_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Json(json!({
+            "status": "ok",
+            "original_text": src_text,
+            "translated_text": translated,
+            "target_lang": t_lang,
+            "active_model": res.active_model,
+            "updated_block": updated_blk,
+            "blocks": payload.blocks,
+        }))
+        .into_response();
+    };
+
+    let src_p = PathBuf::from(raw_sp);
+    if !src_p.is_file() || !state.allowed_roots.is_within_allowed_roots(&src_p) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"detail": "Исходный файл страницы недоступен или вне разрешённых директорий"})),
+        )
+            .into_response();
+    }
+    let dest_p = payload
+        .dest_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let base_dir = eff_folder
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| crate::folder_job::unwrap_source_folder(Path::new(s)))
+                .unwrap_or_else(|| {
+                    crate::folder_job::unwrap_source_folder(src_p.parent().unwrap_or(Path::new(".")))
+                });
+            let out_dir = crate::folder_job::output_dir_for_folder(&base_dir, &t_lang);
+            let _ = state.allowed_roots.register_root(&out_dir);
+            let fname = src_p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("page.png");
+            out_dir.join(fname)
+        });
+    let dest_parent = dest_p
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(&dest_p);
+    if !state.allowed_roots.is_within_allowed_roots(dest_parent) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"detail": "Путь dest_path вне разрешённых директорий"})),
+        )
+            .into_response();
+    }
+
+    let mut blocks = payload.blocks;
+    for b in &mut blocks {
+        normalize_clean_bbox(b);
+    }
+    let st_clone = state.clone();
+    let uppercase = payload.uppercase.unwrap_or(cfg.uppercase);
+    let min_fs = payload.min_font_size.unwrap_or(cfg.min_font_size) as i32;
+    let max_fs = payload.max_font_size.unwrap_or(cfg.max_font_size) as i32;
+    let overflow_mode = payload
+        .overflow_mode
+        .unwrap_or_else(|| cfg.overflow_mode.clone());
+    let ret_img = payload.return_image.unwrap_or(true);
+    let img_fmt = payload.image_format.unwrap_or_else(|| "webp".to_string());
+    let active_model = res.active_model;
+
+    let render_out = tokio::task::spawn_blocking(move || -> Result<(Vec<TextBlock>, Option<String>, PathBuf), String> {
+        let rgb = image::open(&src_p)
+            .map_err(|e| format!("Ошибка декодирования изображения: {e}"))?
+            .to_rgb8();
+        let src_str = src_p.to_string_lossy().to_string();
+        let mtime = file_mtime_secs(&src_p);
+        let mut cguard = st_clone
+            .cleaner_engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cguard.is_none() {
+            *cguard = Some(RustCleanerEngine::load(&st_clone.base_dir, true));
+        }
+        let clean_res = cguard
+            .as_mut()
+            .expect("cleaner init")
+            .clean_image(
+                &rgb,
+                &blocks,
+                &CleanOptions {
+                    skip_untranslated: true,
+                    ..Default::default()
+                },
+                Some(&src_str),
+                mtime,
+            )
+            .map_err(|e| e.to_string())?;
+        let default_font_path = cfg.resolve_default_font_path(&st_clone.base_dir);
+        let render_res = st_clone
+            .renderer
+            .render_page(
+                &clean_res.cleaned,
+                &mut blocks,
+                &RenderOptions {
+                    min_font_size: min_fs,
+                    max_font_size: max_fs,
+                    font_scale_pct: cfg.font_scale_pct,
+                    uppercase,
+                    overflow_mode,
+                    default_font_path,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        if let Some(p) = dest_p.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        render_res
+            .rendered
+            .save(&dest_p)
+            .map_err(|e| format!("Ошибка сохранения результата: {e}"))?;
+
+        if let (Some(out_dir), Some(fname)) =
+            (dest_p.parent(), src_p.file_name().and_then(|s| s.to_str()))
+        {
+            if crate::folder_job::manifest_path(out_dir).is_file() {
+                let mut manifest = crate::folder_job::load_manifest(out_dir);
+                let active_cnt = blocks.iter().filter(|b| !b.is_deleted).count();
+                let free_cnt = blocks
+                    .iter()
+                    .filter(|b| b.is_free_text && !b.is_deleted)
+                    .count();
+                if manifest["pages"][fname].is_object() {
+                    manifest["pages"][fname]["blocks"] = json!(blocks);
+                    manifest["pages"][fname]["blocks_count"] = json!(active_cnt);
+                    manifest["pages"][fname]["free_text_count"] = json!(free_cnt);
+                } else {
+                    manifest["pages"][fname] = json!({
+                        "blocks_count": active_cnt,
+                        "free_text_count": free_cnt,
+                        "detected_lang": "ja",
+                        "blocks": blocks,
+                    });
+                }
+                let _ = crate::folder_job::save_manifest(out_dir, &manifest);
+            }
+        }
+        let b64_opt = if ret_img {
+            Some(encode_rgb_to_data_url(&render_res.rendered, &img_fmt)?)
+        } else {
+            None
+        };
+        Ok((blocks, b64_opt, dest_p))
+    })
+    .await;
+
+    match render_out {
+        Ok(Ok((blocks_done, b64_opt, dp))) => Json(json!({
+            "status": "ok",
+            "original_text": src_text,
+            "translated_text": translated,
+            "target_lang": t_lang,
+            "active_model": active_model,
+            "saved_output_path": dp.to_string_lossy(),
+            "updated_block": updated_blk,
+            "translated_image": b64_opt,
+            "blocks": blocks_done,
+        }))
         .into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"detail": e})),
+        )
+            .into_response(),
         Err(e) => (
-            StatusCode::BAD_GATEWAY,
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"detail": e.to_string()})),
         )
             .into_response(),
@@ -277,6 +528,8 @@ pub async fn retranslate_single_block(
 pub struct TranslatePayload {
     pub image: Option<String>,
     pub image_base64: Option<String>,
+    pub image_url: Option<String>,
+    pub page_url: Option<String>,
     pub lang: Option<String>,
     pub target_lang: Option<String>,
     pub model: Option<String>,
@@ -284,15 +537,23 @@ pub struct TranslatePayload {
     pub uppercase: Option<bool>,
     pub min_font_size: Option<u32>,
     pub max_font_size: Option<u32>,
+    pub overflow_mode: Option<String>,
     pub detect_free_text: Option<bool>,
     pub text_filter_mode: Option<String>,
+    pub skip_sfx: Option<bool>,
+    pub skip_sighs: Option<bool>,
+    pub min_text_length: Option<u32>,
+    pub anti_censorship_prompt: Option<bool>,
     pub force_retranslate: Option<bool>,
     pub return_image: Option<bool>,
     pub image_format: Option<String>,
+    pub auto_save: Option<bool>,
+    pub save_dir: Option<String>,
+    pub chapter_title: Option<String>,
+    pub page_index: Option<Value>,
 }
 
-async fn run_full_rgb_pipeline(
-    state: Arc<AppState>,
+struct PipelineRunRequest {
     rgb: RgbImage,
     src_file_hint: Option<PathBuf>,
     target_lang: String,
@@ -300,12 +561,112 @@ async fn run_full_rgb_pipeline(
     uppercase: bool,
     min_fs: i32,
     max_fs: i32,
+    overflow_mode: String,
     detect_free_text: bool,
     text_filter_mode: String,
+    skip_sfx: bool,
+    skip_sighs: bool,
+    min_text_length: usize,
+    anti_censorship_override: Option<bool>,
     use_cache: bool,
     image_format: String,
     return_image: bool,
-) -> Result<Value, String> {
+}
+
+async fn fetch_remote_rgb_image(image_url: &str, page_url: Option<&str>) -> Result<RgbImage, String> {
+    if !miko_core::security::is_safe_public_http_url(image_url) {
+        return Err("Недопустимый или локальный image_url".to_string());
+    }
+    let client = reqwest::Client::builder()
+        .timeout( std::time::Duration::from_secs(25))
+        .connect_timeout(std::time::Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                attempt.error("Слишком много перенаправлений")
+            } else if !miko_core::security::is_safe_public_http_url(attempt.url().as_str()) {
+                attempt.error("Перенаправление на локальный адрес запрещено")
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()
+        .map_err(|e| format!("Ошибка HTTP-клиента: {e}"))?;
+
+    let mut req = client.get(image_url.trim()).header(
+        "User-Agent",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+    );
+    if let Some(ref_url) = page_url.map(str::trim).filter(|s| s.starts_with("http://") || s.starts_with("https://")) {
+        req = req.header("Referer", ref_url);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Не удалось скачать изображение по URL: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Сервер изображения вернул HTTP {}", resp.status()));
+    }
+    if resp.content_length().is_some_and(|len| len > 25 * 1024 * 1024) {
+        return Err("Удалённое изображение превышает лимит 25 МБ".to_string());
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Ошибка чтения удалённого изображения: {e}"))?;
+    if bytes.len() > 25 * 1024 * 1024 {
+        return Err("Удалённое изображение превышает лимит 25 МБ".to_string());
+    }
+    let im = image::load_from_memory(&bytes)
+        .map_err(|e| format!("Не удалось декодировать изображение: {e}"))?;
+    if (im.width() as u64) * (im.height() as u64) > 40_000_000 {
+        return Err("Изображение превышает лимит 40 Мпикс".to_string());
+    }
+    Ok(im.to_rgb8())
+}
+
+fn sanitize_folder_segment(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().chars() {
+        if ch.is_alphanumeric() || matches!(ch, ' ' | '-' | '_' | '(' | ')' | '[' | ']') {
+            out.push(ch);
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+        if out.chars().count() >= 64 {
+            break;
+        }
+    }
+    let trimmed = out.trim().trim_matches('.').trim_matches('_').trim();
+    if trimmed.is_empty() {
+        "Web_Manga".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+async fn run_full_rgb_pipeline(
+    state: Arc<AppState>,
+    req: PipelineRunRequest,
+) -> Result<(Value, RgbImage, usize), String> {
+    let PipelineRunRequest {
+        rgb,
+        src_file_hint,
+        target_lang,
+        model_override,
+        uppercase,
+        min_fs,
+        max_fs,
+        overflow_mode,
+        detect_free_text,
+        text_filter_mode,
+        skip_sfx,
+        skip_sighs,
+        min_text_length,
+        anti_censorship_override,
+        use_cache,
+        image_format,
+        return_image,
+    } = req;
     let t_total = Instant::now();
     let cfg = state
         .config
@@ -314,15 +675,12 @@ async fn run_full_rgb_pipeline(
         .clone();
     let default_font_path = cfg.resolve_default_font_path(&state.base_dir);
     let scale_pct = cfg.font_scale_pct;
-    let overflow_mode = cfg.overflow_mode.clone();
     let (w, h) = rgb.dimensions();
 
     // 1. OCR на GPU/CPU
     let st_ocr = state.clone();
     let rgb_ocr = rgb.clone();
-    let min_tlen = (cfg.min_text_length as usize).max(1);
-    let skip_sfx = cfg.skip_sfx;
-    let skip_sighs = cfg.skip_sighs;
+    let min_tlen = min_text_length.max(1);
     let ocr_res = tokio::task::spawn_blocking(move || {
         let mut guard = st_ocr.ocr_engine.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
@@ -365,7 +723,7 @@ async fn run_full_rgb_pipeline(
                 cloud_api_key: cfg.unsloth_api_key,
                 glossary,
                 context_lines: Vec::new(),
-                anti_censorship: cfg.anti_censorship_prompt,
+                anti_censorship: anti_censorship_override.unwrap_or(cfg.anti_censorship_prompt),
                 anti_censorship_custom_prompt: cfg.anti_censorship_custom_prompt,
                 custom_system_prompt: cfg.custom_system_prompt,
                 custom_context_prompt: miko_translator::compose_context_with_series_hint(
@@ -380,6 +738,7 @@ async fn run_full_rgb_pipeline(
                 canon_overrides,
                 force_local_nsfw_bypass: false,
                 split_nsfw_phrases_to_local: cfg.preflight_nsfw_split,
+                bypass_target_lang_skip: false,
                 local_num_ctx: cfg.local_num_ctx,
                 llamacpp_n_cpu_moe: cfg.llamacpp_n_cpu_moe,
             },
@@ -443,7 +802,11 @@ async fn run_full_rgb_pipeline(
     .await
     .map_err(|e| e.to_string())??;
 
-    let free_cnt = blocks_out.iter().filter(|b| b.is_free_text).count();
+    let active_cnt = blocks_out.iter().filter(|b| !b.is_deleted).count();
+    let free_cnt = blocks_out
+        .iter()
+        .filter(|b| b.is_free_text && !b.is_deleted)
+        .count();
     let b64_img = if return_image {
         Some(encode_rgb_to_data_url(&rendered_img, &image_format)?)
     } else {
@@ -465,7 +828,7 @@ async fn run_full_rgb_pipeline(
             .save_page_state(&sp.to_string_lossy(), &state_hash, &blocks_out);
     }
 
-    Ok(json!({
+    let val = json!({
         "status": "ok",
         "runtime": "rust",
         "lang": "auto",
@@ -475,11 +838,12 @@ async fn run_full_rgb_pipeline(
         "inpaint_backend": format!("Rust Harmonic ({clean_ep})"),
         "image_size": [w, h],
         "processing_time_sec": (t_total.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
-        "blocks_count": blocks_out.len(),
+        "blocks_count": active_cnt,
         "free_text_blocks_count": free_cnt,
         "translated_image": b64_img,
         "blocks": blocks_out,
-    }))
+    });
+    Ok((val, rendered_img, active_cnt))
 }
 
 pub async fn translate_page(
@@ -487,17 +851,28 @@ pub async fn translate_page(
     Json(payload): Json<TranslatePayload>,
 ) -> Response {
     let raw_b64 = payload.image.or(payload.image_base64).unwrap_or_default();
-    if raw_b64.trim().is_empty() {
+    let rgb = if !raw_b64.trim().is_empty() {
+        match decode_base64_rgb(&raw_b64) {
+            Ok(im) => im,
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"detail": e}))).into_response(),
+        }
+    } else if let Some(url) = payload
+        .image_url
+        .as_ref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        match fetch_remote_rgb_image(url, payload.page_url.as_deref()).await {
+            Ok(im) => im,
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"detail": e}))).into_response(),
+        }
+    } else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({"detail": "Поле 'image' (base64) обязательно"})),
+            Json(json!({"detail": "Поле 'image' (base64) или 'image_url' обязательно"})),
         )
             .into_response();
-    }
-    let rgb = match decode_base64_rgb(&raw_b64) {
-        Ok(im) => im,
-        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"detail": e}))).into_response(),
     };
+
     let cfg = state
         .config
         .read()
@@ -507,26 +882,74 @@ pub async fn translate_page(
         .target_lang
         .unwrap_or_else(|| "ru".to_string())
         .to_ascii_lowercase();
-    let model = payload.ollama_model.or(payload.model);
+    let model = payload
+        .ollama_model
+        .or(payload.model)
+        .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("auto"));
+    let should_auto_save = payload.auto_save.unwrap_or(false) && cfg.auto_save_web_pages;
 
     match run_full_rgb_pipeline(
-        state,
-        rgb,
-        None,
-        t_lang,
-        model,
-        payload.uppercase.unwrap_or(cfg.uppercase),
-        payload.min_font_size.unwrap_or(cfg.min_font_size) as i32,
-        payload.max_font_size.unwrap_or(cfg.max_font_size) as i32,
-        payload.detect_free_text.unwrap_or(cfg.detect_free_text),
-        payload.text_filter_mode.unwrap_or(cfg.text_filter_mode),
-        !payload.force_retranslate.unwrap_or(false),
-        payload.image_format.unwrap_or_else(|| "png".to_string()),
-        payload.return_image.unwrap_or(true),
+        state.clone(),
+        PipelineRunRequest {
+            rgb,
+            src_file_hint: None,
+            target_lang: t_lang,
+            model_override: model,
+            uppercase: payload.uppercase.unwrap_or(cfg.uppercase),
+            min_fs: payload.min_font_size.unwrap_or(cfg.min_font_size) as i32,
+            max_fs: payload.max_font_size.unwrap_or(cfg.max_font_size) as i32,
+            overflow_mode: payload
+                .overflow_mode
+                .unwrap_or_else(|| cfg.overflow_mode.clone()),
+            detect_free_text: payload.detect_free_text.unwrap_or(cfg.detect_free_text),
+            text_filter_mode: payload
+                .text_filter_mode
+                .unwrap_or_else(|| cfg.text_filter_mode.clone()),
+            skip_sfx: payload.skip_sfx.unwrap_or(cfg.skip_sfx),
+            skip_sighs: payload.skip_sighs.unwrap_or(cfg.skip_sighs),
+            min_text_length: payload.min_text_length.unwrap_or(cfg.min_text_length) as usize,
+            anti_censorship_override: payload.anti_censorship_prompt,
+            use_cache: !payload.force_retranslate.unwrap_or(false),
+            image_format: payload.image_format.unwrap_or_else(|| "png".to_string()),
+            return_image: payload.return_image.unwrap_or(true),
+        },
     )
     .await
     {
-        Ok(val) => Json(val).into_response(),
+        Ok((mut val, rendered_img, active_cnt)) => {
+            if active_cnt > 0 && should_auto_save {
+                let default_root = PathBuf::from(&cfg.web_save_dir);
+                let base_save = payload
+                    .save_dir
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && reject_unc_path(Some(s), "save_dir").is_ok())
+                    .map(PathBuf::from)
+                    .filter(|p| p == &default_root || state.allowed_roots.is_within_allowed_roots(p))
+                    .unwrap_or(default_root);
+                let chapter_seg = sanitize_folder_segment(
+                    payload.chapter_title.as_deref().unwrap_or("Web_Manga"),
+                );
+                let idx_num = payload
+                    .page_index
+                    .as_ref()
+                    .and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                    })
+                    .unwrap_or(1)
+                    .clamp(1, 99_999);
+                let chapter_dir = base_save.join(chapter_seg);
+                if std::fs::create_dir_all(&chapter_dir).is_ok() {
+                    let _ = state.allowed_roots.register_root(&base_save);
+                    let out_file = chapter_dir.join(format!("{idx_num:03}.png"));
+                    if rendered_img.save(&out_file).is_ok() {
+                        val["saved_output_path"] = json!(out_file.to_string_lossy());
+                    }
+                }
+            }
+            Json(val).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"detail": e})),
@@ -537,7 +960,9 @@ pub async fn translate_page(
 
 #[derive(Debug, Deserialize)]
 pub struct TranslatePageFilePayload {
-    pub source_path: String,
+    pub source_path: Option<String>,
+    pub file_path: Option<String>,
+    pub source_dir: Option<String>,
     pub dest_path: Option<String>,
     pub target_lang: Option<String>,
     pub model: Option<String>,
@@ -545,7 +970,13 @@ pub struct TranslatePageFilePayload {
     pub uppercase: Option<bool>,
     pub min_font_size: Option<u32>,
     pub max_font_size: Option<u32>,
+    pub overflow_mode: Option<String>,
     pub detect_free_text: Option<bool>,
+    pub text_filter_mode: Option<String>,
+    pub skip_sfx: Option<bool>,
+    pub skip_sighs: Option<bool>,
+    pub min_text_length: Option<u32>,
+    pub anti_censorship_prompt: Option<bool>,
     pub force_retranslate: Option<bool>,
     pub return_image: Option<bool>,
     pub image_format: Option<String>,
@@ -555,12 +986,35 @@ pub async fn translate_page_file(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<TranslatePageFilePayload>,
 ) -> Response {
-    if let Err(err) = reject_unc_path(Some(&payload.source_path), "source_path") {
+    let had_file_path_alias = payload.file_path.as_ref().is_some_and(|s| !s.trim().is_empty());
+    let Some(raw_src) = payload
+        .source_path
+        .as_deref()
+        .or(payload.file_path.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"detail": "Поле 'source_path' (или 'file_path') обязательно"})),
+        )
+            .into_response();
+    };
+    if let Err(err) = reject_unc_path(Some(raw_src), "source_path") {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"detail": err.to_string()})),
         )
             .into_response();
+    }
+    if let Some(ref sd) = payload.source_dir {
+        if let Err(err) = reject_unc_path(Some(sd), "source_dir") {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"detail": err.to_string()})),
+            )
+                .into_response();
+        }
     }
     if let Some(ref dp) = payload.dest_path {
         if let Err(err) = reject_unc_path(Some(dp), "dest_path") {
@@ -571,7 +1025,7 @@ pub async fn translate_page_file(
                 .into_response();
         }
     }
-    let src_p = PathBuf::from(payload.source_path.trim());
+    let src_p = PathBuf::from(raw_src);
     if !src_p.is_file() {
         return (
             StatusCode::NOT_FOUND,
@@ -586,12 +1040,17 @@ pub async fn translate_page_file(
         )
             .into_response();
     }
-    if let Some(ref dp) = payload.dest_path {
-        let dest_p = Path::new(dp.trim());
+    let t_lang = payload
+        .target_lang
+        .unwrap_or_else(|| "ru".to_string())
+        .to_ascii_lowercase();
+
+    let dest_opt: Option<PathBuf> = if let Some(dp) = payload.dest_path.as_ref().filter(|s| !s.trim().is_empty()) {
+        let dest_p = PathBuf::from(dp.trim());
         let parent_chk = dest_p
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(dest_p);
+            .unwrap_or(&dest_p);
         if !state.allowed_roots.is_within_allowed_roots(parent_chk) {
             return (
                 StatusCode::FORBIDDEN,
@@ -599,7 +1058,42 @@ pub async fn translate_page_file(
             )
                 .into_response();
         }
-    }
+        Some(dest_p)
+    } else if let Some(raw_sd) = payload
+        .source_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let src_dir = crate::folder_job::unwrap_source_folder(Path::new(raw_sd));
+        if !state.allowed_roots.is_within_allowed_roots(&src_dir) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"detail": "Путь source_dir вне разрешённых директорий"})),
+            )
+                .into_response();
+        }
+        let out_dir = crate::folder_job::output_dir_for_folder(&src_dir, &t_lang);
+        let _ = state.allowed_roots.register_root(&out_dir);
+        let fname = src_p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("page.png");
+        Some(out_dir.join(fname))
+    } else if had_file_path_alias {
+        let parent_src = crate::folder_job::unwrap_source_folder(
+            src_p.parent().unwrap_or(Path::new(".")),
+        );
+        let out_dir = crate::folder_job::output_dir_for_folder(&parent_src, &t_lang);
+        let _ = state.allowed_roots.register_root(&out_dir);
+        let fname = src_p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("page.png");
+        Some(out_dir.join(fname))
+    } else {
+        None
+    };
 
     let rgb = match image::open(&src_p) {
         Ok(im) => im.to_rgb8(),
@@ -616,37 +1110,69 @@ pub async fn translate_page_file(
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let t_lang = payload
-        .target_lang
-        .unwrap_or_else(|| "ru".to_string())
-        .to_ascii_lowercase();
-    let dest_opt = payload.dest_path.map(|s| PathBuf::from(s.trim()));
+    let up_flag = payload.uppercase.unwrap_or(cfg.uppercase);
+    let min_fs = payload.min_font_size.unwrap_or(cfg.min_font_size) as i32;
+    let max_fs = payload.max_font_size.unwrap_or(cfg.max_font_size) as i32;
 
     match run_full_rgb_pipeline(
         state,
-        rgb,
-        Some(src_p),
-        t_lang,
-        payload.ollama_model.or(payload.model),
-        payload.uppercase.unwrap_or(cfg.uppercase),
-        payload.min_font_size.unwrap_or(cfg.min_font_size) as i32,
-        payload.max_font_size.unwrap_or(cfg.max_font_size) as i32,
-        payload.detect_free_text.unwrap_or(cfg.detect_free_text),
-        cfg.text_filter_mode,
-        !payload.force_retranslate.unwrap_or(false),
-        payload.image_format.unwrap_or_else(|| "png".to_string()),
-        payload.return_image.unwrap_or(false),
+        PipelineRunRequest {
+            rgb,
+            src_file_hint: Some(src_p.clone()),
+            target_lang: t_lang,
+            model_override: payload
+                .ollama_model
+                .or(payload.model)
+                .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("auto")),
+            uppercase: up_flag,
+            min_fs,
+            max_fs,
+            overflow_mode: payload
+                .overflow_mode
+                .unwrap_or_else(|| cfg.overflow_mode.clone()),
+            detect_free_text: payload.detect_free_text.unwrap_or(cfg.detect_free_text),
+            text_filter_mode: payload
+                .text_filter_mode
+                .unwrap_or_else(|| cfg.text_filter_mode.clone()),
+            skip_sfx: payload.skip_sfx.unwrap_or(cfg.skip_sfx),
+            skip_sighs: payload.skip_sighs.unwrap_or(cfg.skip_sighs),
+            min_text_length: payload.min_text_length.unwrap_or(cfg.min_text_length) as usize,
+            anti_censorship_override: payload.anti_censorship_prompt,
+            use_cache: !payload.force_retranslate.unwrap_or(false),
+            image_format: payload.image_format.unwrap_or_else(|| "png".to_string()),
+            return_image: payload.return_image.unwrap_or(false),
+        },
     )
     .await
     {
-        Ok(mut val) => {
-            if let (Some(dp), Some(b64)) = (dest_opt, val["translated_image"].as_str()) {
-                if let Ok(im) = decode_base64_rgb(b64) {
-                    if let Some(parent) = dp.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let _ = im.save(&dp);
+        Ok((mut val, rendered_img, active_cnt)) => {
+            if let Some(dp) = dest_opt {
+                if let Some(parent) = dp.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if rendered_img.save(&dp).is_ok() {
                     val["saved_output_path"] = json!(dp.to_string_lossy());
+                    if let (Some(out_dir), Some(fname)) =
+                        (dp.parent(), src_p.file_name().and_then(|s| s.to_str()))
+                    {
+                        if crate::folder_job::manifest_path(out_dir).is_file()
+                            || payload.source_dir.is_some()
+                        {
+                            let mut manifest = crate::folder_job::load_manifest(out_dir);
+                            let free_cnt = val["free_text_blocks_count"].as_u64().unwrap_or(0);
+                            manifest["pages"][fname] = json!({
+                                "blocks_count": active_cnt,
+                                "free_text_count": free_cnt,
+                                "detected_lang": val["detected_lang"].as_str().unwrap_or("ja"),
+                                "model": val["ollama_model"].as_str().unwrap_or(""),
+                                "uppercase": up_flag,
+                                "min_font_size": min_fs,
+                                "max_font_size": max_fs,
+                                "blocks": val["blocks"],
+                            });
+                            let _ = crate::folder_job::save_manifest(out_dir, &manifest);
+                        }
+                    }
                 }
             }
             Json(val).into_response()
@@ -667,6 +1193,7 @@ pub struct SaveEditedPagePayload {
     pub uppercase: Option<bool>,
     pub min_font_size: Option<u32>,
     pub max_font_size: Option<u32>,
+    pub overflow_mode: Option<String>,
     pub font_scale_pct: Option<u32>,
     pub default_font: Option<String>,
     pub return_image: Option<bool>,
@@ -741,6 +1268,7 @@ pub async fn save_edited_page(
     let uppercase = payload.uppercase.unwrap_or(cfg.uppercase);
     let min_fs = payload.min_font_size.unwrap_or(cfg.min_font_size) as i32;
     let max_fs = payload.max_font_size.unwrap_or(cfg.max_font_size) as i32;
+    let overflow_override = payload.overflow_mode.clone();
     let scale_pct = payload.font_scale_pct.unwrap_or(cfg.font_scale_pct);
     let explicit_default_font = payload.default_font.clone();
     let ret_img = payload.return_image.unwrap_or(false);
@@ -792,7 +1320,7 @@ pub async fn save_edited_page(
                     max_font_size: max_fs,
                     font_scale_pct: scale_pct,
                     uppercase,
-                    overflow_mode: cfg.overflow_mode,
+                    overflow_mode: overflow_override.unwrap_or(cfg.overflow_mode),
                     default_font_path,
                 },
             )

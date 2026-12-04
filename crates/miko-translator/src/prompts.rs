@@ -730,11 +730,7 @@ fn is_disallowed_foreign_char(ch: char, target_lang: &str) -> bool {
         }
     }
 
-    if matches!(t.as_str(), "en" | "romaji") && (0x0400..=0x04FF).contains(&cp) {
-        return true;
-    }
-
-    false
+    matches!(t.as_str(), "en" | "romaji") && (0x0400..=0x04FF).contains(&cp)
 }
 
 /// Проверяет, просочились ли в перевод символы посторонней письменности

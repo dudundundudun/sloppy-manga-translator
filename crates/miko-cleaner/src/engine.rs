@@ -583,6 +583,7 @@ fn evaluate_flat_bubble_bg(crop_rgb: &[u8], selector: &[u8]) -> ([u8; 3], bool) 
     (bg_rgb, is_flat)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_tract_a_crop_mask(
     crop_rgb: &[u8],
     cw: usize,
@@ -868,9 +869,9 @@ fn build_tract_a_crop_mask(
                 let row = ry * cw;
                 for rx in tx1..tx2 {
                     let i = row + rx;
-                    if d[i] > 0 && poly_mask[i] == 0 {
-                        clamped[i] = 255;
-                    } else if poly_mask[i] > 0 && d_out_bridge[i] > 0 && d_in_bridge[i] > 0 {
+                    if (d[i] > 0 && poly_mask[i] == 0)
+                        || (poly_mask[i] > 0 && d_out_bridge[i] > 0 && d_in_bridge[i] > 0)
+                    {
                         clamped[i] = 255;
                     }
                 }
@@ -1052,6 +1053,7 @@ fn extract_tract_b_white_cavity(
     Some(safe_cav)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_tract_b_crop_mask(
     crop_rgb: &[u8],
     cw: usize,
@@ -1148,7 +1150,7 @@ fn build_tract_b_crop_mask(
             let dark_stroke = lum < 105 && loc_mean - lum >= 26;
             let bright_stroke = lum > 220 && lum - loc_mean >= 42;
             let nn_hit = neural_crop.is_some_and(|nm| nm[i] >= 125)
-                && ((loc_mean - lum).abs() >= 24 || lum < 95 || lum > 225 || chroma >= 45);
+                && ((loc_mean - lum).abs() >= 24 || !(95..=225).contains(&lum) || chroma >= 45);
             if dark_stroke || (lum < 115 && nn_hit) {
                 dark_cand[i] = 255;
             } else if bright_stroke || chroma >= 48 || (lum >= 115 && nn_hit) {
@@ -1348,11 +1350,10 @@ fn repair_broken_bubble_walls(
             for dx in -2..=2 {
                 let x = cx + dx;
                 let y = cy + dy;
-                if x >= 0 && y >= 0 && (x as usize) < cw && (y as usize) < ch {
-                    if crop_mask[(y as usize) * cw + (x as usize)] > 0 {
+                if x >= 0 && y >= 0 && (x as usize) < cw && (y as usize) < ch
+                    && crop_mask[(y as usize) * cw + (x as usize)] > 0 {
                         return true;
                     }
-                }
             }
         }
         false

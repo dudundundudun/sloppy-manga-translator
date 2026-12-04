@@ -158,6 +158,14 @@ pub fn export_glossary_to_sakura_text(entries: &[GlossaryEntry]) -> String {
         .join("\n")
 }
 
+pub fn export_glossary_to_tsv(entries: &[GlossaryEntry]) -> String {
+    entries
+        .iter()
+        .map(|e| format!("{}\t{}\t{}", e.src, e.dst, e.note.trim()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -800,8 +808,10 @@ mod tests {
             Some(50),
         )];
         let cfg_on = PromptConfig::default();
-        let mut cfg_off = PromptConfig::default();
-        cfg_off.adult_canon_en = false;
+        let cfg_off = PromptConfig {
+            adult_canon_en: false,
+            ..Default::default()
+        };
 
         let (sys_en, _) = build_translation_prompts_with_config("en", &items, &[], &[], &cfg_on);
         assert!(sys_en.contains("ADULT MANGA CANON"));
@@ -834,22 +844,24 @@ mod tests {
         );
         assert_ne!(k_on, k_off, "canon hit fingerprint must alter EN cache key");
 
-        let mut cfg_ov = PromptConfig::default();
-        cfg_ov.canon_overrides = vec![miko_core::CanonOverride {
-            id: "anatomy_chinchin".into(),
-            category: "anatomy".into(),
-            jp: vec!["ちんちん".into()],
-            expand_kana: true,
-            jp_regex: None,
-            en: "cock".into(),
-            en_alts: vec![],
-            forbid_en: vec![],
-            required_en_any: vec![],
-            auto_fix: vec![],
-            note: String::new(),
-            priority: 95,
-            enabled: true,
-        }];
+        let cfg_ov = PromptConfig {
+            canon_overrides: vec![miko_core::CanonOverride {
+                id: "anatomy_chinchin".into(),
+                category: "anatomy".into(),
+                jp: vec!["ちんちん".into()],
+                expand_kana: true,
+                jp_regex: None,
+                en: "cock".into(),
+                en_alts: vec![],
+                forbid_en: vec![],
+                required_en_any: vec![],
+                auto_fix: vec![],
+                note: String::new(),
+                priority: 95,
+                enabled: true,
+            }],
+            ..Default::default()
+        };
         let k_ov = compute_translation_cache_key_with_prompts(
             "ヒンメルのちんちんキレイでかわいいね",
             "en",
@@ -1685,11 +1697,11 @@ mod tests {
             .await
             .expect("subsplit batch");
 
-        for i in 0..8 {
-            assert_eq!(res.blocks[i].translated_text, format!("Safe EN {i:02}"));
+        for (i, blk) in res.blocks.iter().enumerate().take(8) {
+            assert_eq!(blk.translated_text, format!("Safe EN {i:02}"));
         }
-        for i in 8..12 {
-            assert_eq!(res.blocks[i].translated_text, format!("Spicy EN {i:02}"));
+        for (i, blk) in res.blocks.iter().enumerate().take(12).skip(8) {
+            assert_eq!(blk.translated_text, format!("Spicy EN {i:02}"));
         }
         // Only the 4 refused phrases must hit local fallback, NOT safe phrases 00..07
         let loc_captured = local_reqs.lock().unwrap();
@@ -1931,12 +1943,4 @@ mod tests {
         assert!(eng_only.blocks[0].is_deleted);
         assert_eq!(eng_only.untranslated_count, 0);
     }
-}
-
-pub fn export_glossary_to_tsv(entries: &[GlossaryEntry]) -> String {
-    entries
-        .iter()
-        .map(|e| format!("{}\t{}\t{}", e.src, e.dst, e.note.trim()))
-        .collect::<Vec<_>>()
-        .join("\n")
 }

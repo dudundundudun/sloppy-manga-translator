@@ -176,6 +176,7 @@ fn synthetic_glyph_advance(ch: char, px: f32) -> Option<f32> {
 }
 
 /// Процедурно растеризует антиалиасенный векторный глиф для `~` или `♥` в локальных пиксельных координатах страницы.
+#[allow(clippy::type_complexity)]
 fn rasterize_procedural_glyph(
     ch: char,
     cursor_x: f32,
@@ -327,11 +328,10 @@ pub fn sanitize_text_for_font(font: &FontVec, text: &str) -> String {
                     out.push('\'');
                 }
             }
-            '“' | '”' | '«' | '»' => {
-                if font.glyph_id('"').0 != 0 {
+            '“' | '”' | '«' | '»'
+                if font.glyph_id('"').0 != 0 => {
                     out.push('"');
                 }
-            }
             _ => {
                 // Пропускаем неподдерживаемые декоративные спецсимволы (♪ и т.п.), чтобы не рисовать квадрат `.notdef` (□)
             }
@@ -540,6 +540,7 @@ fn blend_pixel(img: &mut RgbImage, x: usize, y: usize, color: [u8; 3], alpha: f3
 }
 
 /// Рисует одну строку текста с антиалиасингом и опциональной обводкой/ореолом (`stroke`).
+#[allow(clippy::too_many_arguments)]
 pub fn draw_text_line(
     img: &mut RgbImage,
     font: &FontVec,

@@ -509,14 +509,13 @@ pub fn classify_filter_reason(
                     });
                 }
             }
-            "bubbles_no_sighs" => {
-                if is_likely_sfx_text(text) {
+            "bubbles_no_sighs"
+                if is_likely_sfx_text(text) => {
                     return Some(FilterReason {
                         code: "sfx_filtered".to_string(),
                         label_ru: "Звуковой эффект / ономатопея (SFX)".to_string(),
                     });
                 }
-            }
             _ => {}
         }
     }

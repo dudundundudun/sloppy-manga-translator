@@ -211,13 +211,13 @@ impl NeuralStrokeSegmenter {
                     let w11 = wx * wy;
 
                     let mut acc = 0.0f32;
-                    for k in 0..nm {
+                    for (k, &coeff_k) in det.coeff.iter().enumerate().take(nm) {
                         let base = k * proto_stride;
                         let pval = d1[base + o00] * w00
                             + d1[base + o01] * w01
                             + d1[base + o10] * w10
                             + d1[base + o11] * w11;
-                        acc += det.coeff[k] * pval;
+                        acc += coeff_k * pval;
                     }
                     let prob = sigmoid(acc);
                     if prob >= 0.25 {

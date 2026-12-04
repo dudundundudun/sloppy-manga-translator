@@ -440,6 +440,8 @@ pub struct ShortenBlockPayload {
     pub min_font_size: Option<i32>,
     pub max_font_size: Option<i32>,
     pub overflow_mode: Option<String>,
+    pub return_image: Option<bool>,
+    pub image_format: Option<String>,
     #[serde(default)]
     pub blocks: Vec<TextBlock>,
 }
@@ -470,13 +472,13 @@ pub async fn shorten_block_text(
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let t_lang = payload.target_lang.unwrap_or_else(|| "ru".to_string());
-    let prompt_text = format!(
-        "Сократи эту реплику персонажа на 30% короче по длине символов, сохранив смысл и живую речь (верни ТОЛЬКО сокращённую фразу на языке {t_lang}): {current_tr}"
+    let shorten_sys = format!(
+        "Rewrite each input comic dialogue line in language '{t_lang}' to be ~30% shorter in character length while preserving the exact meaning, character voice, and emotional tone. Return ONLY the JSON mapping with shortened lines."
     );
     let shorten_prompt_cfg = miko_translator::PromptConfig {
         anti_censorship: cfg.anti_censorship_prompt,
         anti_censorship_custom_prompt: cfg.anti_censorship_custom_prompt.clone(),
-        custom_system_prompt: String::new(),
+        custom_system_prompt: shorten_sys,
         custom_context_prompt: cfg.custom_context_prompt.clone(),
         adult_canon_en: cfg.adult_canon_en,
         ..Default::default()
@@ -484,7 +486,7 @@ pub async fn shorten_block_text(
     let shortened = match state
         .translator
         .translate_single_text_with_prompts(
-            &prompt_text,
+            &current_tr,
             &t_lang,
             &cfg.selected_model,
             &cfg.local_fallback_model_multilang,
@@ -505,6 +507,9 @@ pub async fn shorten_block_text(
         payload.blocks[idx].translated_text = shortened.clone();
     }
 
+    let mut b64_img: Option<String> = None;
+    let ret_img = payload.return_image.unwrap_or(false);
+    let img_fmt = payload.image_format.unwrap_or_else(|| "webp".to_string());
     if let (Some(ref sp), Some(ref dp)) = (&payload.source_path, &payload.dest_path) {
         let src_p = PathBuf::from(sp.trim());
         let dst_p = PathBuf::from(dp.trim());
@@ -520,8 +525,8 @@ pub async fn shorten_block_text(
             let scale_pct = cfg.font_scale_pct;
             let def_font = cfg.resolve_default_font_path(&state.base_dir);
             let ovf = payload.overflow_mode.unwrap_or(cfg.overflow_mode);
-            if let Some(updated) =
-                tokio::task::spawn_blocking(move || -> Result<Vec<TextBlock>, String> {
+            if let Some((updated, maybe_b64)) = tokio::task::spawn_blocking(
+                move || -> Result<(Vec<TextBlock>, Option<String>), String> {
                     let rgb = image::open(&src_p).map_err(|e| e.to_string())?.to_rgb8();
                     let mut cguard = st_clone
                         .cleaner_engine
@@ -572,13 +577,20 @@ pub async fn shorten_block_text(
                             }
                         }
                     }
-                    Ok::<Vec<TextBlock>, String>(blks_clone)
-                })
-                .await
-                .ok()
-                .and_then(|r| r.ok())
+                    let encoded = if ret_img {
+                        crate::studio::encode_rgb_to_data_url(&rr.rendered, &img_fmt).ok()
+                    } else {
+                        None
+                    };
+                    Ok((blks_clone, encoded))
+                },
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
             {
                 payload.blocks = updated;
+                b64_img = maybe_b64;
             }
         }
     }
@@ -588,6 +600,7 @@ pub async fn shorten_block_text(
         "block_id": payload.block_id,
         "shortened_text": shortened,
         "blocks": payload.blocks,
+        "translated_image": b64_img,
     }))
     .into_response()
 }
@@ -1077,14 +1090,14 @@ pub async fn chapter_qa_autofix(
                     b.font_size = None;
                 }
                 if use_ai_shorten && b.translated_text.chars().count() > 28 {
-                    let prompt_text = format!(
-                        "Сократи эту реплику на 35% короче по символам для узкого облачка комикса, сохранив живой смысл (верни ТОЛЬКО короткую фразу на языке {t_lang}): {}",
-                        b.translated_text.trim()
+                    let cur_line = b.translated_text.trim().to_string();
+                    let shorten_sys = format!(
+                        "Rewrite each input comic dialogue line in language '{t_lang}' to be ~35% shorter in character length for a narrow comic speech bubble while preserving the meaning and tone. Return ONLY the JSON mapping with shortened lines."
                     );
                     let shorten_prompt_cfg = miko_translator::PromptConfig {
                         anti_censorship: cfg.anti_censorship_prompt,
                         anti_censorship_custom_prompt: cfg.anti_censorship_custom_prompt.clone(),
-                        custom_system_prompt: String::new(),
+                        custom_system_prompt: shorten_sys,
                         custom_context_prompt: cfg.custom_context_prompt.clone(),
                         adult_canon_en: cfg.adult_canon_en,
                         ..Default::default()
@@ -1092,7 +1105,7 @@ pub async fn chapter_qa_autofix(
                     if let Ok((short_s, _)) = state
                         .translator
                         .translate_single_text_with_prompts(
-                            &prompt_text,
+                            &cur_line,
                             &t_lang,
                             &cfg.selected_model,
                             &cfg.local_fallback_model_multilang,

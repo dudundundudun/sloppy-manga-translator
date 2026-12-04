@@ -68,6 +68,7 @@ pub struct TranslateBatchRequest {
     pub canon_overrides: Vec<CanonOverride>,
     pub force_local_nsfw_bypass: bool,
     pub split_nsfw_phrases_to_local: bool,
+    pub bypass_target_lang_skip: bool,
     pub local_num_ctx: u32,
     pub llamacpp_n_cpu_moe: u32,
 }
@@ -96,6 +97,7 @@ impl Default for TranslateBatchRequest {
             canon_overrides: Vec::new(),
             force_local_nsfw_bypass: false,
             split_nsfw_phrases_to_local: false,
+            bypass_target_lang_skip: false,
             local_num_ctx: 0,
             llamacpp_n_cpu_moe: 0,
         }
@@ -211,6 +213,7 @@ pub type TranslateProgressCallback = Arc<dyn Fn(TranslateProgressEvent) + Send +
 /// Нативный async HTTP-переводчик манги (OpenAI-compatible Cloud + Local Ollama + llama.cpp + SQLite WAL).
 pub struct RustTranslator {
     http_cloud: reqwest::Client,
+    http_cloud_direct: reqwest::Client,
     http_local: reqwest::Client,
     ollama_base_url: String,
     llamacpp: Arc<LlamaCppManager>,
@@ -458,6 +461,15 @@ impl RustTranslator {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
+        let http_cloud_direct = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(90))
+            .connect_timeout(Duration::from_secs(12))
+            .pool_idle_timeout(Duration::from_secs(30))
+            .tcp_keepalive(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
         let http_local = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(240))
@@ -466,6 +478,7 @@ impl RustTranslator {
 
         Self {
             http_cloud,
+            http_cloud_direct,
             http_local,
             ollama_base_url: base,
             llamacpp: Arc::new(LlamaCppManager::new(base_dir)),
@@ -569,12 +582,17 @@ impl RustTranslator {
             ]
         });
 
+        let client = if miko_core::security::is_loopback_http_url(&endpoint) {
+            &self.http_cloud_direct
+        } else {
+            &self.http_cloud
+        };
         let mut last_err: Option<TranslatorError> = None;
         for attempt in 0..2usize {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
-            let mut req = self.http_cloud.post(&endpoint).json(&body);
+            let mut req = client.post(&endpoint).json(&body);
             if !api_key.trim().is_empty() {
                 req = req.bearer_auth(api_key.trim());
             }
@@ -773,11 +791,10 @@ impl RustTranslator {
         let (fb_prefix, fb_bare) = strip_model_prefix(fallback_model);
         let has_explicit_pref = !fb_bare.is_empty() && !fb_bare.eq_ignore_ascii_case("auto");
 
-        if matches!(fb_prefix, Some("llamacpp")) && has_explicit_pref {
-            if self.llamacpp.is_installed() && self.llamacpp.resolve_gguf_path(fb_bare).is_ok() {
+        if matches!(fb_prefix, Some("llamacpp")) && has_explicit_pref
+            && self.llamacpp.is_installed() && self.llamacpp.resolve_gguf_path(fb_bare).is_ok() {
                 return (Some(LocalTarget::LlamaCpp(fb_bare.to_string())), None);
             }
-        }
 
         let tags = self.ensure_ollama_models().await;
         if has_explicit_pref && !matches!(fb_prefix, Some("llamacpp")) {
@@ -1069,7 +1086,7 @@ impl RustTranslator {
 
             // Если блок уже написан на целевом языке (например, английская вывеска `Family Restaurant` при переводе на `en`),
             // не отправляем его в LLM и помечаем пропущенным, чтобы не затирать и не перерисовывать оригинал.
-            if is_text_already_in_target_lang(&src, &t_lang) {
+            if !req.bypass_target_lang_skip && is_text_already_in_target_lang(&src, &t_lang) {
                 blk.is_deleted = true;
                 blk.translated_text.clear();
                 blk.skip_reason = Some("already_target_lang".to_string());
@@ -1766,7 +1783,7 @@ impl RustTranslator {
                         self.cloud_breaker.record_success();
                         *st.cloud_used_any = true;
                         for (k, v) in m {
-                            if let Some(pos) = k.parse::<usize>().ok() {
+                            if let Ok(pos) = k.parse::<usize>() {
                                 if let Some(&oi) = chunk_orig_indices.get(pos) {
                                     rescued_phrases += unique_items[oi].block_indices.len();
                                 }
@@ -2310,7 +2327,7 @@ impl RustTranslator {
                                         *st.local_used_any = Some(t_label.clone());
                                         let mut sub_got_phrases = 0usize;
                                         for (k, v) in m {
-                                            if let Some(pos) = k.parse::<usize>().ok() {
+                                            if let Ok(pos) = k.parse::<usize>() {
                                                 if let Some(&oi) = chunk_orig_indices.get(pos) {
                                                     sub_got_phrases +=
                                                         unique_items[oi].block_indices.len();
@@ -2865,6 +2882,7 @@ impl RustTranslator {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn translate_single_text(
         &self,
         text: &str,
@@ -2937,6 +2955,7 @@ impl RustTranslator {
                     qa_linter_mode: QaMode::FixAndRetry,
                     canon_overrides: prompt_cfg.canon_overrides.clone(),
                     force_local_nsfw_bypass: false,
+                    bypass_target_lang_skip: true,
                     ..Default::default()
                 },
                 db,

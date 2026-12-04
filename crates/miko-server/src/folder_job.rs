@@ -199,8 +199,7 @@ pub fn save_manifest(output_dir: &Path, manifest: &Value) -> std::io::Result<()>
     std::fs::create_dir_all(output_dir)?;
     let target = manifest_path(output_dir);
     let tmp = output_dir.join(".translation_state.tmp.json");
-    let body = serde_json::to_vec_pretty(manifest)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    let body = serde_json::to_vec_pretty(manifest).map_err(std::io::Error::other)?;
     std::fs::write(&tmp, body)?;
     if target.exists() {
         let _ = std::fs::remove_file(&target);
@@ -255,7 +254,7 @@ fn time_hms_str() -> String {
         let mut st = std::mem::MaybeUninit::<SystemTime>::uninit();
         unsafe { GetLocalTime(st.as_mut_ptr()) };
         let st = unsafe { st.assume_init() };
-        return format!("{:02}:{:02}:{:02}", st.w_hour, st.w_minute, st.w_second);
+        format!("{:02}:{:02}:{:02}", st.w_hour, st.w_minute, st.w_second)
     }
     #[cfg(not(windows))]
     {
@@ -267,6 +266,7 @@ fn time_hms_str() -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_live_event_obj(
     live: &mut Value,
     run_id: &str,
@@ -854,7 +854,7 @@ pub async fn process_chapter_folder_sync(
                     if let Some(p_json) = maybe_prepass_json {
                         manifest["ocr_prepass"][&pre_page.fname] = p_json;
                         dirty_prepass += 1;
-                        if dirty_prepass % 8 == 0 {
+                        if dirty_prepass.is_multiple_of(8) {
                             let _ = save_manifest(&opts.output_dir, &manifest);
                         }
                     }
@@ -1512,6 +1512,7 @@ pub async fn process_chapter_folder_sync(
                                 canon_overrides: pf_overrides,
                                 force_local_nsfw_bypass: false,
                                 split_nsfw_phrases_to_local: false,
+                                bypass_target_lang_skip: false,
                                 local_num_ctx: pf_cfg_snap.local_num_ctx,
                                 llamacpp_n_cpu_moe: pf_cfg_snap.llamacpp_n_cpu_moe,
                             };
@@ -1671,6 +1672,7 @@ pub async fn process_chapter_folder_sync(
                         canon_overrides: canon_overrides.clone(),
                         force_local_nsfw_bypass: preflight_force_local,
                         split_nsfw_phrases_to_local: cur_cfg.preflight_nsfw_split,
+                        bypass_target_lang_skip: false,
                         local_num_ctx: cur_cfg.local_num_ctx,
                         llamacpp_n_cpu_moe: cur_cfg.llamacpp_n_cpu_moe,
                     },
@@ -1701,7 +1703,7 @@ pub async fn process_chapter_folder_sync(
                             .filter(|b| !b.translated_text.trim().is_empty())
                             .count();
                         for (&orig_i, tr_blk) in
-                            to_translate_indices.iter().zip(tr_res.blocks.into_iter())
+                            to_translate_indices.iter().zip(tr_res.blocks)
                         {
                             combined_blocks[orig_i] = tr_blk;
                         }
@@ -2073,9 +2075,13 @@ pub async fn process_chapter_folder_sync(
                     }
                 }
             }
-            let free_cnt = blocks_after.iter().filter(|b| b.is_free_text).count();
+            let active_cnt = blocks_after.iter().filter(|b| !b.is_deleted).count();
+            let free_cnt = blocks_after
+                .iter()
+                .filter(|b| b.is_free_text && !b.is_deleted)
+                .count();
             manifest["pages"][&fname] = json!({
-                "blocks_count": blocks_after.len(),
+                "blocks_count": active_cnt,
                 "free_text_count": free_cnt,
                 "detected_lang": detected_lang,
                 "model": active_model,
@@ -2266,12 +2272,19 @@ pub struct TranslateFolderPayload {
     pub force_retranslate: Option<bool>,
     pub detect_free_text: Option<bool>,
     pub text_filter_mode: Option<String>,
+    pub skip_sfx: Option<bool>,
+    pub skip_sighs: Option<bool>,
+    pub min_text_length: Option<u32>,
     pub uppercase: Option<bool>,
     pub min_font_size: Option<u32>,
     pub max_font_size: Option<u32>,
+    pub overflow_mode: Option<String>,
     pub font_scale_pct: Option<u32>,
     pub default_font: Option<String>,
     pub batch_pages: Option<u32>,
+    pub anti_censorship_prompt: Option<bool>,
+    pub translation_profile: Option<String>,
+    pub pipeline_mode: Option<String>,
 }
 
 pub async fn translate_folder(
@@ -2358,6 +2371,13 @@ pub async fn translate_folder(
     if payload.batch_pages.is_some()
         || payload.font_scale_pct.is_some()
         || payload.default_font.is_some()
+        || payload.skip_sfx.is_some()
+        || payload.skip_sighs.is_some()
+        || payload.min_text_length.is_some()
+        || payload.overflow_mode.is_some()
+        || payload.anti_censorship_prompt.is_some()
+        || payload.translation_profile.is_some()
+        || payload.pipeline_mode.is_some()
     {
         let mut wcfg = state.config.write().unwrap_or_else(|e| e.into_inner());
         if let Some(bp) = payload.batch_pages {
@@ -2368,6 +2388,33 @@ pub async fn translate_folder(
         }
         if let Some(ref df) = payload.default_font {
             wcfg.default_font = df.trim().to_string();
+        }
+        if let Some(v) = payload.skip_sfx {
+            wcfg.skip_sfx = v;
+        }
+        if let Some(v) = payload.skip_sighs {
+            wcfg.skip_sighs = v;
+        }
+        if let Some(v) = payload.min_text_length {
+            wcfg.min_text_length = v.clamp(1, 50);
+        }
+        if let Some(ref v) = payload.overflow_mode {
+            if !v.trim().is_empty() {
+                wcfg.overflow_mode = v.trim().to_string();
+            }
+        }
+        if let Some(v) = payload.anti_censorship_prompt {
+            wcfg.anti_censorship_prompt = v;
+        }
+        if let Some(ref v) = payload.translation_profile {
+            if !v.trim().is_empty() {
+                wcfg.translation_profile = v.trim().to_string();
+            }
+        }
+        if let Some(ref v) = payload.pipeline_mode {
+            if !v.trim().is_empty() {
+                wcfg.pipeline_mode = v.trim().to_string();
+            }
         }
         state.persist_config_if_enabled(&wcfg);
     }
@@ -3440,15 +3487,21 @@ pub fn inspect_folder_pages_json(state: &AppState, raw_dir: &Path, target_lang: 
         }
 
         let has_valid_translations = if has_saved_blocks {
-            let raw_total = meta_opt
+            let raw_blocks_opt = meta_opt
                 .and_then(|m| m.get("blocks"))
-                .and_then(|v| v.as_array())
-                .map(|a| a.len())
-                .unwrap_or(0);
+                .and_then(|v| v.as_array());
+            let raw_total = raw_blocks_opt.map(|a| a.len()).unwrap_or(0);
+            let all_explicitly_deleted = raw_blocks_opt.is_some_and(|arr| {
+                !arr.is_empty()
+                    && arr
+                        .iter()
+                        .all(|item| item.get("is_deleted").and_then(|v| v.as_bool()) == Some(true))
+            });
             raw_total == 0
+                || all_explicitly_deleted
                 || enriched_blocks
                     .iter()
-                    .any(|b| !b.is_deleted && !b.translated_text.trim().is_empty())
+                    .any(|b| !b.is_deleted && (t_lang == "romaji" || !b.translated_text.trim().is_empty()))
         } else {
             false
         };
@@ -3458,17 +3511,16 @@ pub fn inspect_folder_pages_json(state: &AppState, raw_dir: &Path, target_lang: 
         if is_translated {
             translated_count += 1;
         }
+        let fallback_cnt = if enriched_blocks.is_empty() {
+            None
+        } else {
+            Some(enriched_blocks.len())
+        };
         let blocks_count = meta_opt
             .and_then(|m| m.get("blocks_count"))
             .and_then(|v| v.as_u64())
             .map(|n| n as usize)
-            .or_else(|| {
-                if enriched_blocks.is_empty() {
-                    None
-                } else {
-                    Some(enriched_blocks.len())
-                }
-            });
+            .or(fallback_cnt);
         let free_text_count = meta_opt
             .and_then(|m| m.get("free_text_count"))
             .and_then(|v| v.as_u64())

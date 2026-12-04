@@ -5,7 +5,7 @@ pub const NAR_BUDGET: usize = 324;
 pub const NAR_PATCH: usize = 14;
 pub const NAR_FEAT: usize = 588;
 pub const NAR_MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
-pub const NAR_STD: [f32; 3] = [0.26862954, 0.26130258, 0.27577711];
+pub const NAR_STD: [f32; 3] = [0.26862954, 0.261_302_6, 0.275_777_1];
 
 #[derive(Debug, Clone, Copy)]
 pub struct LetterboxMeta {
@@ -185,7 +185,7 @@ pub fn preprocess_nar_crop(crop: &RgbImage) -> NarPreprocessOutput {
     let cw = gw * NAR_PATCH;
     let ch = gh * NAR_PATCH;
     let mut canvas = vec![0u8; cw * ch * 3];
-    for px in canvas.chunks_exact_mut(3) {
+    for px in canvas.as_chunks_mut::<3>().0 {
         px.copy_from_slice(&fill_rgb);
     }
     for y in 0..rhu {

@@ -527,17 +527,17 @@ pub fn dedup_adjacent_text_overlaps(blocks: &mut [TextBlock]) {
         let pref_char_len = pref_end;
 
         let mut matched_neighbor: Option<(usize, usize)> = None;
-        for i in 0..n {
-            if i == j || blocks[i].is_deleted {
+        for (i, blk_i) in blocks.iter().enumerate().take(n) {
+            if i == j || blk_i.is_deleted {
                 continue;
             }
-            let bi = blocks[i].bbox;
+            let bi = blk_i.bbox;
             let gap_x = (bi[0] - bj[2]).max(bj[0] - bi[2]);
             let gap_y = (bi[1] - bj[3]).max(bj[1] - bi[3]);
             if gap_x > 36 || gap_y > 36 {
                 continue;
             }
-            let ti = blocks[i].original_text.trim();
+            let ti = blk_i.original_text.trim();
             let ti_chars: Vec<char> = ti.chars().collect();
             if ti_chars.len() <= pref_char_len {
                 continue;

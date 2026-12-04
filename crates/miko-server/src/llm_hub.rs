@@ -424,6 +424,7 @@ fn format_eta_short(secs: u64) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_hf_files_with_resume(
     state: &Arc<AppState>,
     client: &reqwest::Client,
@@ -503,7 +504,7 @@ async fn download_hf_files_with_resume(
             }
             let encoded_path = valid_rf
                 .split('/')
-                .map(|seg| urlencoding_segment(seg))
+                .map(urlencoding_segment)
                 .collect::<Vec<_>>()
                 .join("/");
             let dl_url = format!("https://huggingface.co/{repo}/resolve/main/{encoded_path}");

@@ -46,7 +46,7 @@ mod tests {
         let dt = distance_transform_l2(&bin, 8, 8);
         let center_dt = dt[4 * 8 + 4];
         assert!(
-            center_dt >= 1.9 && center_dt <= 2.5,
+            (1.9..=2.5).contains(&center_dt),
             "center_dt={center_dt}"
         );
 
@@ -138,7 +138,7 @@ mod tests {
         // Рисуем белый баббл [20..100, 20..100] с тёмной рамкой 3px и цветным (красным) текстом внутри
         for y in 20..100 {
             for x in 20..100 {
-                let on_border = x < 23 || x >= 97 || y < 23 || y >= 97;
+                let on_border = !(23..97).contains(&x) || !(23..97).contains(&y);
                 let px = if on_border {
                     image::Rgb([15, 15, 15])
                 } else {
@@ -585,7 +585,7 @@ mod tests {
             use_cache: false,
             ..Default::default()
         };
-        let res_cv = engine.clean_image_with_neural_mask(&img, &[blk.clone()], None, &opts);
+        let res_cv = engine.clean_image_with_neural_mask(&img, std::slice::from_ref(&blk), None, &opts);
         assert!(
             res_cv.cleaned.get_pixel(75, 80)[0] >= 245,
             "CV path must clean solid stroke"
@@ -787,7 +787,7 @@ mod tests {
                 img.put_pixel(x, y, image::Rgb([15, 15, 15]));
             }
         }
-        let blk = TextBlock {
+        let mut blk = TextBlock {
             id: 1,
             bbox: [20, 20, 100, 100],
             original_text: "Family Restaurant".into(),
@@ -799,7 +799,7 @@ mod tests {
             RustCleanerEngine::new_cv_only(std::env::temp_dir().join("miko_t_unchanged_clean"));
         let res = engine.clean_image_with_neural_mask(
             &img,
-            &[blk],
+            std::slice::from_ref(&blk),
             None,
             &CleanOptions {
                 use_neural_segmenter: false,
@@ -810,5 +810,35 @@ mod tests {
         );
         assert_eq!(res.blocks_cleaned, 0);
         assert_eq!(res.cleaned.get_pixel(60, 60), &image::Rgb([15, 15, 15]));
+
+        let h_unchanged = compute_clean_state_hash_opts(
+            std::slice::from_ref(&blk),
+            "sign.png",
+            100,
+            9,
+            CLEAN_ALGO_VERSION,
+            "balanced",
+            true,
+        );
+        let h_empty =
+            compute_clean_state_hash_opts(&[], "sign.png", 100, 9, CLEAN_ALGO_VERSION, "balanced", true);
+        assert_eq!(
+            h_unchanged, h_empty,
+            "unchanged block must be excluded from clean hash"
+        );
+        blk.translated_text = "СЕМЕЙНЫЙ РЕСТОРАН".into();
+        let h_translated = compute_clean_state_hash_opts(
+            &[blk],
+            "sign.png",
+            100,
+            9,
+            CLEAN_ALGO_VERSION,
+            "balanced",
+            true,
+        );
+        assert_ne!(
+            h_unchanged, h_translated,
+            "editing an unchanged block must invalidate clean cache hash"
+        );
     }
 }

@@ -605,13 +605,35 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
         case "START_FOLDER_TRANSLATION": {
           const cleanModel = msg.model && msg.model !== "auto" ? msg.model : null;
+          const targetLang = msg.targetLang || "en";
+          let folderPath = typeof msg.folderPath === "string" ? msg.folderPath.trim() : "";
+          if (!folderPath) {
+            const pickRes = await callLocalServer(
+              `/pick_folder?target_lang=${encodeURIComponent(targetLang)}`,
+              { method: "POST" },
+              190000
+            );
+            if (
+              !pickRes ||
+              pickRes.status === "cancelled" ||
+              pickRes.status === "busy" ||
+              pickRes.status === "timeout" ||
+              pickRes.status === "error" ||
+              !pickRes.source_dir
+            ) {
+              sendResponse({ ok: true, data: pickRes || { status: "cancelled" } });
+              break;
+            }
+            folderPath = pickRes.source_dir;
+          }
           const data = await callLocalServer(
             "/translate_folder",
             {
               method: "POST",
               body: JSON.stringify({
+                folder_path: folderPath,
                 lang: msg.lang || "auto",
-                target_lang: msg.targetLang || "en",
+                target_lang: targetLang,
                 ollama_model: cleanModel,
                 model: cleanModel,
                 pipeline_mode: msg.pipelineMode || null,

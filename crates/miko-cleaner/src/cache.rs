@@ -58,14 +58,15 @@ fn is_block_skipped(block: &TextBlock, skip_untranslated: bool) -> bool {
     {
         return true;
     }
-    if skip_untranslated && block.translated_text.trim().is_empty() {
-        let has_strokes = block
-            .custom_mask_strokes
-            .as_ref()
-            .is_some_and(|s| !s.is_empty());
-        if !has_strokes {
-            return true;
-        }
+    let has_strokes = block
+        .custom_mask_strokes
+        .as_ref()
+        .is_some_and(|s| !s.is_empty());
+    if !has_strokes && miko_core::is_translation_effectively_unchanged(block) {
+        return true;
+    }
+    if skip_untranslated && block.translated_text.trim().is_empty() && !has_strokes {
+        return true;
     }
     false
 }

@@ -258,16 +258,15 @@ async fn local_security_middleware(req: Request<Body>, next: Next) -> Response {
         )
             .into_response();
     }
-    if is_priv {
-        if !is_trusted_local_origin(header_str(headers, "origin"))
-            || !is_trusted_referer(header_str(headers, "referer"))
-        {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({"detail": "Доступ с внешнего Origin/Referer запрещен"})),
-            )
-                .into_response();
-        }
+    if is_priv
+        && (!is_trusted_local_origin(header_str(headers, "origin"))
+            || !is_trusted_referer(header_str(headers, "referer")))
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"detail": "Доступ с внешнего Origin/Referer запрещен"})),
+        )
+            .into_response();
     }
     next.run(req).await
 }
@@ -645,11 +644,13 @@ async fn get_models(
 
     if q.refresh == Some(true) && !cloud_url.is_empty() {
         let endpoint = format!("{cloud_url}/models");
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(7))
-            .connect_timeout(Duration::from_secs(5))
-            .build()
-            .unwrap_or_default();
+            .connect_timeout(Duration::from_secs(5));
+        if miko_core::security::is_loopback_http_url(&endpoint) {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build().unwrap_or_default();
         let mut req = client.get(&endpoint);
         if !cfg.unsloth_api_key.trim().is_empty() {
             req = req.bearer_auth(cfg.unsloth_api_key.trim());

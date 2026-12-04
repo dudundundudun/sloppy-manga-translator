@@ -8,17 +8,14 @@ use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum QaMode {
     Off,
     Fix,
+    #[default]
     FixAndRetry,
 }
 
-impl Default for QaMode {
-    fn default() -> Self {
-        Self::FixAndRetry
-    }
-}
 
 impl QaMode {
     pub fn from_str_lossy(s: &str) -> Self {
@@ -168,7 +165,7 @@ fn lookup_known_mistranslations(jp_src: &str) -> Vec<String> {
         }
     }
     // Сначала более длинные фразы (`"the bleach"` раньше `"bleach"`), чтобы артикль не оставался висеть
-    out.sort_by(|a, b| b.len().cmp(&a.len()));
+    out.sort_by_key(|b| std::cmp::Reverse(b.len()));
     out
 }
 

@@ -7,6 +7,9 @@
 )
 
 $ErrorActionPreference = "Stop"
+if ($HostAddr -like "manga-translator:*") {
+    $HostAddr = "127.0.0.1"
+}
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $Root
 

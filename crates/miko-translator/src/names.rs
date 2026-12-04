@@ -207,7 +207,7 @@ pub fn infer_fandom_series_from_candidates<'a>(
             .iter()
             .filter(|c| c.jp.chars().count() >= 3 && s.names.contains_key(&c.jp))
             .count();
-        if matched_distinct >= 2 && best.map_or(true, |(_, prev)| matched_distinct > prev) {
+        if matched_distinct >= 2 && best.is_none_or(|(_, prev)| matched_distinct > prev) {
             best = Some((s, matched_distinct));
         }
     }
@@ -245,7 +245,7 @@ fn is_likely_katakana_sfx(word: &str) -> bool {
     if (len == 4 || len == 6 || len == 8) && body[..len / 2] == body[len / 2..] {
         return true;
     }
-    if len >= 4 && len % 2 == 0 && body.chunks(2).all(|ch| ch == &body[..2]) {
+    if len >= 4 && len.is_multiple_of(2) && body.chunks(2).all(|ch| ch == &body[..2]) {
         return true;
     }
     // Короткие обрывистые звуки на `ッ` (`ギュッ`, `ビクッ`, `チュッ`, `ドキッ`)
@@ -333,7 +333,7 @@ pub fn extract_katakana_name_candidates(lines: &[String]) -> Vec<NameCandidate> 
                 // срезаем только катакана-суффиксы и краевые разделители
                 let cleaned = strip_katakana_honorific(&raw_run);
                 let char_len = cleaned.chars().count();
-                if char_len < 3 || char_len > 14 {
+                if !(3..=14).contains(&char_len) {
                     continue;
                 }
                 if stoplist.contains(cleaned) {

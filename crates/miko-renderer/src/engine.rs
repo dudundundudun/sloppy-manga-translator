@@ -737,7 +737,7 @@ impl RustRendererEngine {
                 .text_color
                 .as_deref()
                 .and_then(parse_hex_color)
-                .unwrap_or_else(|| {
+                .unwrap_or({
                     if blk.is_free_text {
                         [18, 18, 22]
                     } else if is_dark_bg {

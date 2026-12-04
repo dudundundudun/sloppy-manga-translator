@@ -348,7 +348,7 @@ impl LlamaCppManager {
                 }
             })
             .collect();
-        out.sort_by(|a, b| a.filename.to_lowercase().cmp(&b.filename.to_lowercase()));
+        out.sort_by_key(|a| a.filename.to_lowercase());
         out
     }
 
@@ -645,10 +645,7 @@ impl LlamaCppManager {
 
     async fn ping_health(&self, base_url: &str) -> bool {
         let url = format!("{base_url}/health");
-        match self.http.get(&url).send().await {
-            Ok(resp) if resp.status().is_success() => true,
-            _ => false,
-        }
+        matches!(self.http.get(&url).send().await, Ok(resp) if resp.status().is_success())
     }
 }
 

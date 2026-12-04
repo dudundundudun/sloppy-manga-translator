@@ -982,7 +982,7 @@ async fn test_live_monitor_sync_start_and_controls() {
         "live.run_id must be synchronously populated before HTTP 200"
     );
 
-    let _ = state
+    state
         .folder_stop_flag
         .store(true, std::sync::atomic::Ordering::SeqCst);
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -1981,6 +1981,222 @@ async fn test_llm_hub_settings_hf_llamacpp_and_model_storage() {
     let lc_after_val: Value =
         serde_json::from_slice(&to_bytes(lc_after.into_body(), 512 * 1024).await.unwrap()).unwrap();
     assert_eq!(lc_after_val["gguf_count"], 0);
+
+    let _ = std::fs::remove_dir_all(&tmp_base);
+}
+
+#[tokio::test]
+async fn test_editor_retranslate_shorten_and_skipped_cover_inspect() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(8192);
+                let mut chunk = [0u8; 4096];
+                let mut expected_total = None;
+                while let Ok(n) = sock.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if expected_total.is_none() {
+                        if let Some(h_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = String::from_utf8_lossy(&buf[..h_end]);
+                            let clen = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let low = l.to_ascii_lowercase();
+                                    low.strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(h_end + 4 + clen);
+                        }
+                    }
+                    if expected_total.is_some_and(|tot| buf.len() >= tot) {
+                        break;
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&buf);
+                let out_line = if req_str.contains("shorter") {
+                    "Коротко!"
+                } else {
+                    "Обновлённый перевод!"
+                };
+                let body_json = json!({
+                    "choices": [{
+                        "message": {
+                            "content": json!({"0": out_line}).to_string()
+                        }
+                    }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_json.len(),
+                    body_json
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp_base = std::env::temp_dir().join(format!(
+        "miko_audit_contracts_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_base);
+    let ch_dir = tmp_base.join("ch_audit");
+    let out_dir = tmp_base.join("ch_audit_EN");
+    let fonts_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("fonts");
+    let fonts_dst = tmp_base.join("fonts");
+    std::fs::create_dir_all(&ch_dir).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&fonts_dst).unwrap();
+    if let Ok(rd) = std::fs::read_dir(&fonts_src) {
+        for e in rd.flatten().take(2) {
+            if e.path().is_file() {
+                let _ = std::fs::copy(e.path(), fonts_dst.join(e.file_name()));
+            }
+        }
+    }
+
+    let p1 = ch_dir.join("001.png");
+    let img = image::RgbImage::from_pixel(240, 180, image::Rgb([252, 252, 252]));
+    img.save(&p1).unwrap();
+    img.save(out_dir.join("001.png")).unwrap();
+
+    // Cover page where all blocks were skipped via already_target_lang -> must inspect as is_translated=true!
+    std::fs::write(
+        out_dir.join(".translation_state.json"),
+        json!({
+            "pages": {
+                "001.png": {
+                    "blocks_count": 0,
+                    "blocks": [{
+                        "id": 1,
+                        "bbox": [20, 20, 200, 100],
+                        "original_text": "Family Restaurant",
+                        "translated_text": "",
+                        "is_deleted": true,
+                        "skip_reason": "already_target_lang"
+                    }]
+                }
+            },
+            "phrase_cache": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let state = AppState::init_in_memory(tmp_base.clone()).unwrap();
+    state.allowed_roots.register_root(&ch_dir).unwrap();
+    state.allowed_roots.register_root(&out_dir).unwrap();
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.unsloth_url = format!("http://{mock_addr}/v1");
+        cfg.unsloth_api_key = "sk-test".to_string();
+        cfg.selected_model = "unsloth::deepseek-v4-flash".to_string();
+        cfg.cloud_only_no_local_fallback = true;
+    }
+    let app = build_router(state);
+
+    // 1. /folder_inspect marks page with only explicitly-deleted/skipped blocks as translated
+    let insp_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/folder_inspect")
+                .header("host", "127.0.0.1:8000")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "folder_path": ch_dir.to_string_lossy(),
+                        "target_lang": "en"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(insp_res.status(), StatusCode::OK);
+    let insp_val: Value =
+        serde_json::from_slice(&to_bytes(insp_res.into_body(), 512 * 1024).await.unwrap()).unwrap();
+    assert_eq!(insp_val["translated_pages"], 1);
+    assert_eq!(insp_val["pages"][0]["is_translated"], true);
+
+    // 2. /retranslate_single_block supports editor mode (`block_id` + `blocks` + `source_path`, no `text` field)
+    let retr_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/retranslate_single_block")
+                .header("host", "127.0.0.1:8000")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "source_path": p1.to_string_lossy(),
+                        "source_dir": ch_dir.to_string_lossy(),
+                        "block_id": 1,
+                        "target_lang": "ru",
+                        "return_image": true,
+                        "image_format": "png",
+                        "blocks": [{
+                            "id": 1,
+                            "bbox": [20, 20, 200, 120],
+                            "original_text": "こんにちは",
+                            "translated_text": "Старый"
+                        }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retr_res.status(), StatusCode::OK);
+    let retr_val: Value =
+        serde_json::from_slice(&to_bytes(retr_res.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(retr_val["updated_block"]["translated_text"], "Обновлённый перевод!");
+    assert!(retr_val["saved_output_path"].as_str().is_some());
+    assert!(retr_val["translated_image"].as_str().is_some());
+
+    // 3. /shorten_block_text on Russian text actually calls LLM instead of skipping via already_target_lang
+    let sh_res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/shorten_block_text")
+                .header("host", "127.0.0.1:8000")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "text": "Очень длинная русская реплика внутри узкого баббла!",
+                        "target_lang": "ru"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sh_res.status(), StatusCode::OK);
+    let sh_val: Value =
+        serde_json::from_slice(&to_bytes(sh_res.into_body(), 512 * 1024).await.unwrap()).unwrap();
+    assert_eq!(sh_val["shortened_text"], "Коротко!");
 
     let _ = std::fs::remove_dir_all(&tmp_base);
 }

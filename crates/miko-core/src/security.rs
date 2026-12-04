@@ -102,6 +102,68 @@ fn is_trusted_local_hostname(host: &str) -> bool {
     matches!(clean.as_str(), "127.0.0.1" | "localhost" | "::1")
 }
 
+pub fn is_loopback_http_url(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme().to_ascii_lowercase().as_str(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if is_trusted_local_hostname(host) {
+        return true;
+    }
+    let clean = host.trim_start_matches('[').trim_end_matches(']');
+    clean.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+pub fn is_safe_public_http_url(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme().to_ascii_lowercase().as_str(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let clean = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean.is_empty()
+        || matches!(clean.as_str(), "localhost" | "0.0.0.0" | "::" | "::1")
+        || clean.ends_with(".localhost")
+        || clean.ends_with(".local")
+    {
+        return false;
+    }
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => {
+                !v4.is_loopback()
+                    && !v4.is_private()
+                    && !v4.is_link_local()
+                    && !v4.is_broadcast()
+                    && !v4.is_unspecified()
+                    && !v4.is_multicast()
+            }
+            IpAddr::V6(v6) => {
+                !v6.is_loopback()
+                    && !v6.is_unspecified()
+                    && !v6.is_multicast()
+                    && (v6.segments()[0] & 0xfe00) != 0xfc00
+                    && (v6.segments()[0] & 0xffc0) != 0xfe80
+            }
+        };
+    }
+    true
+}
+
 pub fn is_trusted_local_origin(origin: Option<&str>) -> bool {
     let Some(raw) = origin else {
         return true;
@@ -136,13 +198,12 @@ pub fn is_trusted_host_header(host: Option<&str>) -> bool {
             return false;
         };
         let after = &h[end_idx + 1..];
-        if !after.is_empty() {
-            if !after.starts_with(':')
+        if !after.is_empty()
+            && (!after.starts_with(':')
                 || after.len() == 1
-                || !after[1..].chars().all(|c| c.is_ascii_digit())
-            {
-                return false;
-            }
+                || !after[1..].chars().all(|c| c.is_ascii_digit()))
+        {
+            return false;
         }
         return is_trusted_local_hostname(&h[1..end_idx]);
     }

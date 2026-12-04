@@ -495,6 +495,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     tokio::spawn(async move {
         let client = reqwest::Client::builder()
+            .no_proxy()
             .timeout(std::time::Duration::from_millis(900))
             .build()
             .unwrap_or_default();

@@ -681,6 +681,7 @@ pub(crate) fn push_setup_log(state: &AppState, line: impl Into<String>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_with_resume_and_sha256(
     client: &reqwest::Client,
     state: &AppState,

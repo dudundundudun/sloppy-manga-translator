@@ -57,11 +57,10 @@ pub fn otsu_threshold(gray: &[u8]) -> u8 {
             count_best_t += 1;
         }
     }
-    if count_best_t > 0 {
-        (sum_best_t / count_best_t) as u8
-    } else {
-        127
-    }
+    sum_best_t
+        .checked_div(count_best_t)
+        .map(|v| v as u8)
+        .unwrap_or(127)
 }
 
 /// 8-связные компоненты связности на Union-Find без OpenCV.
@@ -143,11 +142,11 @@ pub fn connected_components(binary: &[u8], width: usize, height: usize) -> CcRes
 
     let mut remap = vec![0u32; parent.len()];
     let mut final_count = 0u32;
-    for i in 1..parent.len() {
+    for (i, rem) in remap.iter_mut().enumerate().take(parent.len()).skip(1) {
         let r = find(&mut parent, i as u32);
         if r == i as u32 {
             final_count += 1;
-            remap[i] = final_count;
+            *rem = final_count;
         }
     }
     for i in 1..parent.len() {
@@ -230,14 +229,14 @@ fn dt_1d(f: &[f32], d: &mut [f32], v: &mut [isize], z: &mut [f32]) {
     }
 
     let mut k_scan: usize = 0;
-    for q in 0..n {
+    for (q, dq) in d.iter_mut().enumerate().take(n) {
         let qf = q as f32;
         while z[k_scan + 1] < qf {
             k_scan += 1;
         }
         let vk = v[k_scan] as usize;
         let dx = qf - (vk as f32);
-        d[q] = dx * dx + f[vk];
+        *dq = dx * dx + f[vk];
     }
 }
 
@@ -353,7 +352,7 @@ pub fn fill_polygon(poly: &[[i32; 2]], width: usize, height: usize) -> Vec<u8> {
             }
         }
         xs.sort_by(f32::total_cmp);
-        for pair in xs.chunks_exact(2) {
+        for pair in xs.as_chunks::<2>().0 {
             let sx = (pair[0].ceil() as i32).clamp(0, width as i32) as usize;
             let ex = (pair[1].floor() as i32)
                 .saturating_add(1)
@@ -472,7 +471,7 @@ pub fn erode_ellipse(mask: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> 
             .map(|&p| if p > 0 { 255 } else { 0 })
             .collect();
     }
-    if !mask[..n].iter().any(|&p| p == 0) {
+    if !mask[..n].contains(&0) {
         return vec![255u8; n];
     }
     let dt = distance_transform_l2(&mask[..n], w, h);
@@ -518,7 +517,7 @@ pub fn compute_rgb_median_and_std(rgb: &[u8], selector: &[u8]) -> Option<([u8; 3
     }
 
     let hist_median = |hist: &[u64; 256]| -> u8 {
-        let target = (count + 1) / 2;
+        let target = count.div_ceil(2);
         let mut acc = 0u64;
         for (val, &c) in hist.iter().enumerate() {
             acc += c;

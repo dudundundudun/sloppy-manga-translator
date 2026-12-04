@@ -661,8 +661,7 @@ impl AppConfig {
             }
         }
 
-        let body = serde_json::to_vec_pretty(&root)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        let body = serde_json::to_vec_pretty(&root).map_err(std::io::Error::other)?;
         let tmp_path = base_dir.join("config.tmp.json");
         std::fs::write(&tmp_path, body)?;
         if cfg_path.exists() {

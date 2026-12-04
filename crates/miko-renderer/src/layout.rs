@@ -22,7 +22,7 @@ pub fn compute_scanline_chords(mask: &[u8], w: usize, h: usize) -> Vec<Option<(u
         return out;
     }
     let mid_x = w as isize / 2;
-    for y in 0..h {
+    for (y, out_y) in out.iter_mut().enumerate().take(h) {
         let row = y * w;
         let mut best_run: Option<(usize, usize)> = None;
         let mut best_score = isize::MIN;
@@ -51,7 +51,7 @@ pub fn compute_scanline_chords(mask: &[u8], w: usize, h: usize) -> Vec<Option<(u
                 best_run = Some((start, end));
             }
         }
-        out[y] = best_run;
+        *out_y = best_run;
     }
     out
 }
@@ -89,10 +89,9 @@ pub fn find_optimal_box_center(
         }
     }
 
-    let centroid = if area > 0 {
-        [(sum_x / area) as i32, (sum_y / area) as i32]
-    } else {
-        [(w / 2) as i32, (h / 2) as i32]
+    let centroid = match (sum_x.checked_div(area), sum_y.checked_div(area)) {
+        (Some(cx), Some(cy)) => [cx as i32, cy as i32],
+        _ => [(w / 2) as i32, (h / 2) as i32],
     };
 
     let bw = box_w.clamp(1, w);
@@ -324,10 +323,10 @@ fn wrap_lines_to_chords<F: Fn(&str, f32, f32) -> f32>(
 
     let n = tokens.len();
     let mut span_w = vec![vec![0.0f32; n + 1]; n];
-    for i in 0..n {
-        for j in (i + 1)..=n {
+    for (i, row_w) in span_w.iter_mut().enumerate().take(n) {
+        for (j, cell) in row_w.iter_mut().enumerate().take(n + 1).skip(i + 1) {
             let s = join_wrap_tokens(&tokens, i, j);
-            span_w[i][j] = measure_scaled(&s, fs_f, scale_x);
+            *cell = measure_scaled(&s, fs_f, scale_x);
         }
     }
 
@@ -411,9 +410,9 @@ fn wrap_lines_to_chords<F: Fn(&str, f32, f32) -> f32>(
                             let prev_q = parent[j][k - 1];
                             if prev_q < j {
                                 let prev_w = span_w[prev_q][j];
-                                if ((k - 1) as f32) <= mid_idx && w < prev_w * 0.88 {
-                                    typ_pen += 140.0;
-                                } else if ((k - 1) as f32) > mid_idx && w > prev_w * 1.10 {
+                                if (((k - 1) as f32) <= mid_idx && w < prev_w * 0.88)
+                                    || (((k - 1) as f32) > mid_idx && w > prev_w * 1.10)
+                                {
                                     typ_pen += 140.0;
                                 }
                             }
@@ -475,6 +474,7 @@ fn wrap_lines_to_chords<F: Fn(&str, f32, f32) -> f32>(
 }
 
 /// Подбирает максимальный кегль в `[min_fs..=max_fs]` и оптимальную геометрию переноса по хордам полости баббла.
+#[allow(clippy::too_many_arguments)]
 pub fn solve_bubble_layout<F: Fn(&str, f32) -> f32>(
     text: &str,
     cavity_mask: &[u8],
@@ -499,6 +499,7 @@ pub fn solve_bubble_layout<F: Fn(&str, f32) -> f32>(
 
 /// Расширенный решатель вёрстки с поддержкой анаморфного горизонтального микро-сжатия (`0.88..=1.0`)
 /// для узких японских вертикальных бабблов и поиском лучшего вертикального окна по реальным хордам.
+#[allow(clippy::too_many_arguments)]
 pub fn solve_bubble_layout_scaled<F: Fn(&str, f32, f32) -> f32>(
     text: &str,
     cavity_mask: &[u8],
@@ -871,7 +872,7 @@ pub fn solve_bubble_layout_anchored<F: Fn(&str, f32, f32) -> f32>(
     }
 
     // Аккуратный аварийный фоллбэк для совсем крошечных бабблов (не мельче 10px, чтобы текст оставался читаемым!)
-    let emergency_lo = lo_init.min(10).max(8);
+    let emergency_lo = lo_init.clamp(8, 10);
     for fs_try in (emergency_lo..lo_init).rev() {
         let (ok, lay) = try_fs(fs_try);
         if ok {

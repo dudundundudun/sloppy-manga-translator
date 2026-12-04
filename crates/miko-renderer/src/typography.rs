@@ -368,8 +368,8 @@ fn split_scream_or_sfx_stretch(
             .iter()
             .map(|c| c.to_lowercase().next().unwrap_or(*c))
             .collect();
-        let full_rep = n % 2 == 0 && low.chunks_exact(2).all(|c| c == &low[0..2]);
-        let offset_rep = n >= 7 && (n - 1) % 2 == 0 && low[1..].chunks_exact(2).all(|c| c == &low[1..3]);
+        let full_rep = n.is_multiple_of(2) && low.as_chunks::<2>().0.iter().all(|c| c == &low[0..2]);
+        let offset_rep = n >= 7 && (n - 1).is_multiple_of(2) && low[1..].as_chunks::<2>().0.iter().all(|c| c == &low[1..3]);
         if full_rep || offset_rep {
             let first_end = if offset_rep { 3 } else { 2 };
             let mut cuts = vec![first_end];
@@ -519,8 +519,7 @@ pub fn join_wrap_tokens(tokens: &[WrapToken], i: usize, j: usize) -> String {
     }
     let end = j.min(tokens.len());
     let mut out = String::new();
-    for k in i..end {
-        let tok = &tokens[k];
+    for (k, tok) in tokens.iter().enumerate().take(end).skip(i) {
         out.push_str(&tok.text);
         let is_line_end = k + 1 == end;
         if is_line_end {
@@ -733,7 +732,7 @@ fn split_word_for_wrap(word: &str) -> (Vec<String>, bool) {
                 continue;
             }
             if is_vowel(core_chars[i - 1]) && !is_silent_sign(core_chars[i]) {
-                let cut_idx = if i + 1 <= n - 3
+                let cut_idx = if i < n - 3
                     && !is_vowel(core_chars[i])
                     && !is_vowel(core_chars[i + 1])
                     && !is_silent_sign(core_chars[i + 1])
@@ -1074,10 +1073,10 @@ pub fn auto_diamond_wrap_lines_opts<F: Fn(&str) -> f32>(
 
         let n = tokens.len();
         let mut span_w = vec![vec![0.0f32; n + 1]; n];
-        for i in 0..n {
-            for j in (i + 1)..=n {
+        for (i, row_w) in span_w.iter_mut().enumerate().take(n) {
+            for (j, cell) in row_w.iter_mut().enumerate().take(n + 1).skip(i + 1) {
                 let line = join_wrap_tokens(&tokens, i, j);
-                span_w[i][j] = measure_width(&line);
+                *cell = measure_width(&line);
             }
         }
 
@@ -1131,9 +1130,9 @@ pub fn auto_diamond_wrap_lines_opts<F: Fn(&str) -> f32>(
                             let prev_q = parent[j][k - 1];
                             if prev_q < j {
                                 let prev_w = span_w[prev_q][j];
-                                if ((k - 1) as f32) <= mid_idx && w < prev_w * 0.88 {
-                                    typ_pen += 140.0;
-                                } else if ((k - 1) as f32) > mid_idx && w > prev_w * 1.10 {
+                                if (((k - 1) as f32) <= mid_idx && w < prev_w * 0.88)
+                                    || (((k - 1) as f32) > mid_idx && w > prev_w * 1.10)
+                                {
                                     typ_pen += 140.0;
                                 }
                             }

@@ -77,7 +77,7 @@ impl CleanDiskCache {
         let final_path = self.entry_path(key);
         let tmp_path = self.cache_dir.join(format!("clean_{key}.tmp.webp"));
         img.save_with_format(&tmp_path, ImageFormat::WebP)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
         if final_path.exists() {
             let _ = std::fs::remove_file(&final_path);
         }

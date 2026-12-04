@@ -181,7 +181,7 @@ mod tests {
             (2, 42, 3, false), // короткая реплика-выброс 42px должна приглушиться!
         ]);
         assert!(
-            harmonized[2] < 42 && harmonized[2] <= 24,
+            harmonized[2] <= 24,
             "harmonized={harmonized:?}"
         );
     }
