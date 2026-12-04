@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "minimum_chrome_version": "116",
   "name": "Local Manga / Manhwa / Manhua Translator",
-  "version": "6.1.0",
-  "description": "Локальный и облачный AI-переводчик манги, манхвы и маньхуа v6.1.0 (RT-DETR/YOLO26-seg + MangaOCR/HayaiOCR + DeepSeek/Grok/Ollama + LaMa)",
+  "version": "7.2.0",
+  "description": "Локальный и облачный AI-переводчик манги, манхвы и маньхуа v7.2.0 (Pure Rust Engine: RT-DETR/YOLOv8/YOLO26s-seg + MangaOCR + DeepSeek/llama.cpp/Ollama + Anime-LaMa)",
   "permissions": [
     "activeTab",
     "scripting",
@@ -18,7 +18,7 @@
     "http://*/*"
   ],
   "action": {
-    "default_title": "Открыть/скрыть Manga Translator v6.1.0"
+    "default_title": "Открыть/скрыть Manga Translator v7.2.0"
   },
   "background": {
     "service_worker": "background.js"

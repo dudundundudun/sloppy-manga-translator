@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title Miko-chan Manga Studio v7.1.0 - GitHub Quick Sync
+title Miko-chan Manga Studio v7.2.0 - GitHub Quick Sync
 cd /d "%~dp0"
 
 echo ==================================================================
