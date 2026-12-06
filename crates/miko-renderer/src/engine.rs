@@ -394,9 +394,11 @@ impl RustRendererEngine {
             opts.min_font_size,
             opts.max_font_size,
         );
+        let eff_min_fs = opts.min_font_size.clamp(8, 120);
+        let eff_max_fs = opts.max_font_size.clamp(eff_min_fs, 200);
         let scale_mult = (opts.font_scale_pct.clamp(65, 160) as f32) / 100.0;
         let anchor_fs = ((raw_anchor_fs as f32 * scale_mult).round() as i32)
-            .clamp(opts.min_font_size.max(8), opts.max_font_size.max(12));
+            .clamp(eff_min_fs, eff_max_fs);
         let page_area = (iw.max(1) as usize) * (ih.max(1) as usize);
         let mut prepared: Vec<PreparedBlock> = Vec::new();
         let mut harm_inputs: Vec<PageHarmonizeInput> = Vec::new();
@@ -506,11 +508,11 @@ impl RustRendererEngine {
             // В Проходе 1 держим весь диалог строго у базового якорного кегля `anchor_fs`,
             // не раздувая короткие реплики в больших бабблах; выше растут только крики (`Shout`).
             let pass1_max_fs = match role {
-                BubbleTextRole::Dialogue => anchor_fs.min(opts.max_font_size),
-                BubbleTextRole::Shout => opts.max_font_size,
-                BubbleTextRole::Aside => (anchor_fs - 2).clamp(opts.min_font_size, opts.max_font_size),
+                BubbleTextRole::Dialogue => anchor_fs.min(eff_max_fs),
+                BubbleTextRole::Shout => eff_max_fs,
+                BubbleTextRole::Aside => (anchor_fs - 2).clamp(eff_min_fs, eff_max_fs),
             }
-            .max(opts.min_font_size);
+            .max(eff_min_fs);
 
             let comfort_ref = match role {
                 BubbleTextRole::Shout => Some(anchor_fs + 2),
@@ -522,7 +524,7 @@ impl RustRendererEngine {
                 &cavity,
                 cw,
                 ch,
-                opts.min_font_size,
+                eff_min_fs,
                 pass1_max_fs,
                 blk.font_size,
                 comfort_ref,
@@ -534,8 +536,13 @@ impl RustRendererEngine {
             // Авто-спасатель мелкого шрифта (Auto-Rescue Pass < 1мс):
             // срабатывает при провале кегля (`<= 13 px`) в узких колонках/разворотах (`cw >= 36 && ch >= 58`),
             // мягко возвращая 2 px запаса эрозии строго внутри реальной светлой полости баббла без захода на чёрные стенки!
-            let rescue_floor = 13.max(opts.min_font_size);
-            if !is_fixed && layout.font_size <= rescue_floor && cw >= 36 && ch >= 58 {
+            let rescue_floor = 13.max(eff_min_fs);
+            if !is_fixed
+                && layout.font_size < pass1_max_fs
+                && layout.font_size <= rescue_floor
+                && cw >= 36
+                && ch >= 58
+            {
                 let mut relaxed_mask = dilate_ellipse(&cavity, cw, ch, 2);
                 for my in 0..ch {
                     for mx in 0..cw {
@@ -557,13 +564,14 @@ impl RustRendererEngine {
                 } else {
                     0.94f32
                 };
-                let rescue_cap = (anchor_fs - 1).clamp(14, pass1_max_fs);
+                let rescue_lo = 14.min(pass1_max_fs);
+                let rescue_cap = (anchor_fs - 1).clamp(rescue_lo, pass1_max_fs);
                 let rescued = solve_bubble_layout_anchored(
                     &formatted,
                     &relaxed_mask,
                     cw,
                     ch,
-                    opts.min_font_size,
+                    eff_min_fs,
                     rescue_cap,
                     None,
                     None,
@@ -606,8 +614,8 @@ impl RustRendererEngine {
             anchor_fs,
             page_area,
             ih.max(1) as usize,
-            opts.min_font_size,
-            opts.max_font_size,
+            eff_min_fs,
+            eff_max_fs,
         );
         for (pos, item) in prepared.iter_mut().enumerate() {
             let target_fs = harmonized[pos];
@@ -629,7 +637,7 @@ impl RustRendererEngine {
                     &item.cavity,
                     item.cw,
                     item.ch,
-                    opts.min_font_size,
+                    eff_min_fs,
                     target_fs,
                     None,
                     comfort_ref,

@@ -163,7 +163,7 @@ pub fn resolve_font_for_text(
     candidates.into_iter().next()
 }
 
-/// Возвращает синтетический горизонтальный advance для символов (`~`, `♥`),
+/// Возвращает синтетический горизонтальный advance для символов (`~`, `♥`, `■`),
 /// отсутствующих в комиксных шрифтах (напр. `cc-wild-words-roman.ttf`), чтобы они
 /// отрисовывались аккуратной векторной графикой вместо подмены на `!` или пропуска.
 #[inline]
@@ -171,11 +171,12 @@ fn synthetic_glyph_advance(ch: char, px: f32) -> Option<f32> {
     match ch {
         '~' => Some(px * 0.58),
         '♥' => Some(px * 0.66),
+        '■' | '█' => Some(px * 0.70),
         _ => None,
     }
 }
 
-/// Процедурно растеризует антиалиасенный векторный глиф для `~` или `♥` в локальных пиксельных координатах страницы.
+/// Процедурно растеризует антиалиасенный векторный глиф для `~`, `♥` или `■` в локальных пиксельных координатах страницы.
 #[allow(clippy::type_complexity)]
 fn rasterize_procedural_glyph(
     ch: char,
@@ -280,6 +281,19 @@ fn rasterize_procedural_glyph(
             }
             Some((min_x, min_y, max_x + 1, max_y + 1, pixels))
         }
+        '■' | '█' => {
+            let x0 = (cursor_x + 0.08 * px).floor() as i32;
+            let x1 = (cursor_x + 0.62 * px).ceil() as i32;
+            let y0 = (y_baseline - ascent * 0.76).floor() as i32;
+            let y1 = (y_baseline - ascent * 0.04).ceil() as i32;
+            let mut pixels = Vec::new();
+            for py_i in y0..=y1 {
+                for px_i in x0..=x1 {
+                    pixels.push((px_i, py_i, 255));
+                }
+            }
+            Some((x0, y0, x1 + 1, y1 + 1, pixels))
+        }
         _ => None,
     }
 }
@@ -299,6 +313,10 @@ pub fn sanitize_text_for_font(font: &FontVec, text: &str) -> String {
         }
         if matches!(ch, '♥' | '♡' | '❤') {
             out.push('♥');
+            continue;
+        }
+        if matches!(ch, '■' | '█') {
+            out.push('■');
             continue;
         }
         if font.glyph_id(ch).0 != 0 {

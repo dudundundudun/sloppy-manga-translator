@@ -282,6 +282,10 @@ pub fn verify_closed_bubble_cavity(img: &RgbImage, bbox: [i32; 4]) -> bool {
     // в текстовых штрихах нет плотных чёрных пятен размером 15×15 (>= 82% заливки).
     if iw_in >= 15 && ih_in >= 15 {
         let mut dense_dark_centers = 0usize;
+        let mut dense_min_x = usize::MAX;
+        let mut dense_max_x = 0usize;
+        let mut dense_min_y = usize::MAX;
+        let mut dense_max_y = 0usize;
         let win = 15usize;
         for ry in 0..=(ih_in - win) {
             let y0 = ry;
@@ -294,10 +298,30 @@ pub fn verify_closed_bubble_cavity(img: &RgbImage, bbox: [i32; 4]) -> bool {
                     - dark_integ[y1 * stride + x0];
                 if cnt >= 184 {
                     dense_dark_centers += 1;
+                    dense_min_x = dense_min_x.min(rx);
+                    dense_max_x = dense_max_x.max(rx);
+                    dense_min_y = dense_min_y.min(ry);
+                    dense_max_y = dense_max_y.max(ry);
                 }
             }
         }
-        if dense_dark_centers >= 220 || dense_dark_centers * 100 > total_in * 8 {
+        let (dense_span_x, dense_span_y) = if dense_dark_centers == 0 {
+            (0usize, 0usize)
+        } else {
+            (
+                dense_max_x + win - dense_min_x,
+                dense_max_y + win - dense_min_y,
+            )
+        };
+        let compact_censor_ok = dense_dark_centers > 0
+            && pure_white * 100 >= non_ink * 88
+            && total_in <= 4500
+            && dense_dark_centers <= 450
+            && dense_dark_centers * 100 <= total_in * 18
+            && (dense_span_x * 100 <= iw_in * 65 || dense_span_y * 100 <= ih_in * 65);
+        if !compact_censor_ok
+            && (dense_dark_centers >= 220 || dense_dark_centers * 100 > total_in * 8)
+        {
             return false;
         }
     }
@@ -358,22 +382,168 @@ pub fn verify_closed_bubble_cavity(img: &RgbImage, bbox: [i32; 4]) -> bool {
 
     let mut open_perim_total = 0usize;
     let mut open_perim_leaked = 0usize;
+    let mut light_perim_total = 0usize;
+    let mut light_perim_leaked = 0usize;
+    let mut check_edge_px = |lx: usize, ly: usize| {
+        open_perim_total += 1;
+        let p = img.get_pixel((rx1 + lx as i32) as u32, (ry1 + ly as i32) as u32);
+        let is_light = luma_u8(p[0], p[1], p[2]) >= 205;
+        if is_light {
+            light_perim_total += 1;
+        }
+        if vis[ly * rw + lx] {
+            open_perim_leaked += 1;
+            if is_light {
+                light_perim_leaked += 1;
+            }
+        }
+    };
     if ry1 > 0 {
-        open_perim_total += rw;
-        open_perim_leaked += (0..rw).filter(|&x| vis[x]).count();
+        for x in 0..rw {
+            check_edge_px(x, 0);
+        }
     }
     if ry2 < ih {
-        open_perim_total += rw;
-        open_perim_leaked += (0..rw).filter(|&x| vis[(rh - 1) * rw + x]).count();
+        for x in 0..rw {
+            check_edge_px(x, rh - 1);
+        }
     }
     if rx1 > 0 {
-        open_perim_total += rh;
-        open_perim_leaked += (0..rh).filter(|&y| vis[y * rw]).count();
+        for y in 0..rh {
+            check_edge_px(0, y);
+        }
     }
     if rx2 < iw {
-        open_perim_total += rh;
-        open_perim_leaked += (0..rh).filter(|&y| vis[y * rw + (rw - 1)]).count();
+        for y in 0..rh {
+            check_edge_px(rw - 1, y);
+        }
     }
 
-    open_perim_total == 0 || open_perim_leaked * 100 <= open_perim_total * 14
+    (open_perim_total == 0 || open_perim_leaked * 100 <= open_perim_total * 14)
+        && (light_perim_total < 40 || light_perim_leaked * 100 <= light_perim_total * 18)
+}
+
+fn check_straight_wall_cov(
+    img: &RgbImage,
+    horizontal: bool,
+    pos: i32,
+    lo: i32,
+    hi: i32,
+) -> bool {
+    if hi <= lo {
+        return false;
+    }
+    let iw = img.width() as i32;
+    let ih = img.height() as i32;
+    let span = (hi - lo) as usize;
+    let mut hits = 0usize;
+    for v in lo..hi {
+        let mut found = false;
+        for d in -2..=2 {
+            let (x, y) = if horizontal { (v, pos + d) } else { (pos + d, v) };
+            if x >= 0 && x < iw && y >= 0 && y < ih {
+                let p = img.get_pixel(x as u32, y as u32);
+                if luma_u8(p[0], p[1], p[2]) < 120 {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if found {
+            hits += 1;
+        }
+    }
+    hits * 100 >= span * 90
+}
+
+/// Для компактной детекции текста вне бабблов (`bbox <= 96x96`, напр. правая часть ячейки `[■郎]`)
+/// проверяет, заперт ли её светлый фон со всех сторон чёткой прямоугольной рамкой схемы,
+/// и при успехе возвращает полный внешний бокс ячейки.
+pub fn find_enclosing_diagram_box(img: &RgbImage, bbox: [i32; 4]) -> Option<[i32; 4]> {
+    let iw = img.width() as i32;
+    let ih = img.height() as i32;
+    if iw < 2 || ih < 2 || bbox[2] <= bbox[0] || bbox[3] <= bbox[1] {
+        return None;
+    }
+    if (bbox[2] - bbox[0]) > 96 || (bbox[3] - bbox[1]) > 96 {
+        return None;
+    }
+
+    let rx1 = (bbox[0] - 95).max(0);
+    let ry1 = (bbox[1] - 55).max(0);
+    let rx2 = (bbox[2] + 95).min(iw);
+    let ry2 = (bbox[3] + 55).min(ih);
+    let rw = (rx2 - rx1) as usize;
+    let rh = (ry2 - ry1) as usize;
+    if rw < 3 || rh < 3 {
+        return None;
+    }
+
+    let mut vis = vec![false; rw * rh];
+    let mut q = std::collections::VecDeque::new();
+    let sx0 = (bbox[0] - rx1).clamp(0, rw as i32 - 1) as usize;
+    let sy0 = (bbox[1] - ry1).clamp(0, rh as i32 - 1) as usize;
+    let sx1 = (bbox[2] - rx1).clamp(sx0 as i32 + 1, rw as i32) as usize;
+    let sy1 = (bbox[3] - ry1).clamp(sy0 as i32 + 1, rh as i32) as usize;
+    for sy in sy0..sy1 {
+        for sx in sx0..sx1 {
+            let p = img.get_pixel((rx1 + sx as i32) as u32, (ry1 + sy as i32) as u32);
+            if luma_u8(p[0], p[1], p[2]) >= 210 {
+                vis[sy * rw + sx] = true;
+                q.push_back((sx, sy));
+            }
+        }
+    }
+    if q.is_empty() {
+        return None;
+    }
+
+    let mut min_x = rw;
+    let mut max_x = 0usize;
+    let mut min_y = rh;
+    let mut max_y = 0usize;
+    while let Some((x, y)) = q.pop_front() {
+        if x == 0 || y == 0 || x + 1 == rw || y + 1 == rh {
+            return None;
+        }
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+        let nbrs = [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)];
+        for (nx, ny) in nbrs {
+            let ni = ny * rw + nx;
+            if !vis[ni] {
+                let p = img.get_pixel((rx1 + nx as i32) as u32, (ry1 + ny as i32) as u32);
+                if luma_u8(p[0], p[1], p[2]) >= 205 {
+                    vis[ni] = true;
+                    q.push_back((nx, ny));
+                }
+            }
+        }
+    }
+    if min_x >= max_x || min_y >= max_y {
+        return None;
+    }
+
+    let fx1 = (rx1 + min_x as i32 - 2).clamp(0, iw - 2);
+    let fy1 = (ry1 + min_y as i32 - 2).clamp(0, ih - 2);
+    let fx2 = (rx1 + max_x as i32 + 3).clamp(fx1 + 2, iw);
+    let fy2 = (ry1 + max_y as i32 + 3).clamp(fy1 + 2, ih);
+    let fw = fx2 - fx1;
+    let fh = fy2 - fy1;
+    if !(36..=180).contains(&fw) || !(28..=95).contains(&fh) {
+        return None;
+    }
+
+    if !check_straight_wall_cov(img, true, fy1, fx1 + 2, fx2 - 2)
+        || !check_straight_wall_cov(img, true, fy2 - 1, fx1 + 2, fx2 - 2)
+        || !check_straight_wall_cov(img, false, fx1, fy1 + 2, fy2 - 2)
+        || !check_straight_wall_cov(img, false, fx2 - 1, fy1 + 2, fy2 - 2)
+    {
+        return None;
+    }
+
+    let frame = [fx1, fy1, fx2, fy2];
+    verify_closed_bubble_cavity(img, frame).then_some(frame)
 }

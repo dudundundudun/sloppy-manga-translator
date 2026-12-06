@@ -1,4 +1,6 @@
-use crate::detectors::{fuse_detections, RtDetrDetector, YoloBubbleDetector, YoloSegDetector};
+use crate::detectors::{
+    box_iou, fuse_detections, RtDetrDetector, YoloBubbleDetector, YoloSegDetector,
+};
 use crate::filter::{
     classify_filter_reason, is_hallucinated_ocr_text, is_likely_sfx_text, is_punct_only,
     is_pure_sigh_text, sanitize_nar_stutter, should_skip_sfx_block,
@@ -6,7 +8,10 @@ use crate::filter::{
 use crate::nar::{NarError, NarRecognizer};
 use crate::preprocess::crop_with_padding;
 use crate::reading_order::sort_detections_reading_order;
-use crate::tight_ink::{compute_tight_ink_bbox, has_meaningful_ink, verify_closed_bubble_cavity};
+use crate::tight_ink::{
+    compute_tight_ink_bbox, find_enclosing_diagram_box, has_meaningful_ink,
+    verify_closed_bubble_cavity,
+};
 use image::RgbImage;
 use miko_core::{normalize_clean_bbox, TextBlock};
 use miko_ort::{ExecutionProviderKind, OrtError};
@@ -175,13 +180,18 @@ impl RustOcrEngine {
         sort_detections_reading_order(&mut fused, opts.rtl);
 
         let t_ocr = Instant::now();
-        let mut blocks = Vec::new();
+        let existing_bubble_boxes: Vec<[i32; 4]> = fused
+            .iter()
+            .filter(|d| !d.is_free_text)
+            .map(|d| d.bbox)
+            .collect();
+        let mut blocks: Vec<TextBlock> = Vec::new();
         for mut det in fused {
             // Если YOLO26s-seg не нашёл полигон баббла, отбрасываем слабые одиночные срабатывания
             // (убирает галлюцинации по лицам `112.webp #7 "ドる"` с conf=0.41 и т.п.),
             // иначе проверяем наличие реальной замкнутой светлой полости.
             if !det.is_free_text && det.bubble_polygon.is_none() {
-                let can_check_cavity = det.confidence >= 0.40 || det.confirmed_by_two_detectors;
+                let can_check_cavity = det.confidence >= 0.44 || det.confirmed_by_two_detectors;
                 if can_check_cavity && verify_closed_bubble_cavity(img, det.bbox) {
                     det.has_enclosing_frame = true;
                 } else {
@@ -190,6 +200,21 @@ impl RustOcrEngine {
                     }
                     det.is_free_text = true;
                     det.has_enclosing_frame = false;
+                }
+            }
+            if det.is_free_text && det.confidence >= 0.38 {
+                if let Some(frame) = find_enclosing_diagram_box(img, det.bbox) {
+                    let dup_existing = existing_bubble_boxes
+                        .iter()
+                        .any(|&eb| box_iou(eb, frame) >= 0.50)
+                        || blocks.iter().any(|b| box_iou(b.bbox, frame) >= 0.50);
+                    if dup_existing {
+                        continue;
+                    }
+                    det.bbox = frame;
+                    det.text_bbox = None;
+                    det.is_free_text = false;
+                    det.has_enclosing_frame = true;
                 }
             }
             if det.is_free_text {

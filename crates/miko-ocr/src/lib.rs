@@ -26,7 +26,10 @@ pub use preprocess::{
     LetterboxMeta, NarPreprocessOutput,
 };
 pub use reading_order::sort_detections_reading_order;
-pub use tight_ink::{compute_tight_ink_bbox, has_meaningful_ink, verify_closed_bubble_cavity};
+pub use tight_ink::{
+    compute_tight_ink_bbox, find_enclosing_diagram_box, has_meaningful_ink,
+    verify_closed_bubble_cavity,
+};
 
 #[cfg(test)]
 mod tests {
@@ -565,5 +568,58 @@ mod tests {
                 "framed label '{label}' must not be skipped as drawn SFX"
             );
         }
+
+        // Реальные пропорции стр. #151: ячейка 68x47 с цензурным квадратом 31x31 слева + иероглиф справа
+        let mut real_box = RgbImage::from_pixel(140, 110, Rgb([255, 255, 255]));
+        let (rx1, ry1, rx2, ry2) = (30u32, 30u32, 98u32, 77u32);
+        for y in ry1..ry2 {
+            for x in rx1..rx2 {
+                if x <= rx1 + 1 || x >= rx2 - 2 || y <= ry1 + 1 || y >= ry2 - 2 {
+                    real_box.put_pixel(x, y, Rgb([10, 10, 10]));
+                }
+            }
+        }
+        // Чёрный квадрат 31x31 слева
+        for y in (ry1 + 8)..(ry1 + 39) {
+            for x in (rx1 + 5)..(rx1 + 36) {
+                real_box.put_pixel(x, y, Rgb([8, 8, 8]));
+            }
+        }
+        // Штрихи иероглифа справа
+        for y in (ry1 + 10)..(ry1 + 36) {
+            real_box.put_pixel(rx1 + 48, y, Rgb([15, 15, 15]));
+            real_box.put_pixel(rx1 + 56, y, Rgb([15, 15, 15]));
+        }
+        assert!(
+            verify_closed_bubble_cavity(&real_box, [rx1 as i32, ry1 as i32, rx2 as i32, ry2 as i32]),
+            "68x47 diagram cell with 31x31 censor square must pass cavity check"
+        );
+        let found = find_enclosing_diagram_box(
+            &real_box,
+            [(rx1 + 38) as i32, (ry1 + 6) as i32, (rx2 - 4) as i32, (ry2 - 6) as i32],
+        )
+        .expect("right-half kanji sub-box must expand to enclosing 68x47 frame");
+        assert!((found[0] - rx1 as i32).abs() <= 2 && (found[2] - rx2 as i32).abs() <= 2);
+        assert!((found[1] - ry1 as i32).abs() <= 2 && (found[3] - ry2 as i32).abs() <= 2);
+
+        // Имитация лица (`112.webp #7`): плотные волосы сверху и по половине боков, но > 18% светлого периметра протекает наружу
+        let mut leaky_face = RgbImage::from_pixel(150, 170, Rgb([252, 252, 252]));
+        for y in 20..30 {
+            for x in 20..135 {
+                leaky_face.put_pixel(x, y, Rgb([12, 12, 12]));
+            }
+        }
+        for y in 20..95 {
+            for x in 20..24 {
+                leaky_face.put_pixel(x, y, Rgb([12, 12, 12]));
+            }
+            for x in 131..135 {
+                leaky_face.put_pixel(x, y, Rgb([12, 12, 12]));
+            }
+        }
+        assert!(
+            !verify_closed_bubble_cavity(&leaky_face, [20, 20, 135, 158]),
+            "open face cavity leaking >18% of light perimeter must NOT pass"
+        );
     }
 }

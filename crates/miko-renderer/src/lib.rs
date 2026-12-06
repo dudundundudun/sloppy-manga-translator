@@ -1378,4 +1378,98 @@ mod tests {
             lay.lines
         );
     }
+
+    #[test]
+    fn test_spread_aside_auto_rescue_never_panics() {
+        let fonts_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("fonts");
+        let engine = RustRendererEngine::new(fonts_dir);
+
+        // Двойной разворот 1280x904 (как стр. #3): anchor_fs = 14, для Aside pass1_max_fs = 12
+        let img = image::RgbImage::from_pixel(1280, 904, image::Rgb([255, 255, 255]));
+        let mut blocks = vec![TextBlock {
+            id: 1,
+            bbox: [152, 496, 190, 581],
+            bubble_polygon: Some(vec![[152, 496], [190, 496], [190, 581], [152, 581]]),
+            original_text: "は〜…".into(),
+            translated_text: "(I totally forgot what happened that night...)".into(),
+            style_preset: "aside".into(),
+            ..Default::default()
+        }];
+        let opts = RenderOptions {
+            min_font_size: 12,
+            max_font_size: 32,
+            ..Default::default()
+        };
+        let res = engine
+            .render_page(&img, &mut blocks, &opts)
+            .expect("spread aside render_page must not panic");
+        assert_eq!(res.blocks_rendered, 1);
+
+        // Перевёрнутые границы min_font_size > max_font_size также не должны паниковать
+        let mut inverted_blocks = vec![TextBlock {
+            id: 2,
+            bbox: [152, 496, 190, 581],
+            bubble_polygon: Some(vec![[152, 496], [190, 496], [190, 581], [152, 581]]),
+            original_text: "は〜…".into(),
+            translated_text: "(Sigh...)".into(),
+            style_preset: "aside".into(),
+            ..Default::default()
+        }];
+        let inverted_opts = RenderOptions {
+            min_font_size: 20,
+            max_font_size: 12,
+            ..Default::default()
+        };
+        let res_inv = engine
+            .render_page(&img, &mut inverted_blocks, &inverted_opts)
+            .expect("inverted min/max font bounds must not panic");
+        assert_eq!(res_inv.blocks_rendered, 1);
+    }
+
+    #[test]
+    fn test_censor_square_procedural_glyph_preserved_and_rendered() {
+        let fonts_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("fonts");
+        let font_path = fonts_dir.join("cc-wild-words-roman.ttf");
+        if font_path.is_file() {
+            let cache = FontCache::new();
+            let font = cache.load_font(&font_path).expect("load cc-wild-words");
+            assert_eq!(sanitize_text_for_font(&font, "■ro"), "■ro");
+            assert_eq!(sanitize_text_for_font(&font, "█RO"), "■RO");
+        }
+
+        let engine = RustRendererEngine::new(fonts_dir);
+        let img = image::RgbImage::from_pixel(160, 120, image::Rgb([255, 255, 255]));
+        let mut blocks = vec![TextBlock {
+            id: 1,
+            bbox: [20, 20, 120, 90],
+            bubble_polygon: Some(vec![[20, 20], [120, 20], [120, 90], [20, 90]]),
+            original_text: "■郎".into(),
+            translated_text: "■ro".into(),
+            ..Default::default()
+        }];
+        let res = engine
+            .render_page(&img, &mut blocks, &RenderOptions::default())
+            .expect("render censor square");
+        assert_eq!(res.blocks_rendered, 1);
+        // Проверяем, что на белом фоне слева от "RO" действительно нарисовались тёмные пиксели квадрата ■
+        let mut dark_px = 0usize;
+        for y in 30..80 {
+            for x in 30..90 {
+                if res.rendered.get_pixel(x, y)[0] < 80 {
+                    dark_px += 1;
+                }
+            }
+        }
+        assert!(dark_px > 40, "expected dark pixels for ■ro, got {dark_px}");
+    }
 }

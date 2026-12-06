@@ -1016,6 +1016,7 @@ pub fn harmonize_page_roles(
 
     let lo_bound = min_fs.clamp(8, 120);
     let hi_bound = max_fs.clamp(lo_bound, 200);
+    let anchor_clamped = anchor_fs.clamp(lo_bound, hi_bound);
 
     let page_base_fs = if weighted.len() >= 2 {
         weighted.sort_by_key(|&(fs, _)| fs);
@@ -1031,11 +1032,12 @@ pub fn harmonize_page_roles(
             }
         }
         // Жёстко удерживаем единый базовый кегль главы (сдвиг максимум на 1 px вниз на тесной странице, без раздува вверх)
-        ((anchor_fs * 3 + med_fs + 2) / 4).clamp((anchor_fs - 1).max(lo_bound), anchor_fs)
+        ((anchor_clamped * 3 + med_fs + 2) / 4)
+            .clamp((anchor_clamped - 1).max(lo_bound), anchor_clamped)
     } else {
-        anchor_fs
+        anchor_clamped
     }
-    .clamp(min_fs.max(10), max_fs.max(12));
+    .clamp(lo_bound.max(10).min(hi_bound), hi_bound.max(12));
 
     for (idx, it) in items.iter().enumerate() {
         if it.is_fixed {
