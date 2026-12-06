@@ -1299,4 +1299,83 @@ mod tests {
         assert_eq!(res.blocks_rendered, 0);
         assert_eq!(res.rendered.as_raw(), img.as_raw());
     }
+
+    #[test]
+    fn test_taskmaster_never_double_hyphenates_and_splits_on_morpheme() {
+        let parts = hyphenate_word("taskmaster!");
+        assert_eq!(
+            parts.first().map(String::as_str),
+            Some("task"),
+            "expected morpheme split starting with 'task', got {parts:?}"
+        );
+
+        let wrapped = auto_diamond_wrap_lines("SHE WAS A TOTAL TASKMASTER!", 56.0, |s| {
+            (s.chars().count() as f32) * 10.0
+        });
+        let consecutive_hy = wrapped
+            .windows(2)
+            .any(|w| w[0].ends_with('-') && w[1].ends_with('-'));
+        assert!(
+            !consecutive_hy,
+            "TASKMASTER! must never split across 3 lines with two consecutive hyphens: {wrapped:?}"
+        );
+
+        let (bw, bh) = (107usize, 245usize);
+        let mut oval = vec![0u8; bw * bh];
+        let cx = bw as f32 * 0.5;
+        let cy = bh as f32 * 0.5;
+        let rx = bw as f32 * 0.44;
+        let ry = bh as f32 * 0.44;
+        for y in 0..bh {
+            let dy = (y as f32 + 0.5 - cy) / ry;
+            for x in 0..bw {
+                let dx = (x as f32 + 0.5 - cx) / rx;
+                if dx * dx + dy * dy <= 1.0 {
+                    oval[y * bw + x] = 255;
+                }
+            }
+        }
+        let fonts_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("fonts");
+        let font_path = fonts_dir.join("cc-wild-words-roman.ttf");
+        let cache = FontCache::new();
+        let lay = if font_path.is_file() {
+            let font = cache.load_font(&font_path).expect("load cc-wild-words");
+            solve_bubble_layout_anchored(
+                "SHE WAS A TOTAL TASKMASTER!",
+                &oval,
+                bw,
+                bh,
+                12,
+                32,
+                None,
+                Some(17),
+                true,
+                |s, fs, sx| measure_text_width_scaled(&font, fs, sx, s),
+            )
+        } else {
+            solve_bubble_layout_anchored(
+                "SHE WAS A TOTAL TASKMASTER!",
+                &oval,
+                bw,
+                bh,
+                12,
+                32,
+                None,
+                Some(17),
+                true,
+                |s, fs, sx| (s.chars().count() as f32) * fs * 0.58 * sx,
+            )
+        };
+        let hy_cnt = lay.lines.iter().filter(|l| l.ends_with('-')).count();
+        assert!(
+            hy_cnt <= 1,
+            "expected at most 1 hyphenated line in 107x245 bubble, got {:?}",
+            lay.lines
+        );
+    }
 }

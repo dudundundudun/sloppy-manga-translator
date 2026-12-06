@@ -524,4 +524,46 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_diagram_censor_box_and_framed_katakana_name_preserved() {
+        // Прямоугольная ячейка схемы 76x46 с чёрной рамкой, цензурным квадратом 20x20 и штрихами иероглифа
+        let mut box_img = RgbImage::from_pixel(110, 80, Rgb([255, 255, 255]));
+        let (bx1, by1, bx2, by2) = (17u32, 17u32, 93u32, 63u32);
+        for y in by1..by2 {
+            for x in bx1..bx2 {
+                let border = x <= bx1 + 1 || x >= bx2 - 2 || y <= by1 + 1 || y >= by2 - 2;
+                if border {
+                    box_img.put_pixel(x, y, Rgb([12, 12, 12]));
+                }
+            }
+        }
+        // Чёрный квадрат цензуры 20x20 (■) внутри ячейки
+        for y in (by1 + 12)..(by1 + 32) {
+            for x in (bx1 + 14)..(bx1 + 34) {
+                box_img.put_pixel(x, y, Rgb([10, 10, 10]));
+            }
+        }
+        // Несколько штрихов кандзи рядом с квадратом
+        for y in (by1 + 14)..(by1 + 30) {
+            box_img.put_pixel(bx1 + 44, y, Rgb([15, 15, 15]));
+            box_img.put_pixel(bx1 + 52, y, Rgb([15, 15, 15]));
+        }
+        assert!(
+            verify_closed_bubble_cavity(&box_img, [bx1 as i32, by1 as i32, bx2 as i32, by2 as i32]),
+            "closed diagram box with black censor square must pass cavity check"
+        );
+
+        let box_rect = [bx1 as i32, by1 as i32, bx2 as i32, by2 as i32];
+        for label in ["■郎", "ミク"] {
+            assert!(
+                classify_filter_reason(label, false, "dialogue_only", 2, 0.45, true).is_none(),
+                "framed label '{label}' must pass dialogue_only filter"
+            );
+            assert!(
+                !should_skip_sfx_block(label, box_rect, false, true, 0.45),
+                "framed label '{label}' must not be skipped as drawn SFX"
+            );
+        }
+    }
 }

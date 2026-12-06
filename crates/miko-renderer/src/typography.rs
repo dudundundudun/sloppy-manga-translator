@@ -687,6 +687,45 @@ fn split_word_for_wrap(word: &str) -> (Vec<String>, bool) {
                 } else {
                     i + 2
                 }
+            } else if i + 2 < n && !is_vowel(core_chars[i + 2]) {
+                let next_pair = format!(
+                    "{}{}",
+                    core_chars[i + 1].to_ascii_lowercase(),
+                    core_chars[i + 2].to_ascii_lowercase()
+                );
+                if matches!(
+                    next_pair.as_str(),
+                    "bl" | "br"
+                        | "cl"
+                        | "cr"
+                        | "dr"
+                        | "fl"
+                        | "fr"
+                        | "gl"
+                        | "gr"
+                        | "pl"
+                        | "pr"
+                        | "sc"
+                        | "sk"
+                        | "sl"
+                        | "sm"
+                        | "sn"
+                        | "sp"
+                        | "st"
+                        | "sw"
+                        | "tr"
+                        | "tw"
+                        | "ch"
+                        | "sh"
+                        | "th"
+                        | "ph"
+                        | "wh"
+                        | "qu"
+                ) {
+                    i + 1
+                } else {
+                    i + 2
+                }
             } else {
                 i + 1
             };
@@ -1107,14 +1146,15 @@ pub fn auto_diamond_wrap_lines_opts<F: Fn(&str) -> f32>(
                 for i in k..=(n - (k_lines - k)) {
                     for j in (k - 1..i).rev() {
                         let w = span_w[j][i];
-                        if i > j + 1 && w > max_w {
+                        let same_word_span = tokens[j].word_id == tokens[i - 1].word_id;
+                        if i > j + 1 && w > max_w && !same_word_span {
                             continue;
                         }
                         if dp[j][k - 1] >= inf * 0.5 {
                             continue;
                         }
                         let Some(mut typ_pen) =
-                            wrap_transition_penalty(&tokens, j, i, k - 1, k_lines, false)
+                            wrap_transition_penalty(&tokens, j, i, k - 1, k_lines, true)
                         else {
                             continue;
                         };
@@ -1178,22 +1218,22 @@ pub fn auto_diamond_wrap_lines_opts<F: Fn(&str) -> f32>(
         if let Some(lines) = best_lines {
             raw_lines.extend(lines);
         } else {
-            // Аварийная жадная сборка
-            let mut cur_line = String::new();
-            for (idx, tok) in tokens.iter().enumerate() {
-                let cand = if cur_line.is_empty() {
-                    tok.text.clone()
-                } else {
-                    format!("{cur_line} {}", tok.text)
-                };
-                if !cur_line.is_empty() && measure_width(&cand) > max_w {
-                    raw_lines.push(cur_line);
-                    cur_line = tok.text.clone();
-                } else {
-                    cur_line = cand;
+            // Аварийная жадная сборка с сохранением запрета на двойной мягкий перенос слова
+            let mut line_start = 0usize;
+            for idx in 1..=n {
+                if idx == n {
+                    raw_lines.push(join_wrap_tokens(&tokens, line_start, idx));
+                    break;
                 }
-                if idx + 1 == n && !cur_line.is_empty() {
-                    raw_lines.push(cur_line.clone());
+                let would_double_hy = line_start > 0
+                    && tokens[line_start - 1].soft_hyphen_after
+                    && tokens[idx - 1].soft_hyphen_after
+                    && tokens[line_start - 1].word_id == tokens[idx - 1].word_id
+                    && !tokens[idx - 1].is_scream_split;
+                let next_cand = join_wrap_tokens(&tokens, line_start, idx + 1);
+                if !would_double_hy && measure_width(&next_cand) > max_w {
+                    raw_lines.push(join_wrap_tokens(&tokens, line_start, idx));
+                    line_start = idx;
                 }
             }
         }

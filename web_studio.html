@@ -2081,6 +2081,12 @@
       cursor: crosshair !important;
       user-select: none !important;
     }
+    .img-pin-wrap.draw-mode-active {
+      touch-action: none;
+    }
+    .img-pin-wrap.draw-mode-active .bbox-pin {
+      pointer-events: none !important;
+    }
     .manual-draw-rect {
       position: absolute;
       border: 2.5px dashed #34d399;
@@ -14498,8 +14504,10 @@ Style & Localization Guidelines:
 
         selectedPage.dest_path = data.saved_output_path || selectedPage.dest_path;
         selectedPage.is_translated = true;
-        currentBlocks = (data.blocks || []).map(b => ({ ...b }));
-        selectedPage.blocks = currentBlocks;
+        if (Array.isArray(data.blocks)) {
+          currentBlocks = data.blocks.map(b => ({ ...b }));
+          selectedPage.blocks = currentBlocks;
+        }
 
         renderViewer(data.translated_image);
         renderBlocksEditor();
@@ -14568,8 +14576,10 @@ Style & Localization Guidelines:
         }
         selectedPage.dest_path = data.saved_output_path || selectedPage.dest_path;
         selectedPage.is_translated = true;
-        currentBlocks = (data.blocks || []).map(b => ({ ...b }));
-        selectedPage.blocks = currentBlocks;
+        if (Array.isArray(data.blocks)) {
+          currentBlocks = data.blocks.map(b => ({ ...b }));
+          selectedPage.blocks = currentBlocks;
+        }
         renderViewer(data.translated_image);
         renderBlocksEditor();
         highlightBlock(blockId, false);
@@ -15575,8 +15585,10 @@ Style & Localization Guidelines:
 
         selectedPage.dest_path = data.saved_output_path || selectedPage.dest_path;
         selectedPage.is_translated = true;
-        currentBlocks = (data.blocks || []).map(b => ({ ...b }));
-        selectedPage.blocks = currentBlocks;
+        if (Array.isArray(data.blocks)) {
+          currentBlocks = data.blocks.map(b => ({ ...b }));
+          selectedPage.blocks = currentBlocks;
+        }
 
         renderViewer(data.translated_image);
         renderBlocksEditor();

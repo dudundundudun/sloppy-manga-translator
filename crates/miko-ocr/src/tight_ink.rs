@@ -265,10 +265,15 @@ pub fn verify_closed_bubble_cavity(img: &RgbImage, bbox: [i32; 4]) -> bool {
             }
         }
     }
+    let max_dark_pct = if pure_white * 100 >= non_ink * 88 {
+        42
+    } else {
+        30
+    };
     if total_in == 0
         || non_ink * 100 < total_in * 35
         || pure_white * 100 < non_ink * 72
-        || dark_px * 100 > total_in * 30
+        || dark_px * 100 > total_in * max_dark_pct
     {
         return false;
     }

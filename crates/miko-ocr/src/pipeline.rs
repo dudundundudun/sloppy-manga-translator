@@ -181,12 +181,13 @@ impl RustOcrEngine {
             // (убирает галлюцинации по лицам `112.webp #7 "ドる"` с conf=0.41 и т.п.),
             // иначе проверяем наличие реальной замкнутой светлой полости.
             if !det.is_free_text && det.bubble_polygon.is_none() {
-                if det.confidence < 0.56 && !det.confirmed_by_two_detectors {
-                    continue;
-                }
-                if verify_closed_bubble_cavity(img, det.bbox) {
+                let can_check_cavity = det.confidence >= 0.40 || det.confirmed_by_two_detectors;
+                if can_check_cavity && verify_closed_bubble_cavity(img, det.bbox) {
                     det.has_enclosing_frame = true;
                 } else {
+                    if det.confidence < 0.56 && !det.confirmed_by_two_detectors {
+                        continue;
+                    }
                     det.is_free_text = true;
                     det.has_enclosing_frame = false;
                 }
@@ -231,6 +232,7 @@ impl RustOcrEngine {
                 continue;
             }
             if !det.is_free_text
+                && !det.has_enclosing_frame
                 && det.bubble_polygon.is_none()
                 && !det.confirmed_by_two_detectors
                 && det.confidence < 0.65
@@ -252,8 +254,11 @@ impl RustOcrEngine {
             if opts.skip_sighs && det.is_free_text && is_pure_sigh_text(&recognized) {
                 continue;
             }
-            let is_confirmed_bubble =
-                !det.is_free_text && det.has_enclosing_frame && det.confidence >= 0.50;
+            let is_confirmed_bubble = !det.is_free_text
+                && det.has_enclosing_frame
+                && (det.confidence >= 0.42
+                    || det.bubble_polygon.is_some()
+                    || det.confirmed_by_two_detectors);
             if mode_lc == "dialogue_only"
                 && !is_confirmed_bubble
                 && det.bubble_polygon.is_none()
@@ -304,6 +309,66 @@ impl RustOcrEngine {
                 ep: self.nar.ep,
             },
         })
+    }
+
+    /// Прямое распознавание текста внутри выделенной пользователем прямоугольной области (`➕ Обвести`):
+    /// сначала уточняет чернильный бокс и прогоняет NAR-OCR напрямую, затем фоллбэком читает исходный кроп
+    /// и при необходимости прогоняет мягкий полный OCR без фильтрации.
+    pub fn recognize_manual_region(
+        &mut self,
+        img: &RgbImage,
+        bbox: [i32; 4],
+    ) -> Result<String, PipelineError> {
+        let (iw, ih) = (img.width() as i32, img.height() as i32);
+        if iw <= 1 || ih <= 1 {
+            return Ok(String::new());
+        }
+        let x1 = bbox[0].clamp(0, iw - 2);
+        let y1 = bbox[1].clamp(0, ih - 2);
+        let x2 = bbox[2].clamp(x1 + 1, iw);
+        let y2 = bbox[3].clamp(y1 + 1, ih);
+        let clamped = [x1, y1, x2, y2];
+
+        let tight = compute_tight_ink_bbox(img, clamped, None, false);
+        let tight_crop = crop_with_padding(img, tight, 8);
+        let mut txt = recognize_nar_adaptive(&mut self.nar, &tight_crop)?;
+
+        if txt.trim().is_empty() || is_punct_only(&txt) {
+            let direct_crop = crop_with_padding(img, clamped, 8);
+            txt = recognize_nar_adaptive(&mut self.nar, &direct_crop)?;
+        }
+
+        if txt.trim().is_empty() || is_punct_only(&txt) {
+            let crop = image::imageops::crop_imm(
+                img,
+                x1 as u32,
+                y1 as u32,
+                (x2 - x1) as u32,
+                (y2 - y1) as u32,
+            )
+            .to_image();
+            let res = self.process_rgb_image(
+                &crop,
+                &OcrOptions {
+                    detect_free_text: true,
+                    text_filter_mode: "all".to_string(),
+                    min_text_length: 1,
+                    conf_threshold: 0.25,
+                    rtl: true,
+                    skip_sfx: false,
+                    skip_sighs: false,
+                },
+            )?;
+            txt = res
+                .blocks
+                .into_iter()
+                .map(|b| b.original_text)
+                .filter(|s| !s.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+
+        Ok(txt.trim().to_string())
     }
 }
 

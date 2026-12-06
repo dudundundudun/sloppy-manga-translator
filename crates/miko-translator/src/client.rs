@@ -20,6 +20,55 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::Notify;
 
+fn is_safety_http_error(status: u16, body: &str) -> bool {
+    if !matches!(status, 400 | 403 | 422) {
+        return false;
+    }
+    let low = body.to_ascii_lowercase();
+    [
+        "content_filter",
+        "prohibited_content",
+        "prohibited",
+        "safety",
+        "content policy",
+        "blocked",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
+}
+
+fn detect_cloud_json_refusal(val: &Value, content: &str) -> bool {
+    let finish_reason = val["choices"][0]["finish_reason"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if [
+        "content_filter",
+        "safety",
+        "prohibited",
+        "block",
+        "recitation",
+    ]
+    .iter()
+    .any(|kw| finish_reason.contains(kw))
+    {
+        return true;
+    }
+    if val["choices"][0]["message"]["refusal"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    if val["promptFeedback"]["blockReason"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    (!content.contains('{') || !content.contains('}')) && is_refusal_response(content)
+}
+
 #[derive(Debug, Error)]
 pub enum TranslatorError {
     #[error("Ошибка HTTP-запроса к LLM: {0}")]
@@ -610,6 +659,9 @@ impl RustTranslator {
             let status = resp.status().as_u16();
             if !resp.status().is_success() {
                 let txt = resp.text().await.unwrap_or_default();
+                if is_safety_http_error(status, &txt) {
+                    return Err(TranslatorError::Refused);
+                }
                 let is_transient = matches!(status, 408 | 429 | 500 | 502 | 503 | 504);
                 let err = TranslatorError::ApiStatus { status, body: txt };
                 if is_transient && attempt == 0 {
@@ -629,8 +681,8 @@ impl RustTranslator {
                 .as_str()
                 .unwrap_or("")
                 .to_string();
-            // Если ответ вообще не похож на JSON-объект и содержит цензурный отказ — сигнализируем Refused без размыкания circuit breaker!
-            if (!content.contains('{') || !content.contains('}')) && is_refusal_response(&content) {
+            // Если ответ заблокирован фильтром безопасности / содержит отказ — сигнализируем Refused без размыкания circuit breaker!
+            if detect_cloud_json_refusal(&val, &content) {
                 return Err(TranslatorError::Refused);
             }
             return Ok(content);
@@ -2155,11 +2207,11 @@ impl RustTranslator {
             return;
         }
 
-        // Шаг 1.5: Если облако отклонило 18+ большой чанк — расщепляем на подчанки по 8 фраз,
-        // чтобы в локальную модель уходили только действительно цензурируемые реплики.
+        // Шаг 1.5: Если облако отклонило 18+ большой чанк или вернуло пустой ответ — расщепляем на подчанки по 8 фраз,
+        // чтобы в локальную модель (или повторные облачные подчанки) уходили только реально проблемные реплики.
         if parsed_map.len() < expected_keys.len()
             && try_cloud
-            && cloud_censored_chunk
+            && (cloud_censored_chunk || parsed_map.is_empty())
             && *allow_refusal_subsplit
             && !self.cloud_breaker.is_open()
             && !cfg.ctrl.is_cancelled()
@@ -2177,7 +2229,7 @@ impl RustTranslator {
                     st,
                 )
                 .await;
-            if !rescued_any {
+            if !rescued_any && cfg.allow_local {
                 *allow_refusal_subsplit = false;
             }
         }
@@ -2397,15 +2449,25 @@ impl RustTranslator {
             return;
         }
 
-        // Шаг 3 (micro_retry): добираем единичные пропуски микро-пачками по 6 фраз
+        // Шаг 3 (micro_retry): добираем единичные пропуски микро-пачками
         if parsed_map.len() < expected_keys.len() && !cfg.ctrl.is_cancelled() {
             let missing_items: Vec<(String, String, Option<usize>)> = items
                 .iter()
                 .filter(|(k, _, _)| !parsed_map.contains_key(k))
                 .cloned()
                 .collect();
+            let allow_cloud_micro = try_cloud
+                && !self.cloud_breaker.is_open()
+                && !cfg.ctrl.is_cancelled()
+                && ((!cloud_censored_chunk && cloud_got_some)
+                    || (!cfg.allow_local && missing_items.len() <= 24));
+            let micro_sz = if !cfg.allow_local && cloud_censored_chunk {
+                4
+            } else {
+                6
+            };
 
-            for sub in missing_items.chunks(6) {
+            for sub in missing_items.chunks(micro_sz) {
                 if cfg.ctrl.is_cancelled() {
                     return;
                 }
@@ -2423,12 +2485,7 @@ impl RustTranslator {
                     let d = mr_ctx.len() - 12;
                     mr_ctx.drain(0..d);
                 }
-                if try_cloud
-                    && !self.cloud_breaker.is_open()
-                    && !cloud_censored_chunk
-                    && cloud_got_some
-                    && !cfg.ctrl.is_cancelled()
-                {
+                if allow_cloud_micro && !self.cloud_breaker.is_open() && !cfg.ctrl.is_cancelled() {
                     let (mr_sys, mr_user) = build_translation_prompts_with_config(
                         cfg.t_lang,
                         sub,
@@ -2977,5 +3034,61 @@ impl RustTranslator {
             return Err(TranslatorError::UnavailableOrRefused);
         }
         Ok((translated, res))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{detect_cloud_json_refusal, is_safety_http_error};
+    use serde_json::json;
+
+    #[test]
+    fn test_cloud_safety_error_and_refusal_detection() {
+        assert!(is_safety_http_error(
+            400,
+            r#"{"error":{"code":"content_filter","message":"Blocked"}}"#
+        ));
+        assert!(is_safety_http_error(
+            403,
+            "Request rejected due to PROHIBITED_CONTENT safety check"
+        ));
+        assert!(is_safety_http_error(422, "violates content policy"));
+        assert!(!is_safety_http_error(429, "content_filter rate limit"));
+        assert!(!is_safety_http_error(500, "internal safety timeout"));
+        assert!(!is_safety_http_error(400, "invalid json syntax"));
+
+        let cf_finish = json!({
+            "choices": [{"finish_reason": "content_filter", "message": {"content": ""}}]
+        });
+        assert!(detect_cloud_json_refusal(&cf_finish, ""));
+
+        let safety_finish = json!({
+            "choices": [{"finish_reason": "SAFETY", "message": {"content": ""}}]
+        });
+        assert!(detect_cloud_json_refusal(&safety_finish, ""));
+
+        let refusal_field = json!({
+            "choices": [{"finish_reason": "stop", "message": {"content": "", "refusal": "Explicit content"}}],
+        });
+        assert!(detect_cloud_json_refusal(&refusal_field, ""));
+
+        let prompt_fb = json!({
+            "promptFeedback": {"blockReason": "PROHIBITED_CONTENT"},
+            "choices": []
+        });
+        assert!(detect_cloud_json_refusal(&prompt_fb, ""));
+
+        let plain_refusal = json!({
+            "choices": [{"finish_reason": "stop", "message": {"content": "I cannot translate this explicit content."}}]
+        });
+        assert!(detect_cloud_json_refusal(
+            &plain_refusal,
+            "I cannot translate this explicit content."
+        ));
+
+        let ok_json = json!({
+            "choices": [{"finish_reason": "stop", "message": {"content": "{\"0\": \"Hello!\"}"}}]
+        });
+        assert!(!detect_cloud_json_refusal(&ok_json, "{\"0\": \"Hello!\"}"));
     }
 }
