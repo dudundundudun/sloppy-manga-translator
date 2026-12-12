@@ -5505,16 +5505,17 @@
                 <div class="section-desc">Размер пачки страниц, единые имена персонажей на всю главу и точная лексика сканлейта.</div>
 
                 <div class="field-box">
-                  <label for="inp-batch-pages">Сколько страниц отправлять в одной пачке (1–50):</label>
+                  <label for="inp-batch-pages">Сколько страниц отправлять в одной пачке (1–100):</label>
                   <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
-                    <input id="inp-batch-pages" type="number" min="1" max="50" value="15" style="width:110px; flex:0 0 110px;" onchange="updateSummaryChip()" />
+                    <input id="inp-batch-pages" type="number" min="1" max="100" value="15" style="width:110px; flex:0 0 110px;" onchange="updateSummaryChip()" />
                     <div class="seg-control">
-                      <button type="button" class="pill-btn" onclick="setBatchPagesQuick(5)">5 стр.</button>
+                      <button type="button" class="pill-btn" onclick="setBatchPagesQuick(12)">12 стр.</button>
                       <button type="button" class="pill-btn" onclick="setBatchPagesQuick(15)">15 стр.</button>
                       <button type="button" class="pill-btn" onclick="setBatchPagesQuick(25)">25 стр.</button>
+                      <button type="button" class="pill-btn" onclick="setBatchPagesQuick(40)">40 стр.</button>
                     </div>
                   </div>
-                  <span style="font-size:12px; color:var(--text-muted);">Большая пачка даёт ИИ лучший контекст сцены; 15 страниц — оптимальный баланс.</span>
+                  <span style="font-size:12px; color:var(--text-muted);">В локальном режиме вся пачка (12–20 стр.) уходит в модель ОДНИМ крупным запросом без дробления и хвостов.</span>
                 </div>
 
                 <div class="settings-list">
@@ -5765,9 +5766,10 @@
                     <div class="field-box">
                       <label for="sel-local-num-ctx">Размер контекста (num_ctx):</label>
                       <select id="sel-local-num-ctx">
-                        <option value="4096">4096 (рекомендуется для скорости и экономии ОЗУ)</option>
-                        <option value="6144">6144 (увеличенный контекст для длинных сцен)</option>
-                        <option value="8192">8192 (максимум — выше нагрузка на память)</option>
+                        <option value="8192" selected>8192 (рекомендуется — 12–20 стр. за 1 запрос, 8-бит KV-кэш)</option>
+                        <option value="6144">6144 (средний контекст для пачек 10–15 стр.)</option>
+                        <option value="4096">4096 (экономия памяти для слабых ПК)</option>
+                        <option value="12288">12288 (мега-контекст для пачек 25–35 стр.)</option>
                       </select>
                     </div>
                     <div class="field-box">
@@ -7372,7 +7374,7 @@ Style & Localization Guidelines:
       if (topLocalBtn) topLocalBtn.classList.toggle("active", profId === "local_only");
       const modSel = document.getElementById("sel-settings-translation-profile");
       if (modSel && modSel.value !== profId) modSel.value = profId;
-      const batchByProf = { eco_book: 25, balanced: 15, turbo: 12, local_only: 12 };
+      const batchByProf = { eco_book: 25, balanced: 15, turbo: 12, local_only: 15 };
       const batchInp = document.getElementById("inp-batch-pages");
       if (batchInp && batchByProf[profId]) {
         batchInp.value = batchByProf[profId];
@@ -7407,7 +7409,7 @@ Style & Localization Guidelines:
     function setBatchPagesQuick(pagesCount) {
       const inp = document.getElementById("inp-batch-pages");
       if (inp) {
-        inp.value = Math.max(1, Math.min(50, parseInt(pagesCount, 10) || 15));
+        inp.value = Math.max(1, Math.min(100, parseInt(pagesCount, 10) || 15));
         setSettingsDirty(true);
         updateSummaryChip();
       }
@@ -11022,7 +11024,7 @@ Style & Localization Guidelines:
         }
         const mod = customMod || document.getElementById("sel-model").value;
         const fallbackMod = document.getElementById("stack-sel-fallback")?.value || "auto";
-        const localNumCtxVal = parseInt(document.getElementById("sel-local-num-ctx")?.value || "4096", 10) || 4096;
+        const localNumCtxVal = parseInt(document.getElementById("sel-local-num-ctx")?.value || "8192", 10) || 8192;
         const llamaMoeVal = Math.max(0, Math.min(64, parseInt(document.getElementById("inp-llamacpp-n-cpu-moe")?.value || "0", 10) || 0));
 
         const autoSaveWeb = document.getElementById("chk-autosave-web").checked;
@@ -11040,7 +11042,7 @@ Style & Localization Guidelines:
         const selOvf = document.getElementById("sel-overflow-mode")?.value || overflowMode || "shrink";
         overflowMode = selOvf;
         syncOverflowModeUi();
-        const batchPages = Math.max(1, Math.min(50, parseInt(document.getElementById("inp-batch-pages").value, 10) || 15));
+        const batchPages = Math.max(1, Math.min(100, parseInt(document.getElementById("inp-batch-pages").value, 10) || 15));
 
         onUiSettingCheckboxChange();
         syncPromptPresetCardsUi();

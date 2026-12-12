@@ -391,6 +391,44 @@ fn push_live_event_only(state: &AppState, run_id: &str, ev_txt: &str) {
     });
 }
 
+/// Формирует диапазоны страниц для пачек так, чтобы не оставался крошечный «хвост»
+/// на 1–5 страниц (например, 136 стр. при пачке 15 → 8×15 + 16, а не 9×15 + 1).
+pub(crate) fn build_page_batch_ranges(total_len: usize, batch_sz: usize) -> Vec<(usize, usize)> {
+    let sz = batch_sz.max(1);
+    if total_len == 0 {
+        return Vec::new();
+    }
+    if total_len <= sz {
+        return vec![(0, total_len)];
+    }
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    while start < total_len {
+        let end = (start + sz).min(total_len);
+        ranges.push((start, end));
+        start = end;
+    }
+    if ranges.len() >= 2 {
+        let last_len = ranges[ranges.len() - 1].1 - ranges[ranges.len() - 1].0;
+        let merge_threshold = (sz / 3).clamp(2, 6);
+        let balance_threshold = (sz * 2) / 3;
+        if last_len <= merge_threshold {
+            let total_end = ranges.pop().unwrap().1;
+            if let Some(prev) = ranges.last_mut() {
+                prev.1 = total_end;
+            }
+        } else if last_len < balance_threshold {
+            let last_end = ranges.pop().unwrap().1;
+            let prev_start = ranges.pop().unwrap().0;
+            let combined = last_end - prev_start;
+            let mid = prev_start + combined.div_ceil(2);
+            ranges.push((prev_start, mid));
+            ranges.push((mid, last_end));
+        }
+    }
+    ranges
+}
+
 #[derive(Debug, Clone)]
 pub struct BatchFolderOptions {
     pub source_dir: PathBuf,
@@ -574,7 +612,7 @@ pub async fn process_chapter_folder_sync(
     }
     let mut pending_prefetch: Option<PendingCloudPrefetch> = None;
 
-    let batch_sz = (cfg.batch_pages.clamp(1, 50) as usize).max(1);
+    let batch_sz = (cfg.batch_pages.clamp(1, 100) as usize).max(1);
     let use_two_phase = cfg.chapter_prepass;
 
     #[derive(Clone)]
@@ -1060,10 +1098,36 @@ pub async fn process_chapter_folder_sync(
                 }
             });
 
-            if !cloud_only_now
-                && opts.mock_text.is_none()
-                && ((use_phrase_split && analysis.nsfw_explicit_lines > 0)
-                    || preflight_force_local)
+            // После завершения OCR всей главы освобождаем VRAM от ONNX-движка OCR,
+            // чтобы локальная LLM (`llama-server -fit on`) получила на ~0.8–1.5 ГБ больше видеопамяти.
+            let will_use_local_llm = is_local_selected
+                || (!cloud_only_now
+                    && ((use_phrase_split && analysis.nsfw_explicit_lines > 0)
+                        || preflight_force_local));
+            if will_use_local_llm && opts.mock_text.is_none() {
+                if let Ok(mut g) = state.ocr_engine.lock() {
+                    if g.take().is_some() {
+                        tracing::info!(
+                            "Освободили VRAM от OCR-движка после prepass перед локальной LLM"
+                        );
+                    }
+                }
+                if is_local_selected {
+                    if let Ok(mut g) = state.cleaner_engine.lock() {
+                        if g.take().is_some() {
+                            tracing::info!(
+                                "Освободили VRAM от cleaner-движка перед запуском локальной LLM"
+                            );
+                        }
+                    }
+                }
+            }
+
+            if opts.mock_text.is_none()
+                && (is_local_selected
+                    || (!cloud_only_now
+                        && ((use_phrase_split && analysis.nsfw_explicit_lines > 0)
+                            || preflight_force_local)))
                 && state.translator.llamacpp().is_installed()
                 && !state.folder_stop_flag.load(AtomicOrd::SeqCst)
             {
@@ -1083,7 +1147,7 @@ pub async fn process_chapter_folder_sync(
                         .await
                     {
                         let short_w = miko_translator::strip_model_prefix(&warmed_m).1;
-                        let ev_txt = format!("🔥 Локальная 18+ ИИ прогрета в фоне: {short_w}");
+                        let ev_txt = format!("🔥 Локальная ИИ прогрета в фоне: {short_w}");
                         push_live_event_only(&st_warm, &run_id_warm, &ev_txt);
                     }
                 });
@@ -1091,19 +1155,15 @@ pub async fn process_chapter_folder_sync(
         }
     }
 
-    let batches_total = if use_two_phase {
-        prepass_pages_all.len().div_ceil(batch_sz).max(1)
-    } else {
-        total.div_ceil(batch_sz).max(1)
-    };
-
-    let num_batches_iter = if stopped_early {
-        0
+    let batch_ranges: Vec<(usize, usize)> = if stopped_early {
+        Vec::new()
     } else if use_two_phase {
-        prepass_pages_all.chunks(batch_sz).len()
+        build_page_batch_ranges(prepass_pages_all.len(), batch_sz)
     } else {
-        opts.images.chunks(batch_sz).len()
+        build_page_batch_ranges(opts.images.len(), batch_sz)
     };
+    let batches_total = batch_ranges.len().max(1);
+    let num_batches_iter = batch_ranges.len();
 
     let collect_lookahead = |tail: &[PrePage], cap: usize| -> Vec<String> {
         let mut out = Vec::new();
@@ -1164,21 +1224,19 @@ pub async fn process_chapter_folder_sync(
         let mut prepared_pages: Vec<PrePage> = Vec::new();
         let mut batch_lookahead: Vec<String> = Vec::new();
 
+        let (range_start, range_end) = batch_ranges[batch_idx];
         if use_two_phase {
-            let start_p = batch_idx * batch_sz;
-            let end_p = (start_p + batch_sz).min(prepass_pages_all.len());
-            prepared_pages.extend_from_slice(&prepass_pages_all[start_p..end_p]);
+            prepared_pages.extend_from_slice(&prepass_pages_all[range_start..range_end]);
 
             let look_cap = state
                 .config
                 .read()
                 .map(|c| c.lookahead_lines.clamp(0, 8) as usize)
                 .unwrap_or(4);
-            batch_lookahead = collect_lookahead(&prepass_pages_all[end_p..], look_cap);
+            batch_lookahead = collect_lookahead(&prepass_pages_all[range_end..], look_cap);
         } else {
-            let base_idx = batch_idx * batch_sz;
-            let end_img = (base_idx + batch_sz).min(opts.images.len());
-            let batch_slice = &opts.images[base_idx..end_img];
+            let base_idx = range_start;
+            let batch_slice = &opts.images[range_start..range_end];
             let mut dirty_legacy_prepass = false;
 
             for (local_i, img_path) in batch_slice.iter().enumerate() {
@@ -1456,8 +1514,7 @@ pub async fn process_chapter_folder_sync(
                     && !active_model.starts_with("llamacpp::")
                     && !cur_cfg.unsloth_url.trim().is_empty()
                 {
-                    let next_start = (batch_idx + 1) * batch_sz;
-                    let next_end = (next_start + batch_sz).min(prepass_pages_all.len());
+                    let (next_start, next_end) = batch_ranges[batch_idx + 1];
                     let next_look_cap = cur_cfg.lookahead_lines.clamp(0, 8) as usize;
                     let next_lookahead = collect_lookahead(&prepass_pages_all[next_end..], next_look_cap);
                     let merged_canon_pf = if !canon_overrides.is_empty() {
@@ -4600,5 +4657,28 @@ mod tests {
         assert!(is_page_fully_translated_in_manifest(&same_lang, "001.webp", &dest, "en"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_build_page_batch_ranges_merges_and_balances_tails() {
+        // 136 стр. по 15 → 8×15 + 16 = 9 пачек (без хвоста из 1 стр.)
+        let r15 = build_page_batch_ranges(136, 15);
+        assert_eq!(r15.len(), 9);
+        assert_eq!(r15[0], (0, 15));
+        assert_eq!(r15[8], (120, 136));
+
+        // 136 стр. по 12 → 10×12 + 16 = 11 пачек (без хвоста из 4 стр.)
+        let r12 = build_page_batch_ranges(136, 12);
+        assert_eq!(r12.len(), 11);
+        assert_eq!(r12[10], (120, 136));
+
+        // 36 стр. по 15 → 15 + 11 + 10 (балансировка среднего хвоста из 6 стр.)
+        let r36 = build_page_batch_ranges(36, 15);
+        assert_eq!(r36, vec![(0, 15), (15, 26), (26, 36)]);
+
+        // Ровные и малые случаи
+        assert_eq!(build_page_batch_ranges(15, 15), vec![(0, 15)]);
+        assert_eq!(build_page_batch_ranges(3, 15), vec![(0, 3)]);
+        assert_eq!(build_page_batch_ranges(0, 15), Vec::<(usize, usize)>::new());
     }
 }

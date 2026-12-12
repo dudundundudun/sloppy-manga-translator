@@ -1774,7 +1774,7 @@ async fn test_llm_hub_settings_hf_llamacpp_and_model_storage() {
     assert_eq!(h_res.status(), StatusCode::OK);
     let h_val: Value =
         serde_json::from_slice(&to_bytes(h_res.into_body(), 1024 * 1024).await.unwrap()).unwrap();
-    assert_eq!(h_val["local_num_ctx"], 4096);
+    assert_eq!(h_val["local_num_ctx"], 8192);
     assert_eq!(h_val["llamacpp_n_cpu_moe"], 0);
     assert_eq!(h_val["has_hf_token"], false);
     assert_eq!(h_val["masked_hf_token"], "");

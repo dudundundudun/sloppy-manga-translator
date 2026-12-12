@@ -8,8 +8,20 @@ use std::fs::{self, File};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
+
+/// Время простоя (в секундах), после которого фоновый `llama-server` автоматически выгружается из VRAM/ОЗУ.
+pub const LLAMA_IDLE_UNLOAD_SECS: u64 = 600;
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 /// Информация о локальном GGUF-файле (или наборе split-частей) в `models/gguf/`.
 #[derive(Debug, Clone, Serialize)]
@@ -164,11 +176,27 @@ mod win_job {
     }
 }
 
+/// RAII-защитник активного запроса к `llama-server`: не даёт автовыгрузке убить процесс посреди долгой генерации.
+pub struct LlamaRequestGuard {
+    in_flight: Arc<AtomicUsize>,
+    last_activity_ts: Arc<AtomicU64>,
+}
+
+impl Drop for LlamaRequestGuard {
+    fn drop(&mut self) {
+        self.last_activity_ts.store(now_unix_secs(), Ordering::SeqCst);
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Управляет локальными GGUF-моделями и жизненным циклом фонового `llama-server`.
 pub struct LlamaCppManager {
     base_dir: Option<PathBuf>,
-    running: Mutex<Option<RunningLlamaProcess>>,
+    running: Arc<Mutex<Option<RunningLlamaProcess>>>,
     http: reqwest::Client,
+    last_activity_ts: Arc<AtomicU64>,
+    in_flight_requests: Arc<AtomicUsize>,
+    watchdog_spawned: AtomicBool,
 }
 
 impl LlamaCppManager {
@@ -180,9 +208,69 @@ impl LlamaCppManager {
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             base_dir,
-            running: Mutex::new(None),
+            running: Arc::new(Mutex::new(None)),
             http,
+            last_activity_ts: Arc::new(AtomicU64::new(now_unix_secs())),
+            in_flight_requests: Arc::new(AtomicUsize::new(0)),
+            watchdog_spawned: AtomicBool::new(false),
         }
+    }
+
+    /// Фиксирует активность `llama-server`, откладывая таймер автовыгрузки.
+    pub fn touch_activity(&self) {
+        self.last_activity_ts.store(now_unix_secs(), Ordering::SeqCst);
+    }
+
+    /// Возвращает RAII-гарду на время активного HTTP-запроса к `llama-server`.
+    pub fn begin_request_guard(&self) -> LlamaRequestGuard {
+        self.in_flight_requests.fetch_add(1, Ordering::SeqCst);
+        self.touch_activity();
+        LlamaRequestGuard {
+            in_flight: Arc::clone(&self.in_flight_requests),
+            last_activity_ts: Arc::clone(&self.last_activity_ts),
+        }
+    }
+
+    fn ensure_idle_watchdog(&self) {
+        if self.watchdog_spawned.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            self.watchdog_spawned.store(false, Ordering::SeqCst);
+            return;
+        }
+        let running = Arc::clone(&self.running);
+        let in_flight = Arc::clone(&self.in_flight_requests);
+        let last_activity = Arc::clone(&self.last_activity_ts);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.tick().await; // пропускаем мгновенный первый тик
+            loop {
+                interval.tick().await;
+                if in_flight.load(Ordering::SeqCst) > 0 {
+                    continue;
+                }
+                let idle_secs = now_unix_secs().saturating_sub(last_activity.load(Ordering::SeqCst));
+                if idle_secs < LLAMA_IDLE_UNLOAD_SECS {
+                    continue;
+                }
+                let mut guard = running.lock().await;
+                if in_flight.load(Ordering::SeqCst) > 0 {
+                    continue;
+                }
+                let idle_recheck = now_unix_secs().saturating_sub(last_activity.load(Ordering::SeqCst));
+                if idle_recheck >= LLAMA_IDLE_UNLOAD_SECS {
+                    if let Some(proc_info) = guard.take() {
+                        tracing::info!(
+                            "Автовыгрузка llama-server ({}) после {} мин простоя — VRAM и ОЗУ освобождены",
+                            proc_info.rel_model_name,
+                            idle_recheck / 60
+                        );
+                        drop(proc_info);
+                    }
+                }
+            }
+        });
     }
 
     pub fn base_dir(&self) -> Option<&Path> {
@@ -475,6 +563,7 @@ impl LlamaCppManager {
         );
         let eff_ctx = prof.default_num_ctx;
         let eff_moe = recommended_n_cpu_moe(model_ref, total_bytes, n_cpu_moe_override);
+        self.touch_activity();
 
         let mut guard = self.running.lock().await;
         if let Some(ref mut existing) = *guard {
@@ -486,6 +575,8 @@ impl LlamaCppManager {
             {
                 let base_url = format!("http://127.0.0.1:{}", existing.port);
                 if self.ping_health(&base_url).await {
+                    self.touch_activity();
+                    self.ensure_idle_watchdog();
                     return Ok(base_url);
                 }
             }
@@ -505,6 +596,11 @@ impl LlamaCppManager {
             let _ = fs::create_dir_all(&logs);
             logs.join("llama_server.log")
         });
+        let stderr_log_path = self.base_dir.as_ref().map(|b| {
+            let logs = b.join("logs");
+            let _ = fs::create_dir_all(&logs);
+            logs.join("llama_server_stderr.log")
+        });
 
         let threads = std::thread::available_parallelism()
             .map(|n| (n.get() / 2).clamp(4, 8))
@@ -514,8 +610,11 @@ impl LlamaCppManager {
             use_fit_flags: true,
             use_reasoning_flag: true,
             use_moe_cache: prof.is_moe && eff_moe > 0,
+            use_kv_quant: true,
+            use_cache_ram_cap: true,
+            use_log_file: log_path.is_some(),
         };
-        for attempt in 0..4 {
+        for attempt in 0..6 {
             let port = pick_free_local_port()?;
             let mut cmd = Command::new(&bin_path);
             if let Some(bin_dir) = bin_path.parent() {
@@ -529,11 +628,29 @@ impl LlamaCppManager {
                 port,
                 prof.is_moe,
                 eff_moe,
+                if caps.use_log_file {
+                    log_path.as_deref()
+                } else {
+                    None
+                },
                 caps,
             );
             cmd.args(&args);
             cmd.stdin(Stdio::null());
-            if let Some(ref lp) = log_path {
+            if caps.use_log_file {
+                // Основной лог пишется самим llama-server через --log-file (с немедленной записью),
+                // а stderr сохраняем отдельно на случай ранних ошибок аргументов CLI.
+                cmd.stdout(Stdio::null());
+                if let Some(ref ep) = stderr_log_path {
+                    if let Ok(ef) = File::create(ep) {
+                        cmd.stderr(Stdio::from(ef));
+                    } else {
+                        cmd.stderr(Stdio::null());
+                    }
+                } else {
+                    cmd.stderr(Stdio::null());
+                }
+            } else if let Some(ref lp) = log_path {
                 if let Ok(lf) = File::create(lp) {
                     let lf2 = lf.try_clone().ok();
                     cmd.stdout(Stdio::from(lf));
@@ -568,16 +685,48 @@ impl LlamaCppManager {
 
             while started.elapsed() < Duration::from_secs(120) {
                 if let Ok(Some(exit_st)) = child.try_wait() {
-                    let log_tail = log_path
+                    let main_log = log_path
                         .as_deref()
                         .and_then(|p| fs::read_to_string(p).ok())
                         .unwrap_or_default();
+                    let err_log = stderr_log_path
+                        .as_deref()
+                        .and_then(|p| fs::read_to_string(p).ok())
+                        .unwrap_or_default();
+                    let log_tail = if err_log.trim().is_empty() {
+                        main_log
+                    } else if main_log.trim().is_empty() {
+                        err_log
+                    } else {
+                        format!("{main_log}\n{err_log}")
+                    };
                     let low_log = log_tail.to_ascii_lowercase();
                     let is_arg_err = low_log.contains("unknown argument")
                         || low_log.contains("invalid argument")
                         || low_log.contains("unrecognized")
                         || low_log.contains("error while handling argument");
-                    if attempt < 3 && is_arg_err {
+                    if attempt < 5 && is_arg_err {
+                        if caps.use_kv_quant
+                            && (low_log.contains("ctk")
+                                || low_log.contains("ctv")
+                                || low_log.contains("cache-type"))
+                        {
+                            caps.use_kv_quant = false;
+                            retry_with_adjusted_caps = true;
+                            break;
+                        }
+                        if caps.use_cache_ram_cap
+                            && (low_log.contains("cache-ram") || low_log.contains("-cram"))
+                        {
+                            caps.use_cache_ram_cap = false;
+                            retry_with_adjusted_caps = true;
+                            break;
+                        }
+                        if caps.use_log_file && low_log.contains("log-file") {
+                            caps.use_log_file = false;
+                            retry_with_adjusted_caps = true;
+                            break;
+                        }
                         if caps.use_moe_cache && low_log.contains("moe-cache-mib") {
                             caps.use_moe_cache = false;
                             retry_with_adjusted_caps = true;
@@ -637,6 +786,8 @@ impl LlamaCppManager {
                 num_ctx: eff_ctx,
                 n_cpu_moe: eff_moe,
             });
+            self.touch_activity();
+            self.ensure_idle_watchdog();
             return Ok(base_url);
         }
 
@@ -654,6 +805,9 @@ pub(crate) struct LlamaSpawnCapabilities {
     pub use_fit_flags: bool,
     pub use_reasoning_flag: bool,
     pub use_moe_cache: bool,
+    pub use_kv_quant: bool,
+    pub use_cache_ram_cap: bool,
+    pub use_log_file: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -665,16 +819,18 @@ pub(crate) fn build_llama_server_args(
     port: u16,
     is_moe: bool,
     eff_moe: u32,
+    log_file: Option<&Path>,
     caps: LlamaSpawnCapabilities,
 ) -> Vec<std::ffi::OsString> {
     use std::ffi::OsString;
-    let mut args: Vec<OsString> = Vec::with_capacity(28);
+    let mut args: Vec<OsString> = Vec::with_capacity(38);
     args.push(OsString::from("-m"));
     args.push(model_path.as_os_str().to_os_string());
 
     if caps.use_fit_flags {
         // Оставляем -ngl auto + -fit on с запасом 2 ГБ VRAM под Windows и ONNX-движки студии.
-        let fit_ctx = eff_ctx.clamp(1024, 4096);
+        // При KV-квантовании q8_0 контекст до 8192 занимает примерно столько же VRAM, сколько 4096 в f16.
+        let fit_ctx = eff_ctx.clamp(2048, 8192);
         args.extend(
             [
                 "-ngl",
@@ -721,12 +877,30 @@ pub(crate) fn build_llama_server_args(
         .map(OsString::from),
     );
 
+    if caps.use_kv_quant {
+        // 8-битный KV-кэш уменьшает расход VRAM на контекст ~в 2 раза практически без потери качества,
+        // позволяя держать ctx=8192 для больших однозапросных пачек манги.
+        args.extend(["-ctk", "q8_0", "-ctv", "q8_0"].into_iter().map(OsString::from));
+    }
+
+    if caps.use_cache_ram_cap {
+        // Ограничиваем RAM-кэш чекпоинтов до 1 ГБ (вместо дефолтных 8 ГБ), чтобы не душить ОЗУ на 32 ГБ ПК.
+        args.extend(["--cache-ram", "1024"].into_iter().map(OsString::from));
+    }
+
     if caps.use_reasoning_flag {
         args.push(OsString::from("--reasoning"));
         args.push(OsString::from("off"));
     } else {
         args.push(OsString::from("--chat-template-kwargs"));
         args.push(OsString::from(r#"{"enable_thinking":false}"#));
+    }
+
+    if caps.use_log_file {
+        if let Some(lp) = log_file {
+            args.push(OsString::from("--log-file"));
+            args.push(lp.as_os_str().to_os_string());
+        }
     }
 
     args.extend(
@@ -844,18 +1018,23 @@ mod tests {
 
     #[test]
     fn test_build_llama_server_args_uses_fit_auto_and_safe_fallback() {
+        let log_p = Path::new(r"C:\logs\llama_server.log");
         let dense_args: Vec<String> = build_llama_server_args(
             Path::new(r"C:\models\gguf\gemma-4-31b-it-heretic-ara.i1-Q6_K.gguf"),
             25_200_000_000,
-            4096,
+            8192,
             6,
             8123,
             false,
             0,
+            Some(log_p),
             LlamaSpawnCapabilities {
                 use_fit_flags: true,
                 use_reasoning_flag: true,
                 use_moe_cache: false,
+                use_kv_quant: true,
+                use_cache_ram_cap: true,
+                use_log_file: true,
             },
         )
         .into_iter()
@@ -865,6 +1044,11 @@ mod tests {
         assert!(dense_args.windows(2).any(|w| w == ["-ngl", "auto"]));
         assert!(dense_args.windows(2).any(|w| w == ["-fit", "on"]));
         assert!(dense_args.windows(2).any(|w| w == ["-fitt", "2048"]));
+        assert!(dense_args.windows(2).any(|w| w == ["--fit-ctx", "8192"]));
+        assert!(dense_args.windows(2).any(|w| w == ["-ctk", "q8_0"]));
+        assert!(dense_args.windows(2).any(|w| w == ["-ctv", "q8_0"]));
+        assert!(dense_args.windows(2).any(|w| w == ["--cache-ram", "1024"]));
+        assert!(dense_args.windows(2).any(|w| w == ["--log-file", r"C:\logs\llama_server.log"]));
         assert!(dense_args.windows(2).any(|w| w == ["-np", "1"]));
         assert!(dense_args.windows(2).any(|w| w == ["--reasoning", "off"]));
         assert!(!dense_args.windows(2).any(|w| w == ["-ngl", "99"]));
@@ -878,17 +1062,21 @@ mod tests {
             8124,
             true,
             16,
+            None,
             LlamaSpawnCapabilities {
                 use_fit_flags: true,
                 use_reasoning_flag: true,
                 use_moe_cache: true,
+                use_kv_quant: true,
+                use_cache_ram_cap: true,
+                use_log_file: false,
             },
         )
         .into_iter()
         .map(|s| s.to_string_lossy().to_string())
         .collect();
 
-        assert!(moe_args.windows(2).any(|w| w == ["--fit-ctx", "4096"]));
+        assert!(moe_args.windows(2).any(|w| w == ["--fit-ctx", "6144"]));
         assert!(moe_args.windows(2).any(|w| w == ["--n-cpu-moe", "16"]));
         assert!(moe_args.windows(2).any(|w| w == ["--moe-cache-mib", "2048"]));
 
@@ -901,10 +1089,14 @@ mod tests {
             8125,
             false,
             0,
+            None,
             LlamaSpawnCapabilities {
                 use_fit_flags: false,
                 use_reasoning_flag: false,
                 use_moe_cache: false,
+                use_kv_quant: false,
+                use_cache_ram_cap: false,
+                use_log_file: false,
             },
         )
         .into_iter()
@@ -914,6 +1106,7 @@ mod tests {
         assert!(fallback_dense
             .iter()
             .any(|s| s == "--chat-template-kwargs"));
+        assert!(!fallback_dense.iter().any(|s| s == "-ctk"));
     }
 
     #[cfg(windows)]

@@ -636,6 +636,42 @@ fn normalize_trailing_punct_for_en(raw_tail: &str, default_en: &str) -> String {
     }
 }
 
+/// Дополнительная таблица однозначных коротких стонов/вздохов (только полное совпадение строки,
+/// не загрязняет подстроковый поиск `match_canon` и экономит 10–20% вызовов локальной LLM).
+fn lookup_extra_pure_moan_en(core_hira: &str, core_clean_hira: &str) -> Option<&'static str> {
+    for cand in [core_hira, core_clean_hira] {
+        if cand.is_empty() {
+            continue;
+        }
+        let hit = match cand {
+            "あ" | "ああ" | "あぁ" => Some("Ah…"),
+            "ああっ" | "あぁっ" | "あっあっ" => Some("Ahh!"),
+            "ああん" | "あんあん" => Some("Ahn… ahn…"),
+            "ん" => Some("Mmh…"),
+            "んんん" => Some("Mmmh…"),
+            "んあ" | "んぁ" | "んあっ" | "んぁっ" => Some("Nngh…"),
+            "う" | "うう" | "うぅ" => Some("Ugh…"),
+            "うっうっ" | "うぅっ" => Some("Ngh…"),
+            "はっ" | "はぁっ" => Some("Hah!"),
+            "ひゃ" | "ひゃあ" | "ひゃぁ" => Some("Hyaah!"),
+            "ひっ" | "ひぃ" | "ひぃっ" => Some("Eek!"),
+            "くっ" | "くぅ" | "くぅっ" => Some("Ngh…"),
+            "ぐっ" | "ぐぅ" | "ぐぅっ" => Some("Guh…"),
+            "ふぁ" | "ふぁっ" | "ふぁぁ" => Some("Haaah…"),
+            "ふっ" | "ふぅっ" => Some("Heh…"),
+            "むあ" | "むあっ" => Some("Mmuah…"),
+            "ぬっ" | "ぬぅ" => Some("Ngh…"),
+            "めっ" => Some("Mmh…"),
+            "へへっ" | "えへっ" => Some("Hehe!"),
+            _ => None,
+        };
+        if hit.is_some() {
+            return hit;
+        }
+    }
+    None
+}
+
 /// Детерминированный перевод одиночных стонов и вздохов без обращения к LLM (`ふう…` → `Phew…`, `あん…` → `Ahn…`).
 pub fn match_pure_moan_en(db: &CanonDb, src_jp: &str) -> Option<String> {
     let trimmed = src_jp.trim();
@@ -664,13 +700,22 @@ pub fn match_pure_moan_en(db: &CanonDb, src_jp: &str) -> Option<String> {
     if core_raw.is_empty() {
         return None;
     }
+    // Вопросительные короткие реплики (`あ?`, `ん?`, `は?`, `う?`) — это вопросы ("Huh?"/"What?"), а не стоны.
+    let has_question = tail_raw.contains('?') || tail_raw.contains('？');
 
-    // Нормализуем удлинения в конце стона (`あんっ` -> `あん`, `ふぅー` -> `ふぅ`)
+    // Нормализуем катакану -> хирагану и удлинения в конце стона (`あんっ` -> `あん`, `ンッ` -> `ん`)
+    let core_hira = kata_to_hira_str(core_raw);
     let core_clean: String = core_raw
-        .trim_end_matches(['っ', 'ッ', 'ー'])
+        .trim_end_matches(['っ', 'ッ', 'ー', '〜', '~'])
         .chars()
         .collect();
-    let candidates_to_try = [core_raw, core_clean.as_str()];
+    let core_clean_hira = kata_to_hira_str(&core_clean);
+    let candidates_to_try = [
+        core_raw,
+        core_clean.as_str(),
+        core_hira.as_str(),
+        core_clean_hira.as_str(),
+    ];
 
     for entry in &db.entries {
         if entry.category != CanonCategory::Moan || entry.en.is_empty() {
@@ -682,9 +727,12 @@ pub fn match_pure_moan_en(db: &CanonDb, src_jp: &str) -> Option<String> {
                 .any(|cand| !cand.is_empty() && *cand == jp_form.as_str())
         });
         if matched {
+            if has_question && core_clean_hira.chars().count() <= 2 {
+                return None;
+            }
             let primary_en = entry.en.split('/').next().unwrap_or(&entry.en).trim();
             // Сдвоенный вздох `はぁはぁ` -> `Haah… haah`
-            let chosen_en = if matches!(core_clean.as_str(), "はぁはぁ" | "はあはあ" | "ハァハァ")
+            let chosen_en = if matches!(core_clean_hira.as_str(), "はぁはぁ" | "はあはあ")
                 && !entry.en_alts.is_empty()
             {
                 entry.en_alts[0].as_str()
@@ -693,6 +741,15 @@ pub fn match_pure_moan_en(db: &CanonDb, src_jp: &str) -> Option<String> {
             };
             let base_en = chosen_en.trim_end_matches(|c: char| is_trailing_moan_punct(c));
             let tail_en = normalize_trailing_punct_for_en(tail_raw, chosen_en);
+            let prefix = if lead_ellipsis { "…" } else { "" };
+            return Some(format!("{prefix}{base_en}{tail_en}"));
+        }
+    }
+
+    if !has_question {
+        if let Some(extra_en) = lookup_extra_pure_moan_en(&core_hira, &core_clean_hira) {
+            let base_en = extra_en.trim_end_matches(|c: char| is_trailing_moan_punct(c));
+            let tail_en = normalize_trailing_punct_for_en(tail_raw, extra_en);
             let prefix = if lead_ellipsis { "…" } else { "" };
             return Some(format!("{prefix}{base_en}{tail_en}"));
         }

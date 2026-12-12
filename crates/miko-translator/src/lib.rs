@@ -1943,4 +1943,243 @@ mod tests {
         assert!(eng_only.blocks[0].is_deleted);
         assert_eq!(eng_only.untranslated_count, 0);
     }
+
+    #[test]
+    fn test_local_mega_chunk_planner_single_shot_and_balanced_split() {
+        use crate::client::{compute_local_max_tokens, partition_ranges_for_local_budget};
+
+        // 82 типовые фразы (12–15 страниц манги) при ctx=8192 должны уходить ОДНИМ запросом!
+        let typical_82: Vec<(usize, usize)> = vec![(44, 24); 82];
+        let r_82 = partition_ranges_for_local_budget(
+            &typical_82,
+            "llamacpp::gemma-4-31b-it-heretic-ara.i1-Q6_K.gguf",
+            8192,
+        );
+        assert_eq!(r_82, vec![(0, 82)], "82 phrases must fit in 1 local request at ctx=8192");
+
+        // 102 фразы (плотные 15 страниц) при ctx=8192 — тоже ОДНИМ запросом!
+        let dense_102: Vec<(usize, usize)> = vec![(46, 26); 102];
+        let r_102 = partition_ranges_for_local_budget(
+            &dense_102,
+            "llamacpp::gemma-4-31b-it-heretic-ara.i1-Q6_K.gguf",
+            8192,
+        );
+        assert_eq!(r_102, vec![(0, 102)], "102 phrases must fit in 1 local request at ctx=8192");
+
+        // 210 фраз (гигантская пачка) — равномерный сплит без крошечных хвостов
+        let huge_210: Vec<(usize, usize)> = vec![(45, 25); 210];
+        let r_210 = partition_ranges_for_local_budget(
+            &huge_210,
+            "llamacpp::gemma-4-31b-it-heretic-ara.i1-Q6_K.gguf",
+            8192,
+        );
+        assert_eq!(r_210.len(), 3, "expected 3 balanced chunks, got {r_210:?}");
+        for &(s, e) in &r_210 {
+            assert!((e - s) >= 60, "no tiny tail chunk allowed: {r_210:?}");
+        }
+        assert_eq!(r_210.first().unwrap().0, 0);
+        assert_eq!(r_210.last().unwrap().1, 210);
+
+        // Динамический max_tokens масштабируется с ctx
+        let mt_8k = compute_local_max_tokens(8192, "system prompt", "short user");
+        let mt_4k = compute_local_max_tokens(4096, "system prompt", "short user");
+        assert!(mt_8k >= 4000, "expected >=4000 max_tokens at ctx=8192, got {mt_8k}");
+        assert!(mt_4k >= 1500 && mt_4k <= 2600, "got {mt_4k}");
+    }
+
+    #[test]
+    fn test_expanded_pure_moan_table_and_question_safety() {
+        let db = builtin_canon_en();
+        assert_eq!(match_pure_moan_en(db, "あ").as_deref(), Some("Ah…"));
+        assert_eq!(match_pure_moan_en(db, "ああ").as_deref(), Some("Ah…"));
+        assert_eq!(match_pure_moan_en(db, "ああっ").as_deref(), Some("Ahh!"));
+        assert_eq!(match_pure_moan_en(db, "ん").as_deref(), Some("Mmh…"));
+        assert_eq!(match_pure_moan_en(db, "ンッ").as_deref(), Some("Mmh…"));
+        assert_eq!(match_pure_moan_en(db, "う").as_deref(), Some("Ugh…"));
+        assert_eq!(match_pure_moan_en(db, "くっ…").as_deref(), Some("Ngh…"));
+        assert_eq!(match_pure_moan_en(db, "ひゃ").as_deref(), Some("Hyaah!"));
+        // Вопросы не должны перехватываться словарём стонов
+        assert_eq!(match_pure_moan_en(db, "あ?"), None);
+        assert_eq!(match_pure_moan_en(db, "は？"), None);
+        assert_eq!(match_pure_moan_en(db, "ん?"), None);
+        assert_eq!(match_pure_moan_en(db, "え?!"), None);
+    }
+
+    #[test]
+    fn test_compact_bubble_hints_omit_wide_bubbles() {
+        let items = vec![
+            ("0".to_string(), "普通のセリフだよ".to_string(), Some(90)),
+            ("1".to_string(), "狭い吹き出し".to_string(), Some(28)),
+        ];
+        let (_, user) = build_translation_prompts_with_config(
+            "en",
+            &items,
+            &[],
+            &[],
+            &PromptConfig::default(),
+        );
+        assert!(user.contains("1<=28"), "tight bubble must be hinted: {user}");
+        assert!(!user.contains("0<=90"), "wide bubble should not bloat prompt: {user}");
+    }
+
+    #[tokio::test]
+    async fn test_local_mega_batch_sends_65_phrases_in_one_request_and_auto_halves_on_overflow() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let fail_first_large = Arc::new(AtomicBool::new(false));
+        let rc = req_count.clone();
+        let ffl = fail_first_large.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let rc_i = rc.clone();
+                let ffl_i = ffl.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 8192];
+                    let mut expected_total = None;
+                    while let Ok(n) = sock.read(&mut tmp).await {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if expected_total.is_none() {
+                            if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                                let cl = hdr_str
+                                    .lines()
+                                    .find_map(|l| {
+                                        let low = l.to_ascii_lowercase();
+                                        low.strip_prefix("content-length:")
+                                            .and_then(|v| v.trim().parse::<usize>().ok())
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(hdr_end + 4 + cl);
+                            }
+                        }
+                        if let Some(tot) = expected_total {
+                            if buf.len() >= tot {
+                                break;
+                            }
+                        }
+                    }
+                    let req_str = String::from_utf8_lossy(&buf);
+                    if req_str.starts_with("GET /api/tags") {
+                        let body = r#"{"models":[{"name":"gemma4-31b-heretic-ara:Q6_K"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    rc_i.fetch_add(1, Ordering::SeqCst);
+                    let body_part = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let v: serde_json::Value = serde_json::from_str(body_part).unwrap_or_default();
+                    let user_txt = v["messages"][1]["content"].as_str().unwrap_or("");
+                    // Извлекаем JSON-объект ключей из user_txt
+                    let j_start = user_txt.find('{').unwrap_or(0);
+                    let j_end = user_txt.rfind('}').map(|i| i + 1).unwrap_or(user_txt.len());
+                    let map_val: serde_json::Map<String, serde_json::Value> =
+                        serde_json::from_str(&user_txt[j_start..j_end]).unwrap_or_default();
+
+                    if ffl_i.load(Ordering::SeqCst) && map_val.len() > 25 {
+                        let err_body = r#"{"error":"request exceeds context size n_ctx"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            err_body.len(),
+                            err_body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
+                    let mut out_map = serde_json::Map::new();
+                    for k in map_val.keys() {
+                        out_map.insert(k.clone(), serde_json::json!(format!("Line {k}")));
+                    }
+                    let content_json = serde_json::to_string(&out_map).unwrap();
+                    let resp_body = serde_json::json!({
+                        "message": { "role": "assistant", "content": content_json }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tr = RustTranslator::new(Some(format!("http://{addr}")));
+        let blocks_65: Vec<miko_core::TextBlock> = (0..65)
+            .map(|i| miko_core::TextBlock {
+                id: i + 1,
+                bbox: [10, 10, 220, 140],
+                original_text: format!("これはテストの台詞番号{i}です"),
+                ..Default::default()
+            })
+            .collect();
+
+        // 1) Все 65 уникальных фраз уходят в локальную модель ОДНИМ запросом!
+        let res = tr
+            .translate_blocks(
+                TranslateBatchRequest {
+                    blocks: blocks_65,
+                    target_lang: "en".into(),
+                    model: "ollama::gemma4-31b-heretic-ara:Q6_K".into(),
+                    use_cache: false,
+                    qa_linter_mode: QaMode::Off,
+                    local_num_ctx: 8192,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("single mega-batch ok");
+        assert_eq!(res.api_calls, 1, "65 phrases must go in 1 single local request");
+        assert_eq!(res.untranslated_count, 0);
+        assert!(res.blocks.iter().all(|b| b.translated_text.starts_with("Line ")));
+
+        // 2) Автоделение пополам при HTTP 400 context overflow
+        req_count.store(0, Ordering::SeqCst);
+        fail_first_large.store(true, Ordering::SeqCst);
+        let blocks_40: Vec<miko_core::TextBlock> = (0..40)
+            .map(|i| miko_core::TextBlock {
+                id: i + 1,
+                bbox: [10, 10, 220, 140],
+                original_text: format!("長いコンテキスト確認用の台詞{i}だよ"),
+                ..Default::default()
+            })
+            .collect();
+        let res_ovf = tr
+            .translate_blocks(
+                TranslateBatchRequest {
+                    blocks: blocks_40,
+                    target_lang: "en".into(),
+                    model: "ollama::gemma4-31b-heretic-ara:Q6_K".into(),
+                    use_cache: false,
+                    qa_linter_mode: QaMode::Off,
+                    local_num_ctx: 8192,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("auto-halve recovery ok");
+        assert_eq!(res_ovf.untranslated_count, 0);
+        assert_eq!(
+            res_ovf.api_calls, 3,
+            "1 overflowed call + 2 halved calls = 3 total"
+        );
+    }
 }

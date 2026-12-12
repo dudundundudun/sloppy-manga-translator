@@ -653,8 +653,12 @@ pub fn build_translation_prompts_with_config(
     let mut budgets = Vec::new();
     for (k, src, budget) in items {
         map_obj.insert(k.clone(), Value::String(src.clone()));
+        // Передаём ограничение длины только для реально узких/тесных облачков (<= 42 симв.),
+        // чтобы не тратить сотни лишних токенов на обычные широкие бабблы в мега-пачках.
         if let Some(max_c) = budget {
-            budgets.push(format!("\"{k}\": <= {max_c} chars"));
+            if *max_c <= 42 {
+                budgets.push(format!("{k}<={max_c}"));
+            }
         }
     }
 
@@ -663,7 +667,7 @@ pub fn build_translation_prompts_with_config(
         serde_json::to_string_pretty(&Value::Object(map_obj)).unwrap_or_else(|_| "{}".to_string())
     );
     if !budgets.is_empty() {
-        user.push_str(&format!("\nBubble character hints: {}", budgets.join(", ")));
+        user.push_str(&format!("\nTight bubbles (max chars): {}", budgets.join(", ")));
     }
 
     (sys, user)

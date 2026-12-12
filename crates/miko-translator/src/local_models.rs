@@ -322,31 +322,44 @@ pub fn inference_profile_for_model(
         || low.contains("30b-a")
         || low.contains("moe");
 
-    let (renderer, parser, def_ctx, temp, top_p, rep_pen, is_moe, chunk_sz) = match family {
+    let (renderer, parser, def_ctx, temp, top_p, rep_pen, is_moe, base_chunk_sz) = match family {
         ModelFamily::Gemma4 => (
             Some("gemma4"),
             Some("gemma4"),
-            4096,
+            8192,
             0.25,
             0.85,
             1.08,
             has_moe_hint || low.contains("26b"),
-            14,
+            100,
         ),
-        ModelFamily::Qwen3_8 => (None, None, 4096, 0.25, 0.85, 1.05, has_moe_hint, 14),
+        ModelFamily::Qwen3_8 => (None, None, 8192, 0.25, 0.85, 1.05, has_moe_hint, 100),
         ModelFamily::Qwen3_6 | ModelFamily::Qwen3 => {
-            (None, None, 4096, 0.25, 0.85, 1.05, has_moe_hint, 14)
+            (None, None, 8192, 0.25, 0.85, 1.05, has_moe_hint, 96)
         }
-        ModelFamily::HyMt3 => (None, None, 4096, 0.20, 0.85, 1.05, true, 14),
-        ModelFamily::Shisa => (None, None, 4096, 0.20, 0.90, 1.08, false, 16),
-        ModelFamily::Sugoi => (None, None, 2048, 0.20, 0.90, 1.10, false, 10),
-        ModelFamily::Generic => (None, None, 4096, 0.25, 0.88, 1.08, has_moe_hint, 14),
+        ModelFamily::HyMt3 => (None, None, 8192, 0.20, 0.85, 1.05, true, 96),
+        ModelFamily::Shisa => (None, None, 8192, 0.20, 0.90, 1.08, false, 96),
+        ModelFamily::Sugoi => (None, None, 4096, 0.20, 0.90, 1.10, false, 32),
+        ModelFamily::Generic => (None, None, 8192, 0.25, 0.88, 1.08, has_moe_hint, 90),
     };
 
     let eff_ctx = custom_num_ctx
         .filter(|&v| v >= 1024)
         .unwrap_or(def_ctx)
         .clamp(1024, 32768);
+
+    // Масштабируем рекомендованный размер мега-чанка под фактический размер контекста
+    let chunk_sz = if matches!(family, ModelFamily::Sugoi) {
+        if eff_ctx <= 2048 { 16 } else { base_chunk_sz }
+    } else if eff_ctx >= 12288 {
+        base_chunk_sz + 40
+    } else if eff_ctx >= 8192 {
+        base_chunk_sz
+    } else if eff_ctx >= 6144 {
+        (base_chunk_sz * 80 / 100).max(56)
+    } else {
+        (base_chunk_sz * 55 / 100).max(40)
+    };
 
     LocalInferenceProfile {
         family,
@@ -706,7 +719,7 @@ mod tests {
         .expect("modelfile");
         assert!(mf.contains("RENDERER gemma4"));
         assert!(mf.contains("PARSER gemma4"));
-        assert!(mf.contains("PARAMETER num_ctx 4096"));
+        assert!(mf.contains("PARAMETER num_ctx 8192"));
         assert!(mf.contains("PARAMETER repeat_penalty 1.08"));
         assert!(mf.contains("PARAMETER top_p 0.85"));
     }
@@ -760,7 +773,7 @@ mod tests {
             None,
         )
         .expect("shisa modelfile");
-        assert!(mf_shisa.contains("PARAMETER num_ctx 4096"));
+        assert!(mf_shisa.contains("PARAMETER num_ctx 8192"));
         assert!(mf_shisa.contains("PARAMETER repeat_penalty 1.08"));
 
         assert!(build_ollama_modelfile(

@@ -362,7 +362,7 @@ fn default_lookahead_lines() -> u32 {
 }
 
 fn default_local_num_ctx() -> u32 {
-    4096
+    8192
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

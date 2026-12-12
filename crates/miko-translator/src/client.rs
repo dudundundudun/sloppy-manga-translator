@@ -12,13 +12,192 @@ use futures_util::stream::{self, StreamExt};
 use miko_core::{is_text_already_in_target_lang, CanonOverride, GlossaryEntry, StudioDb, TextBlock};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::Notify;
+
+/// Приблизительная оценка числа токенов для текста (консервативно для CJK/каны и латиницы).
+pub(crate) fn estimate_text_tokens(text: &str) -> usize {
+    let mut ascii_chars = 0usize;
+    let mut non_ascii_chars = 0usize;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii_chars += 1;
+        } else {
+            non_ascii_chars += 1;
+        }
+    }
+    let ascii_tok = ascii_chars.div_ceil(3);
+    let non_ascii_tok = ((non_ascii_chars as f32) * 0.95).ceil() as usize;
+    ascii_tok + non_ascii_tok
+}
+
+/// Вычисляет безопасный `max_tokens` / `num_predict` для локальной модели с учётом `eff_ctx` и длины промпта.
+pub(crate) fn compute_local_max_tokens(eff_ctx: u32, sys_prompt: &str, user_prompt: &str) -> u32 {
+    let ctx = eff_ctx.clamp(1024, 32768) as usize;
+    let est_prompt = estimate_text_tokens(sys_prompt) + estimate_text_tokens(user_prompt);
+    let upper = ((ctx * 60) / 100).clamp(1536, 5120);
+    let avail = ctx.saturating_sub(est_prompt + 256);
+    avail.clamp(768, upper) as u32
+}
+
+fn estimate_item_io_tokens(src: &str) -> (usize, usize) {
+    let chars = src.chars().count();
+    let in_tok = ((chars as f32) * 0.90).ceil() as usize + 8;
+    let out_tok = (((chars as f32) * 1.30).ceil().max(10.0)) as usize + 8;
+    (in_tok + out_tok, out_tok)
+}
+
+/// Универсальный разметчик мега-чанков по бюджету токенов локальной модели:
+/// старается отправить всю пачку ОДНИМ запросом, а если не влезает — делит на минимальное число
+/// равномерных чанков без «хвостов» по 1–4 реплики.
+pub(crate) fn partition_ranges_for_local_budget(
+    item_costs: &[(usize, usize)],
+    model_hint: &str,
+    eff_ctx: u32,
+) -> Vec<(usize, usize)> {
+    let n = item_costs.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let eff_ctx_clamped = eff_ctx.clamp(1024, 32768);
+    let prof = inference_profile_for_model(model_hint, Some(eff_ctx_clamped));
+    let base_max_items = prof.recommended_chunk_size.max(16);
+    // Мягкий запас +20%, чтобы не дробить пачку ради нескольких лишних фраз
+    let soft_max_items = (base_max_items * 120 / 100).max(base_max_items + 10);
+
+    let sys_est = 850usize;
+    let usable_ctx = (((eff_ctx_clamped as f32) * 0.80) as usize)
+        .saturating_sub(sys_est)
+        .max(1200);
+    let max_out_cap = (((eff_ctx_clamped as f32) * 0.55).clamp(1536.0, 5120.0)) as usize;
+    let usable_out = (max_out_cap * 88 / 100).max(1024);
+
+    let sum_tot: usize = item_costs.iter().map(|(t, _)| *t).sum();
+    let sum_out: usize = item_costs.iter().map(|(_, o)| *o).sum();
+
+    // Если вся пачка безопасно влезает в 1 локальный запрос — не дробим вообще!
+    if n <= soft_max_items
+        && sum_tot <= (usable_ctx * 108 / 100)
+        && sum_out <= (usable_out * 108 / 100)
+    {
+        return vec![(0, n)];
+    }
+
+    let k_tok = sum_tot.div_ceil(usable_ctx.max(1));
+    let k_out = sum_out.div_ceil(usable_out.max(1));
+    let k_cnt = n.div_ceil(base_max_items.max(1));
+    let k = k_tok.max(k_out).max(k_cnt).max(2).min(n);
+
+    let mut ranges = Vec::with_capacity(k);
+    let mut start = 0usize;
+    let mut rem_tot = sum_tot;
+    let mut rem_out = sum_out;
+
+    for chunk_no in 0..k {
+        let chunks_left = k - chunk_no;
+        if chunks_left == 1 {
+            if start < n {
+                ranges.push((start, n));
+            }
+            break;
+        }
+        let items_left = n - start;
+        let target_tot = rem_tot.div_ceil(chunks_left);
+        let target_out = rem_out.div_ceil(chunks_left);
+        let target_cnt = items_left.div_ceil(chunks_left);
+        // Оставляем хотя бы по 1 фразе на каждый оставшийся чанк
+        let max_end = n - (chunks_left - 1);
+
+        let mut end = start;
+        let mut cur_tot = 0usize;
+        let mut cur_out = 0usize;
+        while end < max_end {
+            let (it_tot, it_out) = item_costs[end];
+            let cur_cnt = end - start;
+            let would_exceed_hard = cur_cnt > 0
+                && (cur_tot + it_tot > usable_ctx
+                    || cur_out + it_out > usable_out
+                    || cur_cnt >= soft_max_items);
+            if would_exceed_hard {
+                break;
+            }
+            let reached_target = cur_cnt > 0
+                && (cur_tot >= target_tot || cur_out >= target_out || cur_cnt >= target_cnt);
+            if reached_target {
+                break;
+            }
+            cur_tot += it_tot;
+            cur_out += it_out;
+            end += 1;
+        }
+        if end == start {
+            cur_tot = item_costs[start].0;
+            cur_out = item_costs[start].1;
+            end = start + 1;
+        }
+        ranges.push((start, end));
+        rem_tot = rem_tot.saturating_sub(cur_tot);
+        rem_out = rem_out.saturating_sub(cur_out);
+        start = end;
+    }
+    ranges
+}
+
+fn plan_local_mega_chunks<'a>(
+    unique_items: &[UniqueBatchItem],
+    idxs: &'a [usize],
+    model_hint: &str,
+    eff_ctx: u32,
+) -> Vec<&'a [usize]> {
+    let costs: Vec<(usize, usize)> = idxs
+        .iter()
+        .map(|&oi| estimate_item_io_tokens(&unique_items[oi].src))
+        .collect();
+    partition_ranges_for_local_budget(&costs, model_hint, eff_ctx)
+        .into_iter()
+        .map(|(s, e)| &idxs[s..e])
+        .collect()
+}
+
+fn plan_local_item_subchunks<'a>(
+    items: &'a [(String, String, Option<usize>)],
+    model_hint: &str,
+    eff_ctx: u32,
+) -> Vec<&'a [(String, String, Option<usize>)]> {
+    let costs: Vec<(usize, usize)> = items
+        .iter()
+        .map(|(_, src, _)| estimate_item_io_tokens(src))
+        .collect();
+    partition_ranges_for_local_budget(&costs, model_hint, eff_ctx)
+        .into_iter()
+        .map(|(s, e)| &items[s..e])
+        .collect()
+}
+
+fn is_local_context_overflow_error(err: &TranslatorError) -> bool {
+    match err {
+        TranslatorError::ApiStatus { status, body } => {
+            if matches!(status, 400 | 413 | 422) {
+                let low = body.to_ascii_lowercase();
+                low.contains("context")
+                    || low.contains("exceed")
+                    || low.contains("token")
+                    || low.contains("too long")
+                    || low.contains("n_ctx")
+                    || low.contains("kv")
+                    || low.contains("length")
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
 
 fn is_safety_http_error(status: u16, body: &str) -> bool {
     if !matches!(status, 400 | 403 | 422) {
@@ -521,7 +700,9 @@ impl RustTranslator {
 
         let http_local = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(240))
+            // Крупные мега-пачки (12–25 страниц за 1 запрос) на тяжёлых локальных 27B–35B моделях
+            // могут генерироваться 4–10 минут — не рвём запрос по короткому таймауту.
+            .timeout(Duration::from_secs(900))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -535,7 +716,7 @@ impl RustTranslator {
             ollama_breaker: EndpointCircuitBreaker::new(3, Duration::from_secs(30)),
             llamacpp_breaker: EndpointCircuitBreaker::new(3, Duration::from_secs(30)),
             censorship_breaker: EndpointCircuitBreaker::new(2, Duration::from_secs(180)),
-            default_local_num_ctx: AtomicU32::new(4096),
+            default_local_num_ctx: AtomicU32::new(8192),
             default_llamacpp_n_cpu_moe: AtomicU32::new(0),
         }
     }
@@ -551,7 +732,7 @@ impl RustTranslator {
     /// Обновляет дефолтные параметры локального контекста и MoE-оффлоада из настроек студии.
     pub fn set_local_runtime_options(&self, num_ctx: u32, n_cpu_moe: u32) {
         let safe_ctx = if num_ctx == 0 {
-            4096
+            8192
         } else {
             num_ctx.clamp(1024, 32768)
         };
@@ -698,6 +879,7 @@ impl RustTranslator {
         num_ctx_override: Option<u32>,
     ) -> Result<String, TranslatorError> {
         let prof = inference_profile_for_model(model, num_ctx_override);
+        let num_predict = compute_local_max_tokens(prof.default_num_ctx, sys_prompt, user_prompt);
         let endpoint = format!("{}/api/chat", self.ollama_base_url);
         let body = json!({
             "model": model,
@@ -709,7 +891,7 @@ impl RustTranslator {
                 "top_p": prof.top_p,
                 "repeat_penalty": prof.repeat_penalty,
                 "num_ctx": prof.default_num_ctx,
-                "num_predict": 2560
+                "num_predict": num_predict
             },
             "messages": [
                 {"role": "system", "content": sys_prompt},
@@ -734,12 +916,14 @@ impl RustTranslator {
         num_ctx: u32,
         n_cpu_moe: u32,
     ) -> Result<String, TranslatorError> {
+        let _req_guard = self.llamacpp.begin_request_guard();
         let base_url = self
             .llamacpp
             .ensure_running(model_ref, num_ctx, n_cpu_moe)
             .await
             .map_err(|body| TranslatorError::ApiStatus { status: 503, body })?;
         let prof = inference_profile_for_model(model_ref, Some(num_ctx));
+        let max_tokens = compute_local_max_tokens(prof.default_num_ctx, sys_prompt, user_prompt);
         let endpoint = format!("{base_url}/v1/chat/completions");
 
         for use_strict_json in [true, false] {
@@ -748,7 +932,7 @@ impl RustTranslator {
                 "temperature": prof.temperature,
                 "top_p": prof.top_p,
                 "repeat_penalty": prof.repeat_penalty,
-                "max_tokens": 2560,
+                "max_tokens": max_tokens,
                 "messages": [
                     {"role": "system", "content": sys_prompt},
                     {"role": "user", "content": user_prompt}
@@ -1088,7 +1272,6 @@ impl RustTranslator {
             .collect();
         let detected_lang = detect_source_language(&all_texts).to_string();
 
-        let eff_num_ctx = Some(self.effective_local_num_ctx(req.local_num_ctx));
         let (req_prefix, req_bare) = strip_model_prefix(&req.model);
         let is_explicit_ollama = matches!(req_prefix, Some("ollama"));
         let is_explicit_llamacpp = matches!(req_prefix, Some("llamacpp"));
@@ -1376,16 +1559,17 @@ impl RustTranslator {
                         );
                     }
                     if !run_ctrl.is_cancelled() {
-                        let loc_chunk_sz = local_target_resolved
+                        let loc_hint = local_target_resolved
                             .as_ref()
                             .and_then(|o| o.as_ref())
-                            .map(|t| {
-                                inference_profile_for_model(&t.active_label(), eff_num_ctx)
-                                    .recommended_chunk_size
-                                    .max(8)
-                            })
-                            .unwrap_or(14);
-                        let loc_chunks: Vec<&[usize]> = local_idxs.chunks(loc_chunk_sz).collect();
+                            .map(|t| t.active_label())
+                            .unwrap_or_else(|| active_model.clone());
+                        let loc_chunks = plan_local_mega_chunks(
+                            &unique_items,
+                            &local_idxs,
+                            &loc_hint,
+                            eff_ctx_u32,
+                        );
                         let mut st = ChunkRunCounters {
                             active_model: &mut active_model,
                             api_calls: &mut api_calls,
@@ -1434,16 +1618,16 @@ impl RustTranslator {
             } else {
                 let bypass_censored_cloud = allow_local
                     && (self.censorship_breaker.is_open() || req.force_local_nsfw_bypass);
-                let chunk_size = if has_cloud && !bypass_censored_cloud {
-                    30usize
-                } else {
-                    inference_profile_for_model(&active_model, eff_num_ctx).recommended_chunk_size
-                };
                 if bypass_censored_cloud {
                     censored_fallback = true;
                 }
                 let all_idxs: Vec<usize> = (0..unique_items.len()).collect();
-                let all_chunks: Vec<&[usize]> = all_idxs.chunks(chunk_size).collect();
+                let all_chunks: Vec<&[usize]> = if has_cloud && !bypass_censored_cloud {
+                    all_idxs.chunks(30).collect()
+                } else {
+                    // В локальном режиме упаковываем максимум фраз в минимальное число запросов (обычно 1 запрос на пачку)
+                    plan_local_mega_chunks(&unique_items, &all_idxs, &active_model, eff_ctx_u32)
+                };
                 let mut st = ChunkRunCounters {
                     active_model: &mut active_model,
                     api_calls: &mut api_calls,
@@ -2306,15 +2490,24 @@ impl RustTranslator {
                         let t_label = target.active_label();
                         let short_t = strip_model_prefix(&t_label).1;
                         let loc_icon = if try_cloud { "🔥 Локально 18+" } else { "🏠 Локально" };
-                        let fb_chunk_size =
-                            inference_profile_for_model(&t_label, Some(cfg.eff_ctx_u32))
-                                .recommended_chunk_size
-                                .max(8);
-                        let fb_total = fb_items.chunks(fb_chunk_size).len();
-                        for (fb_idx, fb_sub) in fb_items.chunks(fb_chunk_size).enumerate() {
+                        let planned_subs =
+                            plan_local_item_subchunks(&fb_items, &t_label, cfg.eff_ctx_u32);
+                        let mut fb_total = planned_subs.len().max(1);
+                        let mut work_queue: VecDeque<(Vec<(String, String, Option<usize>)>, u8)> =
+                            planned_subs
+                                .into_iter()
+                                .map(|s| (s.to_vec(), 0u8))
+                                .collect();
+                        let mut fb_done_idx = 0usize;
+
+                        while let Some((fb_sub, split_depth)) = work_queue.pop_front() {
                             if cfg.ctrl.is_cancelled() {
                                 return;
                             }
+                            if fb_sub.is_empty() {
+                                continue;
+                            }
+                            fb_done_idx += 1;
                             let fb_keys: Vec<String> =
                                 fb_sub.iter().map(|(k, _, _)| k.clone()).collect();
                             let fb_sub_phrases: usize = fb_sub
@@ -2326,18 +2519,24 @@ impl RustTranslator {
                                         .map(|&oi| unique_items[oi].block_indices.len())
                                 })
                                 .sum();
+                            let sub_lbl = if fb_total == 1 {
+                                format!(
+                                    "{loc_icon} · запрос {}/{total_chunks} ({fb_sub_phrases} фраз)",
+                                    chunk_idx + 1,
+                                )
+                            } else {
+                                format!(
+                                    "{loc_icon} · чанк {}/{total_chunks} · часть {fb_done_idx}/{fb_total} ({fb_sub_phrases} фраз)",
+                                    chunk_idx + 1,
+                                )
+                            };
                             emit_chunk_progress(
                                 cfg,
                                 unique_items,
                                 chunk_orig_indices,
                                 &parsed_map,
                                 loc_stage,
-                                format!(
-                                    "{loc_icon} · чанк {}/{total_chunks} · подчанк {}/{} ({fb_sub_phrases} фраз)",
-                                    chunk_idx + 1,
-                                    fb_idx + 1,
-                                    fb_total
-                                ),
+                                sub_lbl,
                                 t_label.clone(),
                                 is_nsfw_flag,
                                 true,
@@ -2345,7 +2544,7 @@ impl RustTranslator {
                             );
                             let (fb_sys, fb_user) = build_translation_prompts_with_config(
                                 cfg.t_lang,
-                                fb_sub,
+                                &fb_sub,
                                 &cfg.req.glossary,
                                 &fb_ctx,
                                 cfg.fb_prompt_cfg,
@@ -2401,9 +2600,7 @@ impl RustTranslator {
                                             &parsed_map,
                                             loc_stage,
                                             format!(
-                                                "{loc_icon} · подчанк {}/{} завершён",
-                                                fb_idx + 1,
-                                                fb_total
+                                                "{loc_icon} · запрос {fb_done_idx}/{fb_total} завершён"
                                             ),
                                             t_label.clone(),
                                             is_nsfw_flag,
@@ -2415,29 +2612,94 @@ impl RustTranslator {
                                                 total_chunks
                                             )),
                                         );
+                                    } else if fb_sub.len() > 16 && split_depth < 2 {
+                                        // Защита для сверхплотных пачек: если гигантский ответ обрезался и JSON не распарсился,
+                                        // аккуратно делим пополам без срабатывания circuit breaker.
+                                        let mid = fb_sub.len() / 2;
+                                        let (left, right) = fb_sub.split_at(mid);
+                                        work_queue.push_front((right.to_vec(), split_depth + 1));
+                                        work_queue.push_front((left.to_vec(), split_depth + 1));
+                                        fb_total += 1;
+                                        tracing::warn!(
+                                            "Локальная модель ({}) вернула пустой/обрезанный JSON на {} фразах — делю запрос пополам",
+                                            t_label,
+                                            fb_sub.len()
+                                        );
+                                        emit_chunk_progress(
+                                            cfg,
+                                            unique_items,
+                                            chunk_orig_indices,
+                                            &parsed_map,
+                                            loc_stage,
+                                            format!(
+                                                "🔀 Ответ обрезался ({} фраз) — делю запрос пополам",
+                                                fb_sub.len()
+                                            ),
+                                            t_label.clone(),
+                                            is_nsfw_flag,
+                                            false,
+                                            Some(format!(
+                                                "🔀 {short_t}: слишком длинный ответ ({} фраз), делю пополам",
+                                                fb_sub.len()
+                                            )),
+                                        );
                                     } else {
                                         self.record_local_target_result(&target, false);
                                     }
                                 }
                                 Err(err) => {
-                                    tracing::warn!(
-                                        "Локальная модель ({}) не ответила: {}",
-                                        t_label,
-                                        err
-                                    );
-                                    self.record_local_target_result(&target, false);
-                                    emit_chunk_progress(
-                                        cfg,
-                                        unique_items,
-                                        chunk_orig_indices,
-                                        &parsed_map,
-                                        loc_stage,
-                                        format!("⚠️ Ошибка {short_t} (подчанк {}/{fb_total})", fb_idx + 1),
-                                        t_label.clone(),
-                                        is_nsfw_flag,
-                                        false,
-                                        Some(format!("⚠️ Локальная модель ({short_t}): {err}")),
-                                    );
+                                    if is_local_context_overflow_error(&err)
+                                        && fb_sub.len() > 16
+                                        && split_depth < 2
+                                    {
+                                        let mid = fb_sub.len() / 2;
+                                        let (left, right) = fb_sub.split_at(mid);
+                                        work_queue.push_front((right.to_vec(), split_depth + 1));
+                                        work_queue.push_front((left.to_vec(), split_depth + 1));
+                                        fb_total += 1;
+                                        tracing::warn!(
+                                            "Локальный запрос ({} фраз) не влез в контекст ({}) — делю пополам",
+                                            fb_sub.len(),
+                                            err
+                                        );
+                                        emit_chunk_progress(
+                                            cfg,
+                                            unique_items,
+                                            chunk_orig_indices,
+                                            &parsed_map,
+                                            loc_stage,
+                                            format!(
+                                                "🔀 Не влезло в контекст ({} фраз) — делю пополам",
+                                                fb_sub.len()
+                                            ),
+                                            t_label.clone(),
+                                            is_nsfw_flag,
+                                            false,
+                                            Some(format!(
+                                                "🔀 {short_t}: превышен контекст на {} фразах, делю пополам",
+                                                fb_sub.len()
+                                            )),
+                                        );
+                                    } else {
+                                        tracing::warn!(
+                                            "Локальная модель ({}) не ответила: {}",
+                                            t_label,
+                                            err
+                                        );
+                                        self.record_local_target_result(&target, false);
+                                        emit_chunk_progress(
+                                            cfg,
+                                            unique_items,
+                                            chunk_orig_indices,
+                                            &parsed_map,
+                                            loc_stage,
+                                            format!("⚠️ Ошибка {short_t} (часть {fb_done_idx}/{fb_total})"),
+                                            t_label.clone(),
+                                            is_nsfw_flag,
+                                            false,
+                                            Some(format!("⚠️ Локальная модель ({short_t}): {err}")),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -2463,6 +2725,9 @@ impl RustTranslator {
                     || (!cfg.allow_local && missing_items.len() <= 24));
             let micro_sz = if !cfg.allow_local && cloud_censored_chunk {
                 4
+            } else if !allow_cloud_micro && cfg.allow_local {
+                // В локальном режиме добираем все пропуски за один запрос, не дробя по 6 фраз
+                24
             } else {
                 6
             };
