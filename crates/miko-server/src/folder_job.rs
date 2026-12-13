@@ -26,6 +26,204 @@ use std::time::{Instant, UNIX_EPOCH};
 
 const MAX_JOB_LOGS: usize = 80;
 
+#[derive(Clone)]
+struct PrePage {
+    global_idx: usize,
+    fname: String,
+    img_path: PathBuf,
+    dest_path: PathBuf,
+    blocks: Vec<TextBlock>,
+    t_page: Instant,
+    from_saved_manifest: bool,
+}
+
+pub(crate) fn local_review_enabled(cfg: &miko_core::AppConfig, model: &str, lang: &str) -> bool {
+    matches!(
+        cfg.pipeline_mode.as_str(),
+        "ultra" | "accuracy" | "hq" | "max" | "high"
+    ) && matches!(cfg.ultra_proofread_mode.as_str(), "full" | "selective")
+        && matches!(strip_model_prefix(model).0, Some("llamacpp" | "ollama"))
+        && matches!(lang, "en" | "ru")
+}
+
+pub(crate) fn review_candidate(block: &TextBlock, full: bool) -> bool {
+    let draft = block.translated_text.trim();
+    let src = block.original_text.trim();
+    !block.is_deleted
+        && !draft.is_empty()
+        && !src.is_empty()
+        && (full
+            || src.chars().count() <= 8
+            || src.chars().count() >= 30
+            || draft.chars().count() > 64
+            || draft.split_whitespace().any(|word| {
+                matches!(
+                    word.trim_matches(|c: char| !c.is_alphabetic())
+                        .to_lowercase()
+                        .as_str(),
+                    "he" | "she" | "her" | "him" | "they" | "он" | "она" | "его" | "её"
+                )
+            }))
+}
+
+pub(crate) fn page_thumbnail(rgb: &image::RgbImage) -> Option<String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let scale = (896.0 / rgb.width() as f64)
+        .min(1152.0 / rgb.height() as f64)
+        .min(1.0);
+    let image = image::imageops::thumbnail(
+        rgb,
+        ((rgb.width() as f64 * scale) as u32).max(1),
+        ((rgb.height() as f64 * scale) as u32).max(1),
+    );
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 82)
+        .encode_image(&image)
+        .ok()?;
+    Some(STANDARD.encode(jpeg))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn review_batch(
+    state: &AppState,
+    run_id: &str,
+    cfg: &miko_core::AppConfig,
+    mut req: TranslateBatchRequest,
+    pages: &[PrePage],
+    slices: &[(usize, usize)],
+    blocks: &mut [TextBlock],
+    translated: &[usize],
+    step_timer: (&AtomicU64, Instant),
+) {
+    let mut visual = cfg.use_image_context && req.model.starts_with("llamacpp::");
+    let mut changed = 0;
+    let mut reviewed = 0;
+    let mut failed = 0;
+    let mut images = 0;
+    let mut skipped = false;
+    let upcoming = std::mem::take(&mut req.lookahead_lines);
+    let ctrl = TranslateRunControl::new(
+        state.folder_stop_flag.clone(),
+        state.folder_stop_notify.clone(),
+    );
+    let abort = state.folder_abort_step.notified();
+    tokio::pin!(abort);
+    abort.as_mut().enable();
+    'pages: for (n, (page, &(start, len))) in pages.iter().zip(slices).enumerate() {
+        if ctrl.is_cancelled() {
+            break;
+        }
+        let mut thumbnail = None;
+        let max_turns = (req.local_num_ctx as usize / 320).clamp(4, 24);
+        for first in (start..start + len).step_by(max_turns) {
+            let end = (first + max_turns).min(start + len);
+            let editable: Vec<_> = (first..end)
+                .map(|i| {
+                    translated.binary_search(&i).is_ok()
+                        && review_candidate(&blocks[i], cfg.ultra_proofread_mode == "full")
+                })
+                .collect();
+            if editable.contains(&true) {
+                step_timer
+                    .0
+                    .store(step_timer.1.elapsed().as_millis() as u64, AtomicOrd::SeqCst);
+                let label = format!(
+                    "Вычитка · стр. {} · {}/{}",
+                    page.global_idx + 1,
+                    n + 1,
+                    pages.len()
+                );
+                push_folder_state(state, |j| {
+                    j.phase = "proofread".into();
+                    j.message = label.clone();
+                    j.current_file = page.fname.clone();
+                    push_live_event_obj(
+                        &mut j.live,
+                        run_id,
+                        "proofread",
+                        &label,
+                        &req.model,
+                        0,
+                        pages.len(),
+                        n,
+                        false,
+                        Some(&label),
+                    );
+                });
+                if visual && thumbnail.is_none() {
+                    let path = page.img_path.clone();
+                    thumbnail = tokio::task::spawn_blocking(move || {
+                        page_thumbnail(&image::open(path).ok()?.into_rgb8())
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                }
+                req.lookahead_lines = blocks[end..]
+                    .iter()
+                    .filter(|b| !b.is_deleted && !b.original_text.trim().is_empty())
+                    .map(|b| &b.original_text)
+                    .chain(upcoming.iter())
+                    .take(cfg.lookahead_lines.min(8) as usize)
+                    .cloned()
+                    .collect();
+                let review = async {
+                    let part = &mut blocks[first..end];
+                    if let Some(jpeg) = thumbnail.as_deref().filter(|_| visual) {
+                        match state
+                            .translator
+                            .proofread_local_page(&req, part, &editable, Some(jpeg))
+                            .await
+                        {
+                            Ok(count) => {
+                                images += 1;
+                                return Ok(count);
+                            }
+                            Err(_) => {
+                                visual = false;
+                                push_folder_state(state, |j| {
+                                    j.logs.push(
+                                    "[Вычитка] Изображение недоступно. Проверьте mmproj. Продолжаю по тексту.".into())
+                                });
+                            }
+                        }
+                    }
+                    state
+                        .translator
+                        .proofread_local_page(&req, part, &editable, None)
+                        .await
+                };
+                tokio::select! {
+                    _ = &mut abort => { skipped = true; break 'pages; }
+                    result = ctrl.await_or_cancel(review) => match result {
+                        Some(Ok(count)) => { reviewed += 1; changed += count; }
+                        Some(Err(_)) => { failed += 1; }
+                        None => break 'pages,
+                    }
+                }
+            }
+            for b in &blocks[first..end] {
+                if !b.is_deleted && !b.translated_text.trim().is_empty() {
+                    req.context_lines
+                        .push(format!("{} => {}", b.original_text, b.translated_text));
+                }
+            }
+            req.context_lines
+                .drain(..req.context_lines.len().saturating_sub(12));
+        }
+    }
+    let suffix = if skipped {
+        " · остановлено пользователем"
+    } else {
+        ""
+    };
+    push_folder_state(state, |j| {
+        j.logs.push(format!(
+        "[Вычитка] Проверено фрагментов: {reviewed}, с изображением: {images}, исправлено реплик: {changed}, ошибок: {failed}{suffix}"
+    ))
+    });
+}
+
 struct TickerStopGuard(Arc<AtomicBool>);
 
 impl Drop for TickerStopGuard {
@@ -509,6 +707,9 @@ pub async fn process_chapter_folder_sync(
         .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("auto"))
         .unwrap_or_else(|| cfg.selected_model.clone());
     let init_cloud_only = cfg.cloud_only_no_local_fallback;
+    state.translator.llamacpp().set_vision_enabled(
+        cfg.use_image_context && local_review_enabled(&cfg, &init_model, &opts.target_lang),
+    );
 
     push_folder_state(&state, |j| {
         j.status = "running".to_string();
@@ -597,34 +798,24 @@ pub async fn process_chapter_folder_sync(
     let mut failed_pages = 0usize;
     let mut stopped_early = false;
     let mut rolling_context: Vec<String> = Vec::new();
-    let mut chapter_phrase_memo: HashMap<String, String> = HashMap::new();
     let mut chapter_brief_str = String::new();
     let mut preflight_force_local = false;
     let mut logged_fallback_warn = false;
 
+    type PrefetchedTurn = ((usize, usize), String, String);
     struct PendingCloudPrefetch {
         model_used: String,
         triggered: Arc<AtomicBool>,
         trigger: Arc<tokio::sync::Notify>,
         abort_untriggered: Arc<AtomicBool>,
         abort_notify: Arc<tokio::sync::Notify>,
-        handle: tokio::task::JoinHandle<Vec<(String, String)>>,
+        handle: tokio::task::JoinHandle<Vec<PrefetchedTurn>>,
     }
     let mut pending_prefetch: Option<PendingCloudPrefetch> = None;
 
     let batch_sz = (cfg.batch_pages.clamp(1, 100) as usize).max(1);
     let use_two_phase = cfg.chapter_prepass;
 
-    #[derive(Clone)]
-    struct PrePage {
-        global_idx: usize,
-        fname: String,
-        img_path: PathBuf,
-        dest_path: PathBuf,
-        blocks: Vec<TextBlock>,
-        t_page: Instant,
-        from_saved_manifest: bool,
-    }
 
     // Вспомогательный шаг OCR одной страницы БЕЗ удержания RgbImage в памяти между фазами
     let ocr_single_page = |idx: usize,
@@ -1014,8 +1205,14 @@ pub async fn process_chapter_folder_sync(
             let _ = save_manifest(&opts.output_dir, &manifest);
 
             chapter_brief_str = analysis.chapter_brief(600);
-            let is_local_selected = cur_cfg.selected_model.starts_with("ollama::")
-                || cur_cfg.selected_model.starts_with("llamacpp::");
+            let selected = state
+                .folder_dynamic_model
+                .read()
+                .ok()
+                .and_then(|v| v.clone())
+                .unwrap_or_else(|| cur_cfg.selected_model.clone());
+            let is_local_selected =
+                matches!(strip_model_prefix(&selected).0, Some("ollama" | "llamacpp"));
             let use_phrase_split = cur_cfg.preflight_nsfw_split
                 && !cur_cfg.cloud_only_no_local_fallback
                 && !is_local_selected;
@@ -1133,7 +1330,7 @@ pub async fn process_chapter_folder_sync(
             {
                 let st_warm = state.clone();
                 let run_id_warm = run_id.clone();
-                let req_m_warm = cur_cfg.selected_model.clone();
+                let req_m_warm = selected;
                 let fb_m_warm = cur_cfg.local_fallback_model_multilang.clone();
                 let n_ctx_warm = cur_cfg.local_num_ctx;
                 let n_moe_warm = cur_cfg.llamacpp_n_cpu_moe;
@@ -1185,6 +1382,7 @@ pub async fn process_chapter_folder_sync(
     };
 
     'batch_loop: for batch_idx in 0..num_batches_iter {
+        let mut prefetched = HashMap::new();
         if let Some(pf) = pending_prefetch.take() {
             if !pf.triggered.load(AtomicOrd::SeqCst) {
                 pf.abort_untriggered.store(true, AtomicOrd::SeqCst);
@@ -1210,10 +1408,10 @@ pub async fn process_chapter_folder_sync(
                             .map(|c| c.selected_model.clone())
                             .unwrap_or_default()
                     });
-                if strip_model_prefix(&cur_model_now).1 == strip_model_prefix(&pf.model_used).1 {
-                    for (orig, tr) in pairs {
+                if cur_model_now == pf.model_used {
+                    for (position, orig, tr) in pairs {
                         if !orig.trim().is_empty() && !tr.trim().is_empty() {
-                            chapter_phrase_memo.entry(orig).or_insert(tr);
+                            prefetched.insert(position, (orig, tr));
                         }
                     }
                 }
@@ -1373,7 +1571,7 @@ pub async fn process_chapter_folder_sync(
             break 'batch_loop;
         }
 
-        // --- ЭТАП 3: Пакетный перевод реплик пачки с `chapter_phrase_memo`, `NameLock`, `Canon` и `lookahead` ---
+        // --- ЭТАП 3: Пакетный перевод реплик пачки с `NameLock`, `Canon` и `lookahead` ---
         let cur_cfg = state
             .config
             .read()
@@ -1407,22 +1605,21 @@ pub async fn process_chapter_folder_sync(
             }
         }
 
-        // Сквозной мемо-словарь повторов главы (`chapter_phrase_memo`): идентичные фразы из разных пачек
-        // остаются 100% одинаковыми даже при `force_retranslate = true`!
-        let mut memo_hits_in_batch = 0usize;
-        if opts.mock_text.is_none() {
-            for b in &mut combined_blocks {
+        // A prefetch result belongs only to its own page and bubble, even when
+        // another speaker says the same thing later in the chapter.
+        let mut prefetch_hits = 0;
+        for (p, &(start, len)) in prepared_pages.iter().zip(&page_slices) {
+            for (i, b) in combined_blocks[start..start + len].iter_mut().enumerate() {
                 if b.is_deleted || !b.translated_text.trim().is_empty() {
                     continue;
                 }
-                let src_key = b.original_text.trim();
-                if !src_key.is_empty() {
-                    if let Some(memo_tr) = chapter_phrase_memo.get(src_key) {
-                        b.translated_text = memo_tr.clone();
+                if let Some((src, tr)) = prefetched.remove(&(p.global_idx, i)) {
+                    if src == b.original_text.trim() {
+                        b.translated_text = tr;
                         if b.romaji_text.trim().is_empty() {
-                            b.romaji_text = kana_to_romaji(src_key);
+                            b.romaji_text = kana_to_romaji(&src);
                         }
-                        memo_hits_in_batch += 1;
+                        prefetch_hits += 1;
                     }
                 }
             }
@@ -1440,7 +1637,7 @@ pub async fn process_chapter_folder_sync(
             .collect();
 
         if !combined_blocks.is_empty()
-            && (!to_translate_indices.is_empty() || memo_hits_in_batch > 0)
+            && (!to_translate_indices.is_empty() || prefetch_hits > 0)
         {
             let b_cnt = to_translate_indices.len();
             let first_pg = prepared_pages
@@ -1523,7 +1720,7 @@ pub async fn process_chapter_folder_sync(
                         None
                     };
                     let canon_ref = merged_canon_pf.as_ref().unwrap_or_else(|| builtin_canon_en());
-                    let mut seen_pf = std::collections::HashSet::<String>::new();
+                    let mut pf_positions = Vec::new();
                     let mut pf_blocks: Vec<TextBlock> = Vec::new();
                     for np in &prepass_pages_all[next_start..next_end] {
                         if opts.skip_existing
@@ -1537,19 +1734,18 @@ pub async fn process_chapter_folder_sync(
                         {
                             continue;
                         }
-                        for b in &np.blocks {
+                        for (i, b) in np.blocks.iter().enumerate() {
                             if b.is_deleted || (!opts.force_retranslate && !b.translated_text.trim().is_empty()) {
                                 continue;
                             }
                             let src = b.original_text.trim();
                             if src.is_empty()
                                 || miko_core::is_text_already_in_target_lang(src, &opts.target_lang)
-                                || chapter_phrase_memo.contains_key(src)
                                 || is_explicit_nsfw_line(canon_ref, src)
-                                || !seen_pf.insert(src.to_string())
                             {
                                 continue;
                             }
+                            pf_positions.push((np.global_idx, i));
                             pf_blocks.push(b.clone());
                         }
                     }
@@ -1658,14 +1854,15 @@ pub async fn process_chapter_folder_sync(
                                 .await
                             {
                                 Ok(res) => {
-                                    let out: Vec<(String, String)> = res
+                                    let out: Vec<_> = res
                                         .blocks
                                         .into_iter()
-                                        .filter_map(|b| {
+                                        .zip(pf_positions)
+                                        .filter_map(|(b, position)| {
                                             let o = b.original_text.trim().to_string();
                                             let t = b.translated_text.trim().to_string();
                                             if !o.is_empty() && !t.is_empty() {
-                                                Some((o, t))
+                                                Some((position, o, t))
                                             } else {
                                                 None
                                             }
@@ -1771,38 +1968,42 @@ pub async fn process_chapter_folder_sync(
                     state.folder_stop_flag.clone(),
                     state.folder_stop_notify.clone(),
                 );
+                let review_enabled = local_review_enabled(&cur_cfg, &active_model, &opts.target_lang);
+                let template = TranslateBatchRequest {
+                    blocks: Vec::new(),
+                    target_lang: opts.target_lang.clone(),
+                    model: active_model.clone(),
+                    fallback_model: cur_cfg.local_fallback_model_multilang.clone(),
+                    cloud_only_no_local_fallback: cloud_only,
+                    cloud_url: cur_cfg.unsloth_url.clone(),
+                    cloud_api_key: cur_cfg.unsloth_api_key.clone(),
+                    glossary: effective_glossary.clone(),
+                    context_lines: rolling_context.clone(),
+                    anti_censorship: cur_cfg.anti_censorship_prompt,
+                    anti_censorship_custom_prompt: cur_cfg.anti_censorship_custom_prompt.clone(),
+                    custom_system_prompt: cur_cfg.custom_system_prompt.clone(),
+                    custom_context_prompt: miko_translator::compose_context_with_series_hint(
+                        &cur_cfg.custom_context_prompt,
+                        Some(&opts.source_dir),
+                    ),
+                    use_cache: !opts.force_retranslate,
+                    adult_canon_en: cur_cfg.adult_canon_en,
+                    chapter_brief: chapter_brief_str.clone(),
+                    lookahead_lines: batch_lookahead,
+                    qa_linter_mode: qa_mode,
+                    canon_overrides: canon_overrides.clone(),
+                    force_local_nsfw_bypass: preflight_force_local,
+                    split_nsfw_phrases_to_local: cur_cfg.preflight_nsfw_split,
+                    bypass_target_lang_skip: false,
+                    local_num_ctx: cur_cfg.local_num_ctx,
+                    llamacpp_n_cpu_moe: cur_cfg.llamacpp_n_cpu_moe,
+                };
+                let request = TranslateBatchRequest {
+                    blocks: req_blocks,
+                    ..template.clone()
+                };
                 let tr_fut = state.translator.translate_blocks_with_control(
-                    TranslateBatchRequest {
-                        blocks: req_blocks,
-                        target_lang: opts.target_lang.clone(),
-                        model: active_model.clone(),
-                        fallback_model: cur_cfg.local_fallback_model_multilang.clone(),
-                        cloud_only_no_local_fallback: cloud_only,
-                        cloud_url: cur_cfg.unsloth_url.clone(),
-                        cloud_api_key: cur_cfg.unsloth_api_key.clone(),
-                        glossary: effective_glossary.clone(),
-                        context_lines: rolling_context.clone(),
-                        anti_censorship: cur_cfg.anti_censorship_prompt,
-                        anti_censorship_custom_prompt: cur_cfg
-                            .anti_censorship_custom_prompt
-                            .clone(),
-                        custom_system_prompt: cur_cfg.custom_system_prompt.clone(),
-                        custom_context_prompt: miko_translator::compose_context_with_series_hint(
-                            &cur_cfg.custom_context_prompt,
-                            Some(&opts.source_dir),
-                        ),
-                        use_cache: !opts.force_retranslate,
-                        adult_canon_en: cur_cfg.adult_canon_en,
-                        chapter_brief: chapter_brief_str.clone(),
-                        lookahead_lines: batch_lookahead,
-                        qa_linter_mode: qa_mode,
-                        canon_overrides: canon_overrides.clone(),
-                        force_local_nsfw_bypass: preflight_force_local,
-                        split_nsfw_phrases_to_local: cur_cfg.preflight_nsfw_split,
-                        bypass_target_lang_skip: false,
-                        local_num_ctx: cur_cfg.local_num_ctx,
-                        llamacpp_n_cpu_moe: cur_cfg.llamacpp_n_cpu_moe,
-                    },
+                    request,
                     Some(&state.db),
                     Some(progress_cb),
                     Some(batch_ctrl),
@@ -1844,47 +2045,63 @@ pub async fn process_chapter_folder_sync(
                                 j.logs.push(pause_log.clone());
                             });
                         } else {
-                        let nsfw_tag = if nsfw_local_used {
-                            " [18+ фоллбэк]"
-                        } else {
-                            ""
-                        };
-                        let miss_tag = if tr_res.untranslated_count > 0 {
-                            format!(" · ⚠️ пропущено фраз: {}", tr_res.untranslated_count)
-                        } else {
-                            String::new()
-                        };
-                        let qa_tag = if opts.target_lang.eq_ignore_ascii_case("en")
-                            && cur_cfg.adult_canon_en
-                            && qa_mode != QaMode::Off
-                        {
-                            format!(
-                                " · QA: исправлено {}, переперевод {}",
-                                tr_res.qa_fixed, tr_res.qa_retried
-                            )
-                        } else {
-                            String::new()
-                        };
-                        let llm_log = format!(
+                            if review_enabled {
+                                let start_review = Instant::now();
+                                review_batch(
+                                    &state,
+                                    &run_id,
+                                    &cur_cfg,
+                                    template,
+                                    &prepared_pages,
+                                    &page_slices,
+                                    &mut combined_blocks,
+                                    &to_translate_indices,
+                                    (&step_started_ms, t_batch),
+                                )
+                                .await;
+                                batch_llm_ms += start_review.elapsed().as_millis();
+                            }
+                            let nsfw_tag = if nsfw_local_used {
+                                " [18+ фоллбэк]"
+                            } else {
+                                ""
+                            };
+                            let miss_tag = if tr_res.untranslated_count > 0 {
+                                format!(" · ⚠️ пропущено фраз: {}", tr_res.untranslated_count)
+                            } else {
+                                String::new()
+                            };
+                            let qa_tag = if opts.target_lang.eq_ignore_ascii_case("en")
+                                && cur_cfg.adult_canon_en
+                                && qa_mode != QaMode::Off
+                            {
+                                format!(
+                                    " · QA: исправлено {}, переперевод {}",
+                                    tr_res.qa_fixed, tr_res.qa_retried
+                                )
+                            } else {
+                                String::new()
+                            };
+                            let llm_log = format!(
                             "[ИИ] Пачка {b_num}/{batches_total}: модель={active_model}, фраз={b_cnt}, кэш={}, запросов={}, время={:.1}с{nsfw_tag}{qa_tag}{miss_tag}",
-                            tr_res.cache_hits + memo_hits_in_batch,
+                            tr_res.cache_hits + prefetch_hits,
                             tr_res.api_calls,
                             batch_llm_ms as f32 / 1000.0,
                         );
-                        let fb_warn_to_log = if !logged_fallback_warn {
-                            if tr_res.fallback_warning.is_some() {
-                                logged_fallback_warn = true;
-                            }
-                            tr_res.fallback_warning.clone()
-                        } else {
-                            None
-                        };
-                        push_folder_state(&state, |j| {
-                            if let Some(ref w) = fb_warn_to_log {
-                                j.logs.push(format!("[Модели] {w}"));
-                            }
-                            j.logs.push(llm_log.clone());
-                        });
+                            let fb_warn_to_log = if !logged_fallback_warn {
+                                if tr_res.fallback_warning.is_some() {
+                                    logged_fallback_warn = true;
+                                }
+                                tr_res.fallback_warning.clone()
+                            } else {
+                                None
+                            };
+                            push_folder_state(&state, |j| {
+                                if let Some(ref w) = fb_warn_to_log {
+                                    j.logs.push(format!("[Модели] {w}"));
+                                }
+                                j.logs.push(llm_log.clone());
+                            });
                         }
                     }
                     Some(Err(err)) => {
@@ -1947,9 +2164,6 @@ pub async fn process_chapter_folder_sync(
                 let o = b.original_text.trim();
                 let t = b.translated_text.trim();
                 if !b.is_deleted && !o.is_empty() && !t.is_empty() {
-                    chapter_phrase_memo
-                        .entry(o.to_string())
-                        .or_insert_with(|| t.to_string());
                     rolling_context.push(format!("{o} => {t}"));
                 }
             }
@@ -2412,6 +2626,7 @@ pub struct TranslateFolderPayload {
     pub anti_censorship_prompt: Option<bool>,
     pub translation_profile: Option<String>,
     pub pipeline_mode: Option<String>,
+    pub use_image_context: Option<bool>,
 }
 
 pub async fn translate_folder(
@@ -2515,6 +2730,7 @@ pub async fn translate_folder(
         || payload.anti_censorship_prompt.is_some()
         || payload.translation_profile.is_some()
         || payload.pipeline_mode.is_some()
+        || payload.use_image_context.is_some()
     {
         let mut wcfg = state.config.write().unwrap_or_else(|e| e.into_inner());
         if let Some(bp) = payload.batch_pages {
@@ -2547,6 +2763,9 @@ pub async fn translate_folder(
             if !v.trim().is_empty() {
                 wcfg.translation_profile = v.trim().to_string();
             }
+        }
+        if let Some(enabled) = payload.use_image_context {
+            wcfg.use_image_context = enabled;
         }
         if let Some(ref v) = payload.pipeline_mode {
             if !v.trim().is_empty() {
@@ -2760,12 +2979,17 @@ pub async fn folder_control(
             }))
             .into_response()
         }
-        "skip_stage" => Json(json!({
-            "status": "ok",
-            "action": act,
-            "message": "В Rust-режиме промежуточные этапы уже оптимизированы"
-        }))
-        .into_response(),
+        "skip_stage" => {
+            let reviewing = state.folder_job.read().is_ok_and(|job| job.phase == "proofread");
+            if reviewing {
+                state.folder_abort_step.notify_waiters();
+            }
+            Json(json!({
+                "status": "ok",
+                "action": act,
+                "message": if reviewing { "Вычитка пачки пропущена" } else { "Этот этап нельзя пропустить" }
+            })).into_response()
+        }
         "toggle_cloud_only" => {
             let new_val = {
                 let mut cfg = state.config.write().unwrap_or_else(|e| e.into_inner());
@@ -4575,6 +4799,37 @@ pub async fn open_web_save_folder(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_only_runs_on_local_translations_in_quality_mode() {
+        let mut cfg = miko_core::AppConfig {
+            pipeline_mode: "ultra".into(),
+            ultra_proofread_mode: "full".into(),
+            ..miko_core::AppConfig::default_with_base(Path::new("."))
+        };
+        assert!(local_review_enabled(&cfg, "llamacpp::test.gguf", "en"));
+        assert!(local_review_enabled(&cfg, "ollama::local", "ru"));
+        assert!(!local_review_enabled(&cfg, "llamacpp::test.gguf", "romaji"));
+        assert!(!local_review_enabled(&cfg, "cloud::test", "en"));
+        cfg.ultra_proofread_mode = "off".into();
+        assert!(!local_review_enabled(&cfg, "llamacpp::test.gguf", "en"));
+        cfg.pipeline_mode = "balanced".into();
+        cfg.ultra_proofread_mode = "selective".into();
+        assert!(!local_review_enabled(&cfg, "llamacpp::test.gguf", "en"));
+    }
+
+    #[test]
+    fn review_skips_deleted_and_empty_drafts() {
+        let mut b = TextBlock {
+            original_text: "はい".into(),
+            ..Default::default()
+        };
+        assert!(!review_candidate(&b, true));
+        b.translated_text = "Yes".into();
+        assert!(review_candidate(&b, false));
+        b.is_deleted = true;
+        assert!(!review_candidate(&b, true));
+    }
 
     #[test]
     fn test_natural_sort_and_output_dir_unwrap() {

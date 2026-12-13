@@ -707,45 +707,85 @@ async fn run_full_rgb_pipeline(
     .map_err(|e| e.to_string())??;
 
     // 2. Перевод батча (async HTTP + SQLite кэш)
+    let model = model_override.unwrap_or_else(|| cfg.selected_model.clone());
+    let review = crate::folder_job::local_review_enabled(&cfg, &model, &target_lang);
+    let visual = review && cfg.use_image_context && model.starts_with("llamacpp::");
+    if model.starts_with("llamacpp::") {
+        state.translator.llamacpp().set_vision_enabled(visual);
+    }
     let glossary = state.db.load_glossary("global").unwrap_or(cfg.glossary);
     let canon_overrides = state.db.load_canon_overrides("en").unwrap_or_default();
     let qa_linter_mode = miko_translator::QaMode::from_str_lossy(&cfg.qa_linter_mode);
-    let tr_res = state
+    let template = TranslateBatchRequest {
+        blocks: Vec::new(),
+        target_lang: target_lang.clone(),
+        model,
+        fallback_model: cfg.local_fallback_model_multilang,
+        cloud_only_no_local_fallback: cfg.cloud_only_no_local_fallback,
+        cloud_url: cfg.unsloth_url,
+        cloud_api_key: cfg.unsloth_api_key,
+        glossary,
+        context_lines: Vec::new(),
+        anti_censorship: anti_censorship_override.unwrap_or(cfg.anti_censorship_prompt),
+        anti_censorship_custom_prompt: cfg.anti_censorship_custom_prompt,
+        custom_system_prompt: cfg.custom_system_prompt,
+        custom_context_prompt: miko_translator::compose_context_with_series_hint(
+            &cfg.custom_context_prompt,
+            src_file_hint.as_deref().and_then(|p| p.parent()),
+        ),
+        use_cache,
+        adult_canon_en: cfg.adult_canon_en,
+        chapter_brief: String::new(),
+        lookahead_lines: Vec::new(),
+        qa_linter_mode,
+        canon_overrides,
+        force_local_nsfw_bypass: false,
+        split_nsfw_phrases_to_local: cfg.preflight_nsfw_split,
+        bypass_target_lang_skip: false,
+        local_num_ctx: cfg.local_num_ctx,
+        llamacpp_n_cpu_moe: cfg.llamacpp_n_cpu_moe,
+    };
+    let mut tr_res = state
         .translator
         .translate_blocks(
             TranslateBatchRequest {
                 blocks: ocr_res.blocks,
-                target_lang: target_lang.clone(),
-                model: model_override.unwrap_or(cfg.selected_model),
-                fallback_model: cfg.local_fallback_model_multilang,
-                cloud_only_no_local_fallback: cfg.cloud_only_no_local_fallback,
-                cloud_url: cfg.unsloth_url,
-                cloud_api_key: cfg.unsloth_api_key,
-                glossary,
-                context_lines: Vec::new(),
-                anti_censorship: anti_censorship_override.unwrap_or(cfg.anti_censorship_prompt),
-                anti_censorship_custom_prompt: cfg.anti_censorship_custom_prompt,
-                custom_system_prompt: cfg.custom_system_prompt,
-                custom_context_prompt: miko_translator::compose_context_with_series_hint(
-                    &cfg.custom_context_prompt,
-                    src_file_hint.as_deref().and_then(|p| p.parent()),
-                ),
-                use_cache,
-                adult_canon_en: cfg.adult_canon_en,
-                chapter_brief: String::new(),
-                lookahead_lines: Vec::new(),
-                qa_linter_mode,
-                canon_overrides,
-                force_local_nsfw_bypass: false,
-                split_nsfw_phrases_to_local: cfg.preflight_nsfw_split,
-                bypass_target_lang_skip: false,
-                local_num_ctx: cfg.local_num_ctx,
-                llamacpp_n_cpu_moe: cfg.llamacpp_n_cpu_moe,
+                ..template.clone()
             },
             Some(&state.db),
         )
         .await
         .map_err(|e| e.to_string())?;
+
+    if review {
+        let full = cfg.ultra_proofread_mode == "full";
+        let jpeg = if visual {
+            crate::folder_job::page_thumbnail(&rgb)
+        } else {
+            None
+        };
+        let max_turns = (template.local_num_ctx as usize / 320).clamp(4, 24);
+        for part in tr_res.blocks.chunks_mut(max_turns) {
+            let editable: Vec<_> = part
+                .iter()
+                .map(|b| crate::folder_job::review_candidate(b, full))
+                .collect();
+            let mut result = state
+                .translator
+                .proofread_local_page(&template, part, &editable, jpeg.as_deref())
+                .await;
+            if result.is_err() && jpeg.is_some() {
+                tracing::warn!("Вычитка по изображению недоступна, повтор по тексту");
+                result = state
+                    .translator
+                    .proofread_local_page(&template, part, &editable, None)
+                    .await;
+            }
+            if result.is_err() {
+                tracing::warn!("Вычитка недоступна, сохраняем исходный перевод");
+            }
+        }
+    }
 
     // 3. Очистка (Neural Seg CUDA + Harmonic SOR) + Рендер (ab_glyph)
     let st_cr = state.clone();

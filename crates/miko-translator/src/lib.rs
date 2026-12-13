@@ -5,6 +5,7 @@ pub mod llamacpp;
 pub mod local_models;
 pub mod names;
 pub mod prompts;
+mod proofread;
 pub mod qa_lint;
 
 pub use canon::{
@@ -194,6 +195,48 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].dst, "Мисаки");
         assert!(export_glossary_to_sakura_text(&merged).contains("美咲->Мисаки # ру"));
+    }
+
+    #[test]
+    fn dialogue_preserves_order_and_escapes_json() {
+        let items: Vec<_> = (0..113)
+            .map(|i| (i.to_string(), format!("line \"{i}\"\n次"), None))
+            .collect();
+        let (_, prompt) = build_translation_prompts("en", &items, &[], &[], false);
+        let body = &prompt[prompt.find('{').unwrap()..];
+        let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+        let mut pos = 0;
+        for (key, src, _) in items {
+            assert_eq!(parsed[&key], src);
+            let at = body.find(&format!("\"{key}\":")).unwrap();
+            assert!(at > pos);
+            pos = at;
+        }
+    }
+
+    #[test]
+    fn cache_separates_occurrences_scenes_and_providers() {
+        let b = miko_core::TextBlock {
+            original_text: "ちょっと".into(),
+            ..Default::default()
+        };
+        let mut req = TranslateBatchRequest {
+            blocks: vec![b.clone(), b],
+            ..Default::default()
+        };
+        let keys = |r: &TranslateBatchRequest| r.dialogue_cache_keys(&r.prompt_config());
+        let original = keys(&req);
+        assert_ne!(original[0], original[1]);
+        req.blocks[0].translated_text = "Hey!".into();
+        assert_eq!(original, keys(&req));
+        req.blocks[1].original_text = "待って".into();
+        assert_ne!(original[0], keys(&req)[0]);
+        let scene = keys(&req);
+        req.model = "llamacpp::other.gguf".into();
+        assert_ne!(scene, keys(&req));
+        let local = keys(&req);
+        req.context_lines.push("Another speaker".into());
+        assert_ne!(local, keys(&req));
     }
 
     #[test]
@@ -400,7 +443,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_intra_batch_dedup_and_micro_retry_eliminates_empty_bubbles() {
+    async fn test_repeated_turns_keep_distinct_translations_and_retry_missing_key() {
         use std::sync::{Arc, Mutex};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -417,11 +460,11 @@ mod tests {
                     let n = sock.read(&mut buf).await.unwrap_or(0);
                     let raw_req = String::from_utf8_lossy(&buf[..n]).to_string();
                     reqs_clone.lock().unwrap().push(raw_req);
-                    // Первый запрос: намеренно опускает ключ "2", второй (micro_retry): допереводит "2"
+                    // Первый запрос: намеренно опускает ключ "4", второй допереводит его
                     let body = if call_idx == 0 {
-                        r#"{"choices":[{"message":{"content":"{\"0\":\"Wait, really?\",\"1\":\"Then, from this moment on.\"}"}}]}"#
+                        r#"{"choices":[{"message":{"content":"{\"0\":\"Wait, really?\",\"1\":\"Really?\",\"2\":\"Then, from this moment on.\",\"3\":\"What?\",\"5\":\"Seriously?\"}"}}]}"#
                     } else {
-                        r#"{"choices":[{"message":{"content":"{\"2\":\"I.\"}"}}]}"#
+                        r#"{"choices":[{"message":{"content":"{\"4\":\"I.\"}"}}]}"#
                     };
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -461,7 +504,7 @@ mod tests {
         let res = tr
             .translate_blocks(req, Some(&db))
             .await
-            .expect("dedup + retry ok");
+            .expect("dialogue + retry ok");
         assert_eq!(res.api_calls, 2);
         assert_eq!(res.untranslated_count, 0);
         for b in &res.blocks {
@@ -472,16 +515,15 @@ mod tests {
             );
         }
         assert_eq!(res.blocks[0].translated_text, "Wait, really?");
-        assert_eq!(res.blocks[1].translated_text, "Wait, really?");
-        assert_eq!(res.blocks[3].translated_text, "Wait, really?");
-        assert_eq!(res.blocks[5].translated_text, "Wait, really?");
+        assert_eq!(res.blocks[1].translated_text, "Really?");
+        assert_eq!(res.blocks[3].translated_text, "What?");
+        assert_eq!(res.blocks[5].translated_text, "Seriously?");
         assert_eq!(res.blocks[2].translated_text, "Then, from this moment on…");
         assert_eq!(res.blocks[4].translated_text, "I…");
 
         let captured = reqs.lock().unwrap();
         assert_eq!(captured.len(), 2);
-        // Первый запрос должен содержать только 3 уникальных ключа ("0","1","2"), а не 6!
-        assert!(!captured[0].contains("\\\"3\\\""));
+        assert!(captured[0].contains("\\\"5\\\""));
     }
 
     #[tokio::test]
@@ -1786,7 +1828,7 @@ mod tests {
             qa_linter_mode: QaMode::Off,
             ..Default::default()
         };
-        let prompt_cfg = req.prompt_config();
+        let ckey = req.dialogue_cache_keys(&req.prompt_config())[0].clone();
         let t_start = std::time::Instant::now();
         let res = tr
             .translate_blocks_with_control(
@@ -1806,13 +1848,6 @@ mod tests {
         );
         // Chunk 1 lines must already be cached eagerly in SQLite
         assert_eq!(res.blocks[0].translated_text, "Line 00");
-        let ckey = compute_translation_cache_key_with_prompts(
-            "セリフ_00",
-            "en",
-            "deepseek-v4-flash",
-            &[],
-            &prompt_cfg,
-        );
         assert_eq!(
             db.get_cached_translation(&ckey).expect("db").as_deref(),
             Some("Line 00")
@@ -1984,7 +2019,7 @@ mod tests {
         let mt_8k = compute_local_max_tokens(8192, "system prompt", "short user");
         let mt_4k = compute_local_max_tokens(4096, "system prompt", "short user");
         assert!(mt_8k >= 4000, "expected >=4000 max_tokens at ctx=8192, got {mt_8k}");
-        assert!(mt_4k >= 1500 && mt_4k <= 2600, "got {mt_4k}");
+        assert!((1500..=2600).contains(&mt_4k), "got {mt_4k}");
     }
 
     #[test]

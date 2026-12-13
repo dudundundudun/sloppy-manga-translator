@@ -4494,7 +4494,7 @@
         <span class="topbar-sep" aria-hidden="true"></span>
         <div class="pipeline-mode-group" title="Режим обработки страниц: Стандарт (быстро и чисто) или Максимум (тройной детектор + 2-Pass AI)">
           <button type="button" class="pmode-btn active" id="pmode-top-balanced" data-pmode="balanced" onclick="setPipelineMode('balanced', true)" title="Стандарт: быстрый детектор RT-DETR-v2 + YOLOv8m и чистка за 1 проход">Стандарт</button>
-          <button type="button" class="pmode-btn" id="pmode-top-ultra" data-pmode="ultra" onclick="setPipelineMode('ultra', true)" title="Максимум (HQ): усиленный детектор, VLM и двойная проверка перевода">Максимум</button>
+          <button type="button" class="pmode-btn" id="pmode-top-ultra" data-pmode="ultra" onclick="setPipelineMode('ultra', true)" title="Локальная вычитка после перевода. Настраивается в разделе качества">Максимум</button>
         </div>
       </div>
 
@@ -4655,7 +4655,7 @@
             <span class="lm-inline-sse" id="lm-inline-sse" style="display:none;"></span>
           </div>
           <div class="lm-stall-banner" id="lm-stall-banner">
-            ⚠️ Запрос долго без новых токенов — можно прервать запрос (спася готовые реплики) или на лету сменить модель.
+            ⚠️ Ответ задерживается. Можно подождать или прервать запрос. Готовые реплики сохранены.
           </div>
           <div class="lm-stall-banner" id="lm-rate-limit-banner" style="display:none; background:rgba(251,191,36,0.12); border-color:rgba(251,191,36,0.38); color:#fde68a;"></div>
           <div class="lm-drawer-body" id="lm-drawer-body">
@@ -5570,6 +5570,21 @@
                       <label for="inp-lookahead-lines">Забегание вперёд между страницами (0–8 реплик):</label>
                       <input id="inp-lookahead-lines" type="number" min="0" max="8" value="4" onchange="setSettingsDirty(true)" />
                     </div>
+                    <div class="field-box">
+                      <label for="sel-ultra-proofread-mode">Вычитка в режиме «Максимум»</label>
+                      <select id="sel-ultra-proofread-mode" onchange="setSettingsDirty(true)">
+                        <option value="off">Выключена</option>
+                        <option value="selective" selected>Короткие, длинные и неоднозначные реплики</option>
+                        <option value="full">Все новые реплики</option>
+                      </select>
+                    </div>
+                    <label class="toggle-row">
+                      <span class="toggle-row-text">
+                        <span class="toggle-row-title">Учитывать рисунок при вычитке</span>
+                        <span class="toggle-row-sub">Для Gemma 4 31B в llama.cpp нужен mmproj. Без него вычитка идёт по тексту. Работает в режиме «Локальный ПК».</span>
+                      </span>
+                      <input id="chk-use-image-context" type="checkbox" onchange="onUseImageContextToggle(this.checked); setSettingsDirty(true)" />
+                    </label>
                   </div>
                 </details>
 
@@ -7060,7 +7075,7 @@ Style & Localization Guidelines:
         ultra: {
           badge: "💎 Максимум (HQ)",
           color: "#e9d5ff",
-          desc: "YOLO26s-seg + VLM-OCR + выборочный 1.5x редро текстур + умный 2-Pass AI"
+          desc: "Локальная вычитка перевода по страницам с учётом контекста"
         }
       };
       const curMeta = metaMap[modeId] || metaMap.balanced;
@@ -7080,8 +7095,6 @@ Style & Localization Guidelines:
 
     async function setPipelineMode(modeId, persistImmediately = true) {
       modeId = normalizePipelineMode(modeId);
-      useImageContext = (modeId === "ultra");
-      try { localStorage.setItem("miko_use_image_context_v1", String(useImageContext)); } catch (e) {}
       const mappedProf = modeId === "ultra" ? "eco_book" : "balanced";
       if (translationProfile !== "local_only") {
         syncTranslationProfileSelects(mappedProf);
@@ -7103,7 +7116,7 @@ Style & Localization Guidelines:
       }
       const mikoMsgs = {
         balanced: "Включен ⚖️ Стандартный режим: быстрый RT-DETR-v2 + YOLOv8m, Anime-LaMa (1 проход) и 1-проходный перевод! 🌸",
-        ultra: "Включен 💎 Режим Максимум (HQ): YOLO26s-seg, VLM-OCR, выборочный 1.5x редро текстур и умный 2-Pass AI! 👑"
+        ultra: "Режим «Максимум». Вычитка доступна при выборе «Локальный ПК»."
       };
       sayMiko(mikoMsgs[modeId] || mikoMsgs.balanced);
     }
@@ -11080,6 +11093,8 @@ Style & Localization Guidelines:
           name_lock: Boolean(document.getElementById("chk-name-lock")?.checked ?? true),
           chapter_prepass: Boolean(document.getElementById("chk-chapter-prepass")?.checked ?? true),
           qa_linter_mode: document.getElementById("sel-qa-linter-mode")?.value || "fix_and_retry",
+          ultra_proofread_mode: document.getElementById("sel-ultra-proofread-mode")?.value || "selective",
+          use_image_context: useImageContext,
           lookahead_lines: Math.max(0, Math.min(8, parseInt(document.getElementById("inp-lookahead-lines")?.value ?? "4", 10) || 0)),
           preflight_nsfw_split: Boolean(document.getElementById("chk-preflight-nsfw-split")?.checked ?? true),
           cloud_only_no_local_fallback: Boolean(document.getElementById("chk-cloud-only-no-local-fallback")?.checked),
@@ -16778,7 +16793,10 @@ Style & Localization Guidelines:
       const curStage = String(live.stage || "idle");
       const isRateWait = curStage === "rate_limit_wait" || Number(live.rate_limit_remaining_sec || 0) > 0;
       const isRatePaused = Boolean(live.rate_limit_paused) || curStage === "paused_429";
-      const isStalled = isActive && !isRateWait && !isRatePaused && (stepElSec >= 90 || (tokAge !== null && tokAge !== undefined && Number(tokAge) >= 30));
+      const localRequest = curStage === "proofread" || /^(llamacpp::|ollama::)|\.gguf$/i.test(live.model || "");
+      const hasTokenAge = tokAge !== null && tokAge !== undefined;
+      const isStalled = isActive && !isRateWait && !isRatePaused &&
+        (hasTokenAge ? Number(tokAge) >= 30 : stepElSec >= (localRequest ? 780 : 90));
       card.classList.toggle("stalled", isStalled);
       if (isStalled && !lmAutoExpandedForStall) {
         lmDetailsExpanded = true;
@@ -16898,7 +16916,9 @@ Style & Localization Guidelines:
         if (expK > 0 && (curStage === "llm" || curStage === "micro_retry" || curStage === "pass0" || curStage === "proofread")) {
           const ttftTxt = (live.ttft_sec !== null && live.ttft_sec !== undefined) ? ` · TTFT ${live.ttft_sec}с` : "";
           const tokTxt = (tokAge !== null && tokAge !== undefined) ? ` · токен ${Math.round(Number(tokAge))}с назад` : "";
-          keysEl.textContent = `SSE: ${recK}/${expK} фраз · ${stepTxt}${ttftTxt}${tokTxt}`;
+          keysEl.textContent = curStage === "proofread"
+            ? `Вычитка · стр. ${Math.min(recK + 1, expK)}/${expK} · ${stepTxt}`
+            : `SSE: ${recK}/${expK} фраз · ${stepTxt}${ttftTxt}${tokTxt}`;
         } else {
           keysEl.textContent = `Таймер шага: ${stepTxt}`;
         }

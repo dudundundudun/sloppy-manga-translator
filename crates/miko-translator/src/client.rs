@@ -11,6 +11,7 @@ use crate::EndpointCircuitBreaker;
 use futures_util::stream::{self, StreamExt};
 use miko_core::{is_text_already_in_target_lang, CanonOverride, GlossaryEntry, StudioDb, TextBlock};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -333,6 +334,49 @@ impl Default for TranslateBatchRequest {
 }
 
 impl TranslateBatchRequest {
+    // Entries are scoped to the ordered dialogue and the occurrence within it.
+    // Do not include draft translations: a resumed request must find completed rows.
+    pub(crate) fn dialogue_cache_keys(&self, prompt: &PromptConfig) -> Vec<String> {
+        let dialogue: Vec<_> = self
+            .blocks
+            .iter()
+            .map(|b| (b.original_text.trim(), b.bbox, b.is_deleted))
+            .collect();
+        let scope = Sha256::digest(
+            serde_json::to_vec(&(
+                dialogue,
+                &self.context_lines,
+                &self.lookahead_lines,
+                &self.fallback_model,
+                self.split_nsfw_phrases_to_local,
+                self.cloud_only_no_local_fallback,
+                self.force_local_nsfw_bypass,
+                self.bypass_target_lang_skip,
+            ))
+            .expect("serializable dialogue"),
+        );
+        self.blocks
+            .iter()
+            .enumerate()
+            .map(|(idx, b)| {
+                let base = compute_translation_cache_key_with_prompts(
+                    &b.original_text,
+                    &self.target_lang,
+                    &self.model,
+                    &self.glossary,
+                    prompt,
+                );
+                hex::encode(
+                    Sha256::new()
+                        .chain_update(scope)
+                        .chain_update((idx as u64).to_le_bytes())
+                        .chain_update(base)
+                        .finalize(),
+                )
+            })
+            .collect()
+    }
+
     pub fn prompt_config(&self) -> PromptConfig {
         PromptConfig {
             anti_censorship: self.anti_censorship,
@@ -486,6 +530,7 @@ struct ChunkRunConfig<'a> {
     total_phrases: usize,
     progress_cb: Option<&'a TranslateProgressCallback>,
     db: Option<&'a StudioDb>,
+    cache_keys: &'a [String],
     ctrl: &'a TranslateRunControl,
 }
 
@@ -538,7 +583,6 @@ fn commit_parsed_items_and_cache(
     unique_items: &mut [UniqueBatchItem],
     chunk_orig_indices: &[usize],
     parsed_map: &HashMap<String, (String, String)>,
-    active_model: &str,
 ) {
     for (pos, &orig_idx) in chunk_orig_indices.iter().enumerate() {
         let k = pos.to_string();
@@ -554,25 +598,13 @@ fn commit_parsed_items_and_cache(
                 continue;
             }
             if let Some(store) = cfg.db {
-                for cache_m in [active_model, used_model.as_str(), cfg.cloud_model] {
-                    if cache_m.trim().is_empty() {
-                        continue;
-                    }
-                    let ckey = compute_translation_cache_key_with_prompts(
-                        &u_item.src,
-                        cfg.t_lang,
-                        cache_m,
-                        &cfg.req.glossary,
-                        cfg.prompt_cfg,
-                    );
-                    let _ = store.put_cached_translation(
-                        &ckey,
-                        &u_item.src,
-                        cfg.t_lang,
-                        &final_tr,
-                        used_model,
-                    );
-                }
+                let _ = store.put_cached_translation(
+                    &cfg.cache_keys[u_item.block_indices[0]],
+                    &u_item.src,
+                    cfg.t_lang,
+                    &final_tr,
+                    used_model,
+                );
             }
         }
     }
@@ -871,7 +903,7 @@ impl RustTranslator {
         Err(last_err.unwrap_or(TranslatorError::UnavailableOrRefused))
     }
 
-    async fn call_ollama_chat(
+    pub(crate) async fn call_ollama_chat(
         &self,
         model: &str,
         sys_prompt: &str,
@@ -908,13 +940,14 @@ impl RustTranslator {
         Ok(val["message"]["content"].as_str().unwrap_or("").to_string())
     }
 
-    async fn call_llamacpp_chat(
+    pub(crate) async fn call_llamacpp_chat(
         &self,
         model_ref: &str,
         sys_prompt: &str,
         user_prompt: &str,
         num_ctx: u32,
         n_cpu_moe: u32,
+        jpeg: Option<&str>,
     ) -> Result<String, TranslatorError> {
         let _req_guard = self.llamacpp.begin_request_guard();
         let base_url = self
@@ -922,6 +955,9 @@ impl RustTranslator {
             .ensure_running(model_ref, num_ctx, n_cpu_moe)
             .await
             .map_err(|body| TranslatorError::ApiStatus { status: 503, body })?;
+        if jpeg.is_some() && !self.llamacpp.vision_loaded().await {
+            return Err(TranslatorError::UnavailableOrRefused);
+        }
         let prof = inference_profile_for_model(model_ref, Some(num_ctx));
         let max_tokens = compute_local_max_tokens(prof.default_num_ctx, sys_prompt, user_prompt);
         let endpoint = format!("{base_url}/v1/chat/completions");
@@ -938,6 +974,12 @@ impl RustTranslator {
                     {"role": "user", "content": user_prompt}
                 ]
             });
+            if let Some(image) = jpeg {
+                body["messages"][1]["content"] = json!([
+                    {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{image}")}},
+                    {"type": "text", "text": user_prompt}
+                ]);
+            }
             if use_strict_json {
                 if let Some(obj) = body.as_object_mut() {
                     obj.insert(
@@ -984,7 +1026,7 @@ impl RustTranslator {
                     .await
             }
             LocalTarget::LlamaCpp(r) => {
-                self.call_llamacpp_chat(r, sys_prompt, user_prompt, num_ctx, n_cpu_moe)
+                self.call_llamacpp_chat(r, sys_prompt, user_prompt, num_ctx, n_cpu_moe, None)
                     .await
             }
         }
@@ -1263,6 +1305,11 @@ impl RustTranslator {
         let prompt_cfg = req.prompt_config();
         let mut fb_prompt_cfg = prompt_cfg.clone();
         fb_prompt_cfg.anti_censorship = true;
+        let cache_keys = if db.is_some() {
+            req.dialogue_cache_keys(&prompt_cfg)
+        } else {
+            Vec::new()
+        };
         let mut blocks = std::mem::take(&mut req.blocks);
         let t_lang = req.target_lang.trim().to_ascii_lowercase();
         let all_texts: Vec<String> = blocks
@@ -1352,14 +1399,8 @@ impl RustTranslator {
 
             if req.use_cache {
                 if let Some(store) = db {
-                    let ckey = compute_translation_cache_key_with_prompts(
-                        &src,
-                        &t_lang,
-                        &active_model,
-                        &req.glossary,
-                        &prompt_cfg,
-                    );
-                    if let Ok(Some(cached)) = store.get_cached_translation(&ckey) {
+                    let ckey = &cache_keys[idx];
+                    if let Ok(Some(cached)) = store.get_cached_translation(ckey) {
                         if !cached.trim().is_empty() {
                             if is_en && req.adult_canon_en && req.qa_linter_mode != QaMode::Off {
                                 let qa = lint_pair(&src, &cached, &req.glossary, canon_db);
@@ -1369,7 +1410,7 @@ impl RustTranslator {
                                     if qa.issues.iter().any(|i| i.fixed) {
                                         qa_fixed += 1;
                                         let _ = store.put_cached_translation(
-                                            &ckey,
+                                            ckey,
                                             &src,
                                             &t_lang,
                                             &qa.text,
@@ -1398,10 +1439,8 @@ impl RustTranslator {
 
         let mut untranslated_count = 0usize;
         if !missing_indices.is_empty() {
-            // Внутрипачковая дедупликация одинаковых фраз (например, на CG-вариациях одной сцены):
-            // отправляем в LLM только уникальные реплики с минимальным бюджетом символов и раздаём ответ всем дублям.
-            let mut unique_items: Vec<UniqueBatchItem> = Vec::new();
-            let mut unique_pos: HashMap<String, usize> = HashMap::new();
+            // Each bubble is a separate turn, even when the OCR text repeats.
+            let mut unique_items = Vec::with_capacity(missing_indices.len());
             for &b_idx in &missing_indices {
                 let b = &blocks[b_idx];
                 let src = b.original_text.trim().to_string();
@@ -1413,24 +1452,13 @@ impl RustTranslator {
                 } else {
                     raw_budget.clamp(18, 95)
                 };
-                if let Some(&pos) = unique_pos.get(&src) {
-                    unique_items[pos].block_indices.push(b_idx);
-                    unique_items[pos].budget = Some(
-                        unique_items[pos]
-                            .budget
-                            .map_or(blk_budget, |prev| prev.min(blk_budget)),
-                    );
-                } else {
-                    let is_nsfw = is_explicit_nsfw_line(canon_db, &src);
-                    unique_pos.insert(src.clone(), unique_items.len());
-                    unique_items.push(UniqueBatchItem {
-                        src,
-                        budget: Some(blk_budget),
-                        block_indices: vec![b_idx],
-                        is_nsfw,
-                        translated: None,
-                    });
-                }
+                unique_items.push(UniqueBatchItem {
+                    is_nsfw: is_explicit_nsfw_line(canon_db, &src),
+                    src,
+                    budget: Some(blk_budget),
+                    block_indices: vec![b_idx],
+                    translated: None,
+                });
             }
 
             let allow_local = is_explicit_local || !req.cloud_only_no_local_fallback;
@@ -1462,6 +1490,7 @@ impl RustTranslator {
                 total_phrases: total_batch_phrases,
                 progress_cb: progress_cb.as_ref(),
                 db,
+                cache_keys: &cache_keys,
                 ctrl: &run_ctrl,
             };
 
@@ -1653,32 +1682,10 @@ impl RustTranslator {
             }
 
             for u_item in &unique_items {
-                if let Some((ref tr, ref used_model)) = u_item.translated {
+                if let Some((ref tr, _)) = u_item.translated {
                     let final_tr = restore_source_ellipses(&u_item.src, tr);
                     for &b_idx in &u_item.block_indices {
                         blocks[b_idx].translated_text = final_tr.clone();
-                    }
-                    if let Some(store) = db {
-                        // Кэшируем и под запрошенной моделью (чтобы повторно не биться в облако), и под использованной моделью
-                        for cache_m in [&active_model, used_model, &cloud_model] {
-                            if cache_m.trim().is_empty() {
-                                continue;
-                            }
-                            let ckey = compute_translation_cache_key_with_prompts(
-                                &u_item.src,
-                                &t_lang,
-                                cache_m,
-                                &req.glossary,
-                                &prompt_cfg,
-                            );
-                            let _ = store.put_cached_translation(
-                                &ckey,
-                                &u_item.src,
-                                &t_lang,
-                                &final_tr,
-                                used_model,
-                            );
-                        }
                     }
                 } else if t_lang == "romaji" {
                     let rom = kana_to_romaji(&u_item.src);
@@ -1751,7 +1758,6 @@ impl RustTranslator {
                         unique_items,
                         sub_idxs,
                         &pre_out.parsed_map,
-                        st.active_model,
                     );
                 }
                 continue;
@@ -1906,7 +1912,6 @@ impl RustTranslator {
                         unique_items,
                         chunks[chunk_idx],
                         &outcome.parsed_map,
-                        st.active_model,
                     );
                 }
                 parallel_done_phrases += got_phrases;
@@ -2032,7 +2037,6 @@ impl RustTranslator {
                             unique_items,
                             chunk_orig_indices,
                             parsed_map,
-                            st.active_model,
                         );
                     }
                 }
@@ -2384,7 +2388,6 @@ impl RustTranslator {
                 unique_items,
                 chunk_orig_indices,
                 &parsed_map,
-                st.active_model,
             );
         }
         if cfg.ctrl.is_cancelled() {
@@ -2493,7 +2496,7 @@ impl RustTranslator {
                         let planned_subs =
                             plan_local_item_subchunks(&fb_items, &t_label, cfg.eff_ctx_u32);
                         let mut fb_total = planned_subs.len().max(1);
-                        let mut work_queue: VecDeque<(Vec<(String, String, Option<usize>)>, u8)> =
+                        let mut work_queue: VecDeque<_> =
                             planned_subs
                                 .into_iter()
                                 .map(|s| (s.to_vec(), 0u8))
@@ -2591,7 +2594,6 @@ impl RustTranslator {
                                             unique_items,
                                             chunk_orig_indices,
                                             &parsed_map,
-                                            st.active_model,
                                         );
                                         emit_chunk_progress(
                                             cfg,
@@ -2792,7 +2794,6 @@ impl RustTranslator {
                                     unique_items,
                                     chunk_orig_indices,
                                     &parsed_map,
-                                    st.active_model,
                                 );
                             } else if is_refusal_response(&raw) {
                                 *st.censored_fallback = true;
@@ -2910,7 +2911,6 @@ impl RustTranslator {
                                             unique_items,
                                             chunk_orig_indices,
                                             &parsed_map,
-                                            st.active_model,
                                         );
                                     } else {
                                         self.record_local_target_result(&target, false);
@@ -3199,7 +3199,6 @@ impl RustTranslator {
                 unique_items,
                 chunk_orig_indices,
                 &parsed_map,
-                st.active_model,
             );
         }
     }

@@ -204,7 +204,7 @@ pub fn compute_translation_cache_key_with_prompts(
         ctx_prompt: prompt_cfg.custom_context_prompt.trim(),
         canon: canon_fp,
         brief_sig,
-        ver: "v7.2-canon",
+        ver: "v7.2-dialogue-2",
     };
     let bytes = serde_json::to_vec(&payload).unwrap_or_default();
     let digest = Sha256::digest(&bytes);
@@ -561,7 +561,8 @@ pub fn build_translation_prompts_with_config(
     body.push_str(&format!(
         "\nMANDATORY OUTPUT CONTRACT:\n\
          1. Return ONLY a flat valid JSON object mapping each exact numeric string key to its translated string in {lang_label}.\n\
-         2. Never include explanations, markdown fences, `<think>` blocks, `[shape: ...]`, or extra keys.\n"
+         2. Read in the supplied order. Repeated lines may have different meanings. Preserve each speaker’s tone, intent, negations and relationships.\n\
+         3. Never include explanations, markdown fences, `<think>` blocks, `[shape: ...]`, or extra keys.\n"
     ));
 
     let batch_texts: Vec<String> = items.iter().map(|(_, s, _)| s.clone()).collect();
@@ -604,7 +605,7 @@ pub fn build_translation_prompts_with_config(
 
     if !context_lines.is_empty() {
         body.push_str("\nRECENT CONTEXT (do not repeat in output):\n");
-        let start = context_lines.len().saturating_sub(6);
+        let start = context_lines.len().saturating_sub(12);
         for line in &context_lines[start..] {
             body.push_str(&format!("- {line}\n"));
         }
@@ -615,7 +616,7 @@ pub fn build_translation_prompts_with_config(
         .iter()
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .take(4)
+        .take(8)
         .map(|s| {
             if s.chars().count() <= 80 {
                 s.to_string()
@@ -649,10 +650,12 @@ pub fn build_translation_prompts_with_config(
         body
     };
 
-    let mut map_obj = serde_json::Map::new();
+    // JSON object keys are strings. Serializing a Map sorts "10" before "2".
+    // Write entries in reading order, escaping both keys and dialogue with serde.
+    let mut lines = Vec::with_capacity(items.len());
     let mut budgets = Vec::new();
     for (k, src, budget) in items {
-        map_obj.insert(k.clone(), Value::String(src.clone()));
+        lines.push(format!("  {}: {}", Value::String(k.clone()), Value::String(src.clone())));
         // Передаём ограничение длины только для реально узких/тесных облачков (<= 42 симв.),
         // чтобы не тратить сотни лишних токенов на обычные широкие бабблы в мега-пачках.
         if let Some(max_c) = budget {
@@ -664,7 +667,7 @@ pub fn build_translation_prompts_with_config(
 
     let mut user = format!(
         "Translate each key's text into {lang_label} and output ONLY a flat JSON object:\n{}",
-        serde_json::to_string_pretty(&Value::Object(map_obj)).unwrap_or_else(|_| "{}".to_string())
+        format_args!("{{\n{}\n}}", lines.join(",\n"))
     );
     if !budgets.is_empty() {
         user.push_str(&format!("\nTight bubbles (max chars): {}", budgets.join(", ")));

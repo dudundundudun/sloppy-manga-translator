@@ -58,6 +58,7 @@ struct RunningLlamaProcess {
     #[cfg(windows)]
     _job: Option<win_job::WinJobHandle>,
     model_path: PathBuf,
+    projector: Option<PathBuf>,
     rel_model_name: String,
     port: u16,
     num_ctx: u32,
@@ -197,6 +198,7 @@ pub struct LlamaCppManager {
     last_activity_ts: Arc<AtomicU64>,
     in_flight_requests: Arc<AtomicUsize>,
     watchdog_spawned: AtomicBool,
+    vision_enabled: AtomicBool,
 }
 
 impl LlamaCppManager {
@@ -213,6 +215,7 @@ impl LlamaCppManager {
             last_activity_ts: Arc::new(AtomicU64::new(now_unix_secs())),
             in_flight_requests: Arc::new(AtomicUsize::new(0)),
             watchdog_spawned: AtomicBool::new(false),
+            vision_enabled: AtomicBool::new(false),
         }
     }
 
@@ -542,7 +545,33 @@ impl LlamaCppManager {
         false
     }
 
-    /// Гарантирует, что `llama-server` запущен с нужным `.gguf` и параметрами, возвращая `http://127.0.0.1:<port>`.
+    pub fn set_vision_enabled(&self, enabled: bool) {
+        self.vision_enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    pub async fn vision_loaded(&self) -> bool {
+        self.running
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|p| p.projector.is_some())
+    }
+
+    // Never guess from an unrelated mmproj in a shared models directory.
+    fn projector_for(&self, model: &Path) -> Option<PathBuf> {
+        if !self.vision_enabled.load(Ordering::SeqCst) {
+            return None;
+        }
+        let leaf = model.file_name()?.to_str()?.to_ascii_lowercase();
+        if !leaf.starts_with("gemma-4-31b-it-") && !leaf.starts_with("gemma-4-31b-it.") {
+            return None;
+        }
+        self.resolve_gguf_path("mmproj-gemma-4-31B-it-Q8_0.gguf")
+            .ok()
+            .map(|(path, _, _)| path)
+    }
+
+    /// Starts or reuses a local server with the requested model and runtime options.
     pub async fn ensure_running(
         &self,
         model_ref: &str,
@@ -561,6 +590,7 @@ impl LlamaCppManager {
                 None
             },
         );
+        let mut projector = self.projector_for(&model_path);
         let eff_ctx = prof.default_num_ctx;
         let eff_moe = recommended_n_cpu_moe(model_ref, total_bytes, n_cpu_moe_override);
         self.touch_activity();
@@ -570,6 +600,7 @@ impl LlamaCppManager {
             let still_alive = matches!(existing.child.try_wait(), Ok(None));
             if still_alive
                 && existing.model_path == model_path
+                && existing.projector == projector
                 && existing.num_ctx == eff_ctx
                 && existing.n_cpu_moe == eff_moe
             {
@@ -636,6 +667,9 @@ impl LlamaCppManager {
                 caps,
             );
             cmd.args(&args);
+            if let Some(ref path) = projector {
+                cmd.arg("--mmproj").arg(path);
+            }
             cmd.stdin(Stdio::null());
             if caps.use_log_file {
                 // Основной лог пишется самим llama-server через --log-file (с немедленной записью),
@@ -747,6 +781,12 @@ impl LlamaCppManager {
                             break;
                         }
                     }
+                    if attempt < 5 && projector.take().is_some() {
+                        tracing::warn!("Не удалось загрузить mmproj, повторный запуск в текстовом режиме");
+                        self.set_vision_enabled(false);
+                        retry_with_adjusted_caps = true;
+                        break;
+                    }
                     let tail_snippet: String = log_tail
                         .lines()
                         .rev()
@@ -781,6 +821,7 @@ impl LlamaCppManager {
                 #[cfg(windows)]
                 _job: child_job,
                 model_path,
+                projector,
                 rel_model_name: rel_name,
                 port,
                 num_ctx: eff_ctx,
@@ -1012,6 +1053,12 @@ mod tests {
         assert!(primary.is_file());
 
         assert!(mgr.resolve_gguf_path("../outside.gguf").is_err());
+        let model = Path::new("gemma-4-31b-it-heretic-ara.i1-Q6_K.gguf");
+        fs::write(tmp.join("models/gguf/mmproj-gemma-4-31B-it-Q8_0.gguf"), [0; 64]).unwrap();
+        assert!(mgr.projector_for(model).is_none());
+        mgr.set_vision_enabled(true);
+        assert!(mgr.projector_for(model).is_some());
+        assert!(mgr.projector_for(&primary).is_none());
 
         let _ = fs::remove_dir_all(&tmp);
     }
