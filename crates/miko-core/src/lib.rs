@@ -1,3 +1,4 @@
+pub mod atomic;
 pub mod models;
 pub mod security;
 pub mod storage;
@@ -116,12 +117,18 @@ mod tests {
     #[test]
     fn test_already_in_target_lang_and_unchanged_guard() {
         assert!(is_text_already_in_target_lang("Family Restaurant", "en"));
-        assert!(is_text_already_in_target_lang("Ｆａｍｉｌｙ　Ｒｅｓｔａｕｒａｎｔ", "en"));
+        assert!(is_text_already_in_target_lang(
+            "Ｆａｍｉｌｙ　Ｒｅｓｔａｕｒａｎｔ",
+            "en"
+        ));
         assert!(is_text_already_in_target_lang("OK! 100%", "en"));
         assert!(is_text_already_in_target_lang("2026", "ru"));
         assert!(is_text_already_in_target_lang("Семейный ресторан", "ru"));
         assert!(!is_text_already_in_target_lang("Family Restaurant", "ru"));
-        assert!(!is_text_already_in_target_lang("…マリー 聞いてんの？", "en"));
+        assert!(!is_text_already_in_target_lang(
+            "…マリー 聞いてんの？",
+            "en"
+        ));
         assert!(!is_text_already_in_target_lang("あー… A", "en"));
         assert!(!is_text_already_in_target_lang("...", "en"));
 

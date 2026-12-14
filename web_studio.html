@@ -4113,6 +4113,7 @@
       align-items: center;
       justify-content: center;
     }
+    #lm-btn-resume[hidden], #page-conflict[hidden] { display: none; }
     button:focus-visible,
     select:focus-visible,
     summary:focus-visible,
@@ -4650,6 +4651,7 @@
               <button type="button" id="lm-btn-close" class="lm-btn" style="display:none; padding:1px 5px; min-height:20px;" onclick="hideLiveMonitorCard()" title="Скрыть">✕</button>
             </div>
           </div>
+                <button type="button" class="lm-btn" id="lm-btn-resume" onclick="onPrimaryFolderButtonClick(true)" hidden>Продолжить с пропусков</button>
           <div class="lm-compact-sub">
             <div class="lm-detail" id="lm-stage-detail">Ожидание запуска...</div>
             <span class="lm-inline-sse" id="lm-inline-sse" style="display:none;"></span>
@@ -4967,6 +4969,19 @@
             <button type="button" class="pill-btn" id="btn-floating-fade" onclick="toggleFloatingAutoFade()" style="display:none;" title="Авто-прозрачность плавающего окна при наведении курсора на страницу манги">👻 Прозрачн.</button>
             <button type="button" class="pill-btn" id="btn-floating-min" onclick="toggleFloatingMinimize()" style="display:none;" title="Свернуть/развернуть плавающее окно в узкую полоску">— Свернуть</button>
             <button type="button" class="btn-save-edit" id="btn-save-page-edits" onclick="saveEditedPageTranslation()" title="Перерисовать страницу с новым текстом и сохранить в файл (Ctrl+S)">💾 Сохранить (Ctrl+S)</button>
+            <button type="button" class="btn-save-edit" id="page-versions" onclick="openPageVersions()" title="Восстановить текст, рамки и оформление из предыдущего сохранения">Версии</button>
+            <button type="button" class="btn-save-edit" id="page-conflict" onclick="recoverPageConflict()" hidden>Сохранить черновик и перечитать</button>
+            <dialog id="page-version-dialog" style="color:inherit;background:var(--bg-panel,#292331);border:1px solid var(--sakura);border-radius:15px;max-width:min(440px,90vw)">
+              <form method="dialog">
+                <h3 id="page-version-title">Версии страницы</h3>
+                <p>Выбранная версия откроется как новое сохранение. Текущая останется в истории.</p>
+                <select id="page-version-list" style="width:100%;padding:8px;margin-bottom:16px"></select>
+                <div style="display:flex;gap:8px;justify-content:flex-end">
+                  <button type="submit" class="btn-save-edit" value="cancel">Отмена</button>
+                  <button type="button" class="btn-save-edit" onclick="restorePageVersion()">Восстановить</button>
+                </div>
+              </form>
+            </dialog>
             <button type="button" class="pill-btn" onclick="toggleTextDrawer(false)" title="Закрыть панель редактора">✕</button>
           </div>
         </div>
@@ -8997,7 +9012,12 @@ Style & Localization Guidelines:
       updateSummaryChip();
     }
 
-    function setTargetLang(lang) {
+    async function setTargetLang(lang) {
+      if (targetLang !== lang && selectedPage && !(await flushPendingPageSaveBeforeLeave())) return;
+      if (targetLang !== lang && currentFolder) {
+        selectedPage = null;
+        currentBlocks = [];
+      }
       targetLang = lang;
       try { localStorage.setItem("miko_target_lang_v1", lang); } catch (e) {}
       ["en", "ru", "romaji"].forEach(k => {
@@ -11297,6 +11317,9 @@ Style & Localization Guidelines:
         }
         setPickerInlineHint("");
         toggleQuickFolderDrawer(false);
+        if (!(await flushPendingPageSaveBeforeLeave())) return;
+        selectedPage = null;
+        currentBlocks = [];
         currentFolder = data.source_dir;
         if (inp) inp.value = data.source_dir;
         renderFolderData(data);
@@ -11379,6 +11402,9 @@ Style & Localization Guidelines:
           return;
         }
         setPickerInlineHint("");
+        if (!(await flushPendingPageSaveBeforeLeave())) return;
+        selectedPage = null;
+        currentBlocks = [];
         currentFolder = data.source_dir;
         renderFolderData(data);
       } catch (err) {
@@ -11393,13 +11419,19 @@ Style & Localization Guidelines:
 
     async function inspectCurrentFolder(opts = {}) {
       if (!currentFolder) return;
+      const folder = currentFolder, lang = targetLang;
+      const seq = ++folderInspectSeq;
       const res = await fetch("/folder_inspect", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({ folder_path: currentFolder, target_lang: targetLang })
       });
-      if (!res.ok) return;
       const data = await res.json();
+      if (seq !== folderInspectSeq || folder !== currentFolder || lang !== targetLang) return;
+      if (!res.ok || data.status === "error") {
+        sayMiko(data.detail || "Не удалось прочитать главу");
+        return;
+      }
       renderFolderData(data, opts);
     }
 
@@ -11436,8 +11468,16 @@ Style & Localization Guidelines:
         let badge = "";
         if (isNow) {
           badge = `<span class="page-badge-active">${escapeHtml(activeJobStageBadge || "⚡ В работе")}</span>`;
+        } else if (p.unverified) {
+          badge = '<span class="page-badge-wait">Без данных перевода</span>';
         } else if (p.is_translated) {
           badge = `<span class="page-badge-done">✓ Готово</span>`;
+        } else if (p.source_changed) {
+          badge = '<span class="page-badge-wait">Изменён исходник</span>';
+        } else if (p.missing_blocks) {
+          badge = '<span class="page-badge-wait">Без перевода · ' + Number(p.missing_blocks) + '</span>';
+        } else if (p.has_saved_blocks && !p.dest_exists) {
+          badge = '<span class="page-badge-wait">Нет файла</span>';
         } else {
           badge = `<span class="page-badge-wait">⏳ Ждет</span>`;
         }
@@ -11466,7 +11506,7 @@ Style & Localization Guidelines:
       updatePrimaryFolderButtonState();
       if (!isJobRunning) {
         if (done > 0 && rem > 0) {
-          sayMiko(`В папке «${folderName}» готово ${done} из ${total} стр. Нажми кнопку ниже — оставшиеся ${rem} стр. мгновенно подтянут переводы из кэша! 🌸`);
+          sayMiko(`В папке «${folderName}» готово ${done} из ${total} стр. При продолжении сохранятся уже переведённые реплики.`);
         } else if (total > 0 && rem === 0) {
           sayMiko(`Все ${total} страниц в этой папке готовы! Кликни по любому кружку #N для правки ✨`);
         } else {
@@ -11482,9 +11522,15 @@ Style & Localization Guidelines:
       if (!selectedPage && folderPages.length > 0) {
         selectPage(folderPages[0]);
       } else if (selectedPage) {
-        const refreshed = folderPages.find(x => x.rel_path === selectedPage.rel_path);
+        const refreshed = folderPages.find(x => samePage(x, selectedPage));
         if (refreshed) {
-          if (opts && opts.preserveCurrentSelection) {
+          if (hasPendingUnsavedPageEdits || isSavingEdits || isUserTypingInTextEditor()) {
+            updateTopPageNav();
+            return;
+          }
+          if ((refreshed.version?.revision || 0) < (selectedPage.version?.revision || 0)) return;
+          if (opts.preserveCurrentSelection && refreshed.version?.revision === selectedPage.version?.revision && !refreshed.source_changed) {
+            selectedPage.version = refreshed.version;
             const justBecameTranslated = !selectedPage.is_translated && Boolean(refreshed.is_translated);
             selectedPage.is_translated = refreshed.is_translated;
             selectedPage.dest_exists = Boolean(refreshed.dest_exists || refreshed.is_translated);
@@ -11761,85 +11807,101 @@ Style & Localization Guidelines:
       cancelActivePointerInteractions();
     }
 
-    function flushPendingPageSaveBeforeLeave() {
-      if (!selectedPage || !currentBlocks) {
-        cancelPageScopedTimers();
-        pendingAutoSaveAfterCurrent = false;
-        return;
-      }
-      const hasPendingTimersOrEdits = Boolean(
-        idleAutoSaveTimer ||
-        bgPadSettleTimer ||
-        angleSettleTimer ||
-        dilateLiveTimer ||
-        wheelSettleTimer ||
-        textHistoryDebounceTimer ||
-        hasPendingUnsavedPageEdits
-      );
-      if (!hasPendingTimersOrEdits) {
-        cancelPageScopedTimers();
-        pendingAutoSaveAfterCurrent = false;
-        return;
-      }
-      syncInputsToCurrentBlocks();
-      cancelPageScopedTimers();
-      hasPendingUnsavedPageEdits = false;
-      pendingAutoSaveAfterCurrent = false;
-      const leavingPage = selectedPage;
-      const leavingRelPath = leavingPage.rel_path;
-      const leavingBlocks = currentBlocks.map(b => ({
-        ...b,
-        bbox: Array.isArray(b.bbox) ? [...b.bbox] : [0, 0, 0, 0],
-        clean_bbox: Array.isArray(b.clean_bbox) ? [...b.clean_bbox] : (Array.isArray(b.bbox) ? [...b.bbox] : [0, 0, 0, 0])
-      }));
-      const payload = {
-        source_path: leavingPage.source_path,
-        dest_path: leavingPage.dest_path || null,
-        source_dir: currentFolder || null,
-        target_lang: targetLang,
-        uppercase: document.getElementById("chk-uppercase").checked,
-        min_font_size: parseInt(document.getElementById("inp-min-font").value, 10) || 12,
-        max_font_size: parseInt(document.getElementById("inp-max-font").value, 10) || 32,
-        overflow_mode: overflowMode,
-        return_image: false,
-        prefer_url: true,
-        image_format: "webp",
-        blocks: leavingBlocks
-      };
-      fetch("/save_edited_page", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify(payload)
-      }).then(r => r.json()).then(data => {
-        if (data && data.saved_output_path) {
-          const finalBlocks = Array.isArray(data.blocks) ? data.blocks : leavingBlocks;
-          leavingPage.dest_path = data.saved_output_path;
-          leavingPage.dest_exists = true;
-          leavingPage.is_translated = true;
-          leavingPage.has_saved_blocks = true;
-          leavingPage.blocks_count = finalBlocks.length;
-          leavingPage.blocks = finalBlocks.map(b => ({ ...b, _dirtyPreview: false }));
-          const fp = folderPages ? folderPages.find(x => x.rel_path === leavingRelPath) : null;
-          if (fp && fp !== leavingPage) {
-            fp.dest_path = leavingPage.dest_path;
-            fp.dest_exists = true;
-            fp.is_translated = true;
-            fp.has_saved_blocks = true;
-            fp.blocks_count = finalBlocks.length;
-            fp.blocks = leavingPage.blocks.map(b => ({ ...b }));
-          }
-          renderPagesListItems();
-        }
-      }).catch(() => {});
+    let folderInspectSeq = 0;
+    let saveInFlight = null;
+    let navigationSeq = 0;
+
+    function samePage(a, b) {
+      return !!a && !!b && a.source_path === b.source_path && a.dest_path === b.dest_path;
     }
 
-    function selectPage(p) {
-      if (selectedPage && p && selectedPage.rel_path !== p.rel_path) {
-        flushPendingPageSaveBeforeLeave();
-      } else {
-        cancelPageScopedTimers();
-        pendingAutoSaveAfterCurrent = false;
+    function rememberVersion(page, version) {
+      if (!page || !version || (page.version?.revision || 0) > version.revision) return;
+      page.version = version;
+      page.missing_blocks = version.missing_blocks;
+      page.is_translated = !version.missing_blocks && !version.needs_render;
+      const btn = document.getElementById("page-versions");
+      if (btn && page === selectedPage) btn.textContent = "Версии (" + version.history.length + ")";
+    }
+
+    function acceptPageResponse(page, edit, data) {
+      if (page !== selectedPage || edit !== clientEditRevision) return false;
+      rememberVersion(page, data.version);
+      if (data.version && !data.version.needs_render) hasPendingUnsavedPageEdits = false;
+      return true;
+    }
+
+    async function openPageVersions() {
+      if (!selectedPage || !(await flushPendingPageSaveBeforeLeave())) return;
+      const history = selectedPage.version?.history || [];
+      if (!history.length) {
+        sayMiko("Для этой страницы пока нет предыдущих сохранений.");
+        return;
       }
+      const list = document.getElementById("page-version-list");
+      list.replaceChildren();
+      for (const item of history) {
+        const time = item.updated_at ? new Date(item.updated_at * 1000).toLocaleString("ru-RU") : "до обновления";
+        list.add(new Option("№ " + item.revision + " · " + time + " · блоков " + (item.blocks_count ?? "—"), item.revision));
+      }
+      const dialog = document.getElementById("page-version-dialog");
+      dialog.page = selectedPage;
+      document.getElementById("page-version-title").textContent = "Версии · " + selectedPage.rel_path;
+      dialog.showModal();
+    }
+
+    async function restorePageVersion() {
+      const dialog = document.getElementById("page-version-dialog");
+      const revision = Number(document.getElementById("page-version-list").value);
+      dialog.close();
+      if (selectedPage !== dialog.page) return;
+      await saveEditedPageTranslation({ restoreRevision: revision });
+    }
+
+    async function recoverPageConflict() {
+      if (!selectedPage || isSavingEdits) return;
+      syncInputsToCurrentBlocks();
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(new Blob([JSON.stringify({source_path:selectedPage.source_path, blocks:currentBlocks}, null, 2)], {type:"application/json"}));
+      link.download = selectedPage.rel_path + ".draft.json";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+      if (!currentFolder || !confirm("Проверьте загрузку черновика. Перечитать сохранённую версию страницы с диска?")) return;
+      const page = selectedPage, edit = clientEditRevision;
+      try {
+        const res = await fetch("/folder_inspect", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({folder_path:currentFolder, target_lang:targetLang})});
+        const data = await res.json();
+        const fresh = data.pages?.find(p => samePage(p, page));
+        if (!res.ok || !fresh) throw new Error(data.detail || "Страница не найдена");
+        if (page !== selectedPage || edit !== clientEditRevision) return;
+        hasPendingUnsavedPageEdits = false;
+        cancelPageScopedTimers();
+        folderPages = data.pages;
+        selectedPage = null;
+        selectPage(fresh);
+        renderPagesListItems();
+      } catch (error) { sayMiko(error.message); }
+    }
+
+    async function flushPendingPageSaveBeforeLeave() {
+      if (!selectedPage) return true;
+      if (saveInFlight && !(await saveInFlight)) return false;
+      if (!(idleAutoSaveTimer || bgPadSettleTimer || angleSettleTimer || dilateLiveTimer ||
+            wheelSettleTimer || textHistoryDebounceTimer || hasPendingUnsavedPageEdits)) return true;
+      cancelPageScopedTimers();
+      return await saveEditedPageTranslation({ isAuto: true }) && !hasPendingUnsavedPageEdits;
+    }
+
+    async function selectPage(p) {
+      const seq = ++navigationSeq;
+      if (selectedPage && (hasPendingUnsavedPageEdits || saveInFlight || idleAutoSaveTimer || textHistoryDebounceTimer || bgPadSettleTimer || angleSettleTimer || dilateLiveTimer || wheelSettleTimer)) {
+        if (!(await flushPendingPageSaveBeforeLeave()) || seq !== navigationSeq) return;
+        if (samePage(p, selectedPage) && p.version?.revision < selectedPage.version?.revision) return;
+      }
+      cancelPageScopedTimers();
+      pendingAutoSaveAfterCurrent = false;
+      document.getElementById("page-conflict").hidden = true;
+      document.getElementById("page-versions").textContent = "Версии (" + (p.version?.history?.length || 0) + ")";
       selectedPage = p;
       preloadOrigPageImageForBrush();
       activeBlockId = null;
@@ -11946,8 +12008,9 @@ Style & Localization Guidelines:
 
     async function ensurePageBlocksLoaded(forceRescan = false) {
       if (!selectedPage || isLoadingBlocks) return;
+      if (forceRescan && !(await flushPendingPageSaveBeforeLeave())) return;
       isLoadingBlocks = true;
-      const targetRel = selectedPage.rel_path;
+      const requestPage = selectedPage, requestEdit = clientEditRevision;
       const container = document.getElementById("blocks-container");
       if (forceRescan || currentBlocks.length === 0) {
         container.innerHTML = `<div style="padding:14px; color:var(--sakura);">🔍 Читаю текстовые блоки и формирую Ромадзи для «${escapeHtml(selectedPage.rel_path)}»...</div>`;
@@ -11958,6 +12021,7 @@ Style & Localization Guidelines:
           method: "POST",
           headers: {"Content-Type": "application/json"},
           body: JSON.stringify({
+            expected_revision: selectedPage.version?.revision,
             source_path: selectedPage.source_path,
             source_dir: currentFolder || null,
             dest_path: selectedPage.dest_path || null,
@@ -11978,7 +12042,8 @@ Style & Localization Guidelines:
           container.innerHTML = `<div style="padding:10px; color:var(--rose);">Ошибка чтения блоков: ${escapeHtml(data.detail || "неизвестная ошибка")}</div>`;
           return;
         }
-        if (selectedPage && selectedPage.rel_path === targetRel) {
+        if (acceptPageResponse(requestPage, requestEdit, data)) {
+          selectedPage.has_saved_blocks = true;
           currentBlocks = (data.blocks || []).map(b => ({ ...b }));
           selectedPage.blocks = currentBlocks;
           if (data.dest_path && !selectedPage.dest_path) {
@@ -12190,6 +12255,7 @@ Style & Localization Guidelines:
       }
       clearLiveRetouchCanvases();
       clientEditRevision++;
+      hasPendingUnsavedPageEdits = true;
       if (selectedPage) {
         selectedPage.blocks = currentBlocks;
         selectedPage.has_saved_blocks = true;
@@ -12238,6 +12304,7 @@ Style & Localization Guidelines:
       }
       clearLiveRetouchCanvases();
       clientEditRevision++;
+      hasPendingUnsavedPageEdits = true;
       if (selectedPage) {
         selectedPage.blocks = currentBlocks;
         selectedPage.has_saved_blocks = true;
@@ -12382,6 +12449,7 @@ Style & Localization Guidelines:
       nextBlocks.forEach((b, idx) => { b.id = idx + 1; });
       currentBlocks = nextBlocks;
       clientEditRevision++;
+      hasPendingUnsavedPageEdits = true;
 
       if (selectedPage) {
         selectedPage.blocks = currentBlocks;
@@ -12521,6 +12589,7 @@ Style & Localization Guidelines:
       currentBlocks.splice(idx, 1, firstHalf, secondHalf);
       currentBlocks.forEach((b, i) => { b.id = i + 1; });
       clientEditRevision++;
+      hasPendingUnsavedPageEdits = true;
 
       if (selectedPage) {
         selectedPage.blocks = currentBlocks;
@@ -12803,6 +12872,7 @@ Style & Localization Guidelines:
       }
       blk._dirtyPreview = true;
       clientEditRevision++;
+      hasPendingUnsavedPageEdits = true;
       syncBlockStyleControlsUi(blockId);
       updatePinDomForBlock(blockId);
       const modeTitle = BG_STYLE_LABELS[blk.bg_style] || blk.bg_style;
@@ -12833,6 +12903,7 @@ Style & Localization Guidelines:
       }
       blk._dirtyPreview = true;
       clientEditRevision++;
+      hasPendingUnsavedPageEdits = true;
       syncBlockStyleControlsUi(blockId);
       updatePinDomForBlock(blockId);
 
@@ -12878,6 +12949,7 @@ Style & Localization Guidelines:
         b._dirtyPreview = true;
       });
       clientEditRevision++;
+      hasPendingUnsavedPageEdits = true;
       renderBlocksEditor();
       renderBboxPinsOnStage();
       if (popupBlockId) populateInlinePopup(popupBlockId);
@@ -12938,6 +13010,7 @@ Style & Localization Guidelines:
 
       blk._dirtyPreview = true;
       clientEditRevision++;
+      hasPendingUnsavedPageEdits = true;
       syncBlockStyleControlsUi(blockId);
       updatePinDomForBlock(blockId);
       sayMiko(`Для блока #${blockId} применен пресет «${STYLE_PRESET_LABELS[presetName] || presetName}»! 🎨✨`);
@@ -12956,6 +13029,7 @@ Style & Localization Guidelines:
       blk[propName] = val;
       blk._dirtyPreview = true;
       clientEditRevision++;
+      hasPendingUnsavedPageEdits = true;
       syncBlockStyleControlsUi(blockId);
       updatePinDomForBlock(blockId);
       if (uiSettings.auto_save_after_idle !== false) {
@@ -12976,6 +13050,7 @@ Style & Localization Guidelines:
       blk.bg_color = null;
       blk._dirtyPreview = true;
       clientEditRevision++;
+      hasPendingUnsavedPageEdits = true;
       syncBlockStyleControlsUi(blockId);
       updatePinDomForBlock(blockId);
       sayMiko(`Цвета и обводка блока #${blockId} сброшены к автоматическому контрасту~ ↺`);
@@ -12998,6 +13073,7 @@ Style & Localization Guidelines:
       blk.angle = deg;
       blk._dirtyPreview = true;
       clientEditRevision++;
+      hasPendingUnsavedPageEdits = true;
       syncBlockStyleControlsUi(blockId);
       updatePinDomForBlock(blockId);
 
@@ -13030,6 +13106,7 @@ Style & Localization Guidelines:
       blk.mask_dilate = (!isNaN(d) && d >= 1) ? Math.min(28, d) : null;
       blk._dirtyPreview = true;
       clientEditRevision++;
+      hasPendingUnsavedPageEdits = true;
       syncBlockStyleControlsUi(blockId);
       updatePinDomForBlock(blockId);
       previewBlockDilateOnCanvas(blk, blk.mask_dilate || 0);
@@ -13064,6 +13141,7 @@ Style & Localization Guidelines:
       blk.mask_dilate = (!isNaN(d) && d >= 1) ? Math.min(28, d) : null;
       blk._dirtyPreview = true;
       clientEditRevision++;
+      hasPendingUnsavedPageEdits = true;
       syncBlockStyleControlsUi(blockId);
       updatePinDomForBlock(blockId);
       previewBlockDilateOnCanvas(blk, blk.mask_dilate || 0);
@@ -13584,6 +13662,7 @@ Style & Localization Guidelines:
       if (blk.custom_mask_strokes.length === 0) blk.custom_mask_strokes = null;
       blk._dirtyPreview = true;
       clientEditRevision++;
+      hasPendingUnsavedPageEdits = true;
       clearLiveRetouchCanvases();
       syncBlockStyleControlsUi(bId);
       syncFloatingBrushToolbarUi();
@@ -13602,6 +13681,7 @@ Style & Localization Guidelines:
       blk.custom_mask_strokes = null;
       blk._dirtyPreview = true;
       clientEditRevision++;
+      hasPendingUnsavedPageEdits = true;
       clearLiveRetouchCanvases();
       syncBlockStyleControlsUi(targetId);
       syncFloatingBrushToolbarUi();
@@ -13626,7 +13706,7 @@ Style & Localization Guidelines:
         const pFs = document.getElementById("popup-fs-select");
         if (pBlk && pTa) {
           pBlk.translated_text = pTa.value;
-          pBlk.is_deleted = !pTa.value.trim();
+          if (pTa.value.trim()) pBlk.is_deleted = false;
           const cardTa = document.getElementById(`edit-ta-${popupBlockId}`);
           if (cardTa && cardTa.value !== pTa.value) {
             cardTa.value = pTa.value;
@@ -13645,7 +13725,7 @@ Style & Localization Guidelines:
         const ta = document.getElementById(`edit-ta-${b.id}`);
         if (ta) {
           b.translated_text = ta.value;
-          b.is_deleted = !ta.value.trim();
+          if (ta.value.trim()) b.is_deleted = false;
         }
         const fsSel = document.getElementById(`edit-fs-${b.id}`);
         if (fsSel) {
@@ -13665,6 +13745,7 @@ Style & Localization Guidelines:
       blk.translated_text = blk.romaji_text;
       blk._dirtyPreview = true;
       clientEditRevision++;
+      hasPendingUnsavedPageEdits = true;
       renderBlocksEditor();
       renderBboxPinsOnStage();
       if (popupBlockId === blockId) populateInlinePopup(blockId);
@@ -13862,6 +13943,7 @@ Style & Localization Guidelines:
       blk._dirtyPreview = false;
       paintOriginalCropsOverDeletedBlocks([blk]);
       clientEditRevision++;
+      hasPendingUnsavedPageEdits = true;
       renderBlocksEditor();
       renderBboxPinsOnStage();
       if (popupBlockId === blockId) populateInlinePopup(blockId);
@@ -13881,6 +13963,7 @@ Style & Localization Guidelines:
       blk.is_deleted = false;
       blk._dirtyPreview = false;
       clientEditRevision++;
+      hasPendingUnsavedPageEdits = true;
       renderBlocksEditor();
       renderBboxPinsOnStage();
       if (popupBlockId === blockId) populateInlinePopup(blockId);
@@ -13892,18 +13975,20 @@ Style & Localization Guidelines:
       cancelIdleAutoSaveTimer();
       syncInputsToCurrentBlocks();
       const beforeCount = currentBlocks.length;
-      const hasEmpty = currentBlocks.some(b => Boolean(b.is_deleted) || !(b.translated_text || "").trim());
+      const removable = b => Boolean(b.is_deleted) || (!(b.original_text || "").trim() && !(b.translated_text || "").trim());
+      const hasEmpty = currentBlocks.some(removable);
       if (!hasEmpty) {
-        sayMiko("На этой странице нет пустых рамок — все рамки содержат текст перевода~ 🌸");
+        sayMiko("Нет удалённых или полностью пустых рамок. Реплики без перевода сохранены.");
         return;
       }
       pushPageHistorySnapshot();
-      const removedEmpty = currentBlocks.filter(b => Boolean(b.is_deleted) || !(b.translated_text || "").trim());
-      currentBlocks = currentBlocks.filter(b => !(Boolean(b.is_deleted) || !(b.translated_text || "").trim()));
+      const removedEmpty = currentBlocks.filter(removable);
+      currentBlocks = currentBlocks.filter(b => !removable(b));
       paintOriginalCropsOverDeletedBlocks(removedEmpty);
       const removedCnt = beforeCount - currentBlocks.length;
       selectedBlockIds = new Set();
       clientEditRevision++;
+      hasPendingUnsavedPageEdits = true;
       if (selectedPage) {
         selectedPage.blocks = currentBlocks;
         selectedPage.has_saved_blocks = true;
@@ -13937,6 +14022,7 @@ Style & Localization Guidelines:
       const removedCnt = beforeCount - currentBlocks.length;
       selectedBlockIds = new Set();
       clientEditRevision++;
+      hasPendingUnsavedPageEdits = true;
       if (selectedPage) {
         selectedPage.blocks = currentBlocks;
         selectedPage.has_saved_blocks = true;
@@ -13964,6 +14050,7 @@ Style & Localization Guidelines:
       paintOriginalCropsOverDeletedBlocks(removedAll);
       selectedBlockIds = new Set();
       clientEditRevision++;
+      hasPendingUnsavedPageEdits = true;
       if (selectedPage) {
         selectedPage.blocks = currentBlocks;
         selectedPage.has_saved_blocks = true;
@@ -14067,7 +14154,7 @@ Style & Localization Guidelines:
       if (!blk) return;
       popupBlockId = blockId;
       const isFree = Boolean(blk.is_free_text);
-      const isDel = Boolean(blk.is_deleted) || !(blk.translated_text || "").trim();
+      const isDel = Boolean(blk.is_deleted);
       document.getElementById("popup-block-badge").textContent =
         `#${blk.id} · ${isFree ? "📝 Фон" : "💬 Баббл"}${isDel ? " (Ориг.)" : ""}`;
       const qaEl = document.getElementById("popup-qa-badges");
@@ -14180,6 +14267,7 @@ Style & Localization Guidelines:
         blk.is_deleted = !val.trim();
         blk._dirtyPreview = true;
         clientEditRevision++;
+        hasPendingUnsavedPageEdits = true;
       }
       const cardTa = document.getElementById(`edit-ta-${popupBlockId}`);
       if (cardTa) cardTa.value = val;
@@ -14236,7 +14324,7 @@ Style & Localization Guidelines:
         const blk = currentBlocks.find(x => x.id === popupBlockId);
         if (blk && pTa) {
           blk.translated_text = pTa.value;
-          blk.is_deleted = !pTa.value.trim();
+          if (pTa.value.trim()) blk.is_deleted = false;
           const cardTa = document.getElementById(`edit-ta-${popupBlockId}`);
           if (cardTa) cardTa.value = pTa.value;
         }
@@ -14422,10 +14510,12 @@ Style & Localization Guidelines:
       }
       sayMiko(`✂️ Прошу ИИ сократить фразу в бабле #${blockId} на 25–35% с сохранением смысла и тона персонажа... ✨`);
       try {
+        const requestPage = selectedPage, requestEdit = clientEditRevision;
         const res = await fetch("/shorten_block_text", {
           method: "POST",
           headers: {"Content-Type": "application/json"},
           body: JSON.stringify({
+            expected_revision: selectedPage?.version?.revision,
             block_id: blockId,
             source_path: selectedPage ? selectedPage.source_path : null,
             dest_path: selectedPage ? (selectedPage.dest_path || null) : null,
@@ -14447,6 +14537,7 @@ Style & Localization Guidelines:
           sayMiko(`Не удалось сократить фразу #${blockId}: ${data.detail || "ошибка сервера"}`);
           return;
         }
+        if (!acceptPageResponse(requestPage, requestEdit, data)) return;
         if (Array.isArray(data.blocks) && data.blocks.length > 0) {
           currentBlocks = data.blocks.map(b => ({ ...b, _dirtyPreview: false }));
           if (selectedPage) selectedPage.blocks = currentBlocks;
@@ -14551,8 +14642,8 @@ Style & Localization Guidelines:
       container.innerHTML = currentBlocks.map(b => {
         const bid = Number(b.id) || 0;
         const isFree = Boolean(b.is_free_text);
-        const isDel = Boolean(b.is_deleted) || !(b.translated_text || "").trim();
-        const typeLabel = isFree ? "📝 Надпись вне баббла" : "💬 Баббл";
+        const isDel = Boolean(b.is_deleted);
+        const typeLabel = !isDel && !(b.translated_text || "").trim() ? "Без перевода" : isFree ? "📝 Надпись вне баббла" : "💬 Баббл";
         const origHtml = escapeHtml(b.original_text || "");
         const romHtml = escapeHtml(b.romaji_text || "—");
         const transHtml = escapeHtml(b.translated_text || "");
@@ -14770,6 +14861,7 @@ Style & Localization Guidelines:
         blk.font_size = (!isNaN(parsed) && parsed >= 6) ? parsed : null;
         blk._dirtyPreview = true;
         clientEditRevision++;
+        hasPendingUnsavedPageEdits = true;
       }
       if (popupBlockId === blockId) {
         const pFs = document.getElementById("popup-fs-select");
@@ -14791,6 +14883,7 @@ Style & Localization Guidelines:
         blk.is_deleted = !val.trim();
         blk._dirtyPreview = true;
         clientEditRevision++;
+        hasPendingUnsavedPageEdits = true;
       }
       if (popupBlockId === blockId) {
         const pTa = document.getElementById("popup-textarea");
@@ -14807,21 +14900,27 @@ Style & Localization Guidelines:
       }
     }
 
-    async function saveEditedPageTranslation(opts = {}) {
+    function saveEditedPageTranslation(opts = {}) {
+      if (saveInFlight) {
+        pendingAutoSaveAfterCurrent = true;
+        return saveInFlight;
+      }
+      saveInFlight = writeEditedPage(opts).finally(() => { saveInFlight = null; });
+      return saveInFlight;
+    }
+
+    async function writeEditedPage(opts) {
       cancelIdleAutoSaveTimer();
       if (!selectedPage) return;
-      if (isSavingEdits) {
-        pendingAutoSaveAfterCurrent = true;
-        return;
-      }
       syncInputsToCurrentBlocks();
       if (!currentBlocks) return;
 
       const targetPage = selectedPage;
-      const targetRelPath = selectedPage.rel_path;
+      const restoring = opts.restoreRevision !== undefined;
 
       isSavingEdits = true;
-      hasPendingUnsavedPageEdits = false;
+      const wasDirty = hasPendingUnsavedPageEdits;
+      hasPendingUnsavedPageEdits = !restoring || wasDirty;
       const saveRevision = clientEditRevision;
       const snapshotBlocks = currentBlocks.map(b => ({
         ...b,
@@ -14844,6 +14943,10 @@ Style & Localization Guidelines:
       }
 
       const payload = {
+        expected_revision: targetPage.version?.revision,
+        restore_revision: opts.restoreRevision,
+        font_scale_pct: globalFontScalePct,
+        default_font: globalDefaultFont || undefined,
         source_path: targetPage.source_path,
         dest_path: targetPage.dest_path || null,
         source_dir: currentFolder || null,
@@ -14865,16 +14968,16 @@ Style & Localization Guidelines:
           body: JSON.stringify(payload)
         });
         const data = await res.json();
-        if (!res.ok) {
-          sayMiko(`Ошибка при сохранении: ${data.detail || "не удалось перерисовать страницу"}`);
-          return;
+        if (!res.ok || !data.saved_output_path) {
+          throw new Error(data.detail || "Сохранение не подтверждено");
         }
-
-        const stillOnTargetPage = Boolean(selectedPage && selectedPage.rel_path === targetRelPath);
+        const stillOnTargetPage = selectedPage === targetPage;
+        rememberVersion(targetPage, data.version);
+        document.getElementById("page-conflict").hidden = true;
 
         targetPage.dest_path = data.saved_output_path || targetPage.dest_path;
         targetPage.dest_exists = true;
-        targetPage.is_translated = true;
+        targetPage.is_translated = !data.version?.missing_blocks;
         targetPage.has_saved_blocks = true;
 
         const savedCleanBlocks = Array.isArray(data.blocks)
@@ -14882,6 +14985,7 @@ Style & Localization Guidelines:
           : snapshotBlocks.map(b => ({ ...b, _dirtyPreview: false }));
 
         if (stillOnTargetPage && clientEditRevision === saveRevision) {
+          hasPendingUnsavedPageEdits = false;
           if (Array.isArray(data.blocks)) {
             const byId = new Map(currentBlocks.map(b => [b.id, b]));
             currentBlocks = data.blocks.map(nb => {
@@ -14914,7 +15018,7 @@ Style & Localization Guidelines:
           if (popupBlockId && !isTypingInEditor) {
             populateInlinePopup(popupBlockId);
           }
-        } else {
+        } else if (!stillOnTargetPage) {
           targetPage.blocks = savedCleanBlocks;
         }
 
@@ -14925,9 +15029,10 @@ Style & Localization Guidelines:
 
         // Синхронизируем счетчик в списке страниц слева без повторного вызова selectPage()
         if (folderPages) {
-          const fp = folderPages.find(x => x.rel_path === targetRelPath);
-          if (fp) {
-            fp.is_translated = true;
+          const fp = folderPages.find(x => samePage(x, targetPage));
+          if (fp && clientEditRevision === saveRevision) {
+            rememberVersion(fp, data.version);
+            fp.is_translated = targetPage.is_translated;
             fp.dest_exists = true;
             fp.dest_path = targetPage.dest_path;
             fp.has_saved_blocks = true;
@@ -14942,11 +15047,17 @@ Style & Localization Guidelines:
           }
         }
 
-        if (stillOnTargetPage) {
-          sayMiko(`Готово за ${data.processing_time_sec}с! Изменения на странице «${targetPage.rel_path}» вшиты в картинку и сохранены! 💾🌸`);
+        if (stillOnTargetPage && clientEditRevision === saveRevision) {
+          sayMiko((restoring ? "Версия восстановлена. " : "Сохранено. ") + targetPage.rel_path);
         }
+        return true;
       } catch (e) {
-        sayMiko(`Ошибка связи при сохранении страницы: ${e.message}`);
+        if (selectedPage === targetPage) {
+          if (restoring) hasPendingUnsavedPageEdits = wasDirty || clientEditRevision !== saveRevision;
+          document.getElementById("page-conflict").hidden = false;
+        }
+        sayMiko("Сохранение не подтверждено. " + e.message);
+        return false;
       } finally {
         isSavingEdits = false;
         if (saveBtn) {
@@ -14955,9 +15066,10 @@ Style & Localization Guidelines:
         }
         const pill = document.getElementById("autosave-status-pill");
         if (pill) {
-          pill.className = "autosave-status-pill";
+          pill.className = hasPendingUnsavedPageEdits ? "autosave-status-pill active" : "autosave-status-pill";
+          if (hasPendingUnsavedPageEdits) pill.textContent = "Есть несохранённые правки · Ctrl+S";
         }
-        const stillOnTargetFinally = Boolean(selectedPage && selectedPage.rel_path === targetRelPath);
+        const stillOnTargetFinally = selectedPage === targetPage;
         if (stillOnTargetFinally && (pendingAutoSaveAfterCurrent || clientEditRevision !== saveRevision)) {
           pendingAutoSaveAfterCurrent = false;
           if (uiSettings.auto_save_after_idle !== false && !isUserTypingInTextEditor()) {
@@ -15347,6 +15459,7 @@ Style & Localization Guidelines:
       activeMaskStrokeState.lastY = imgY;
       block._dirtyPreview = true;
       clientEditRevision++;
+      hasPendingUnsavedPageEdits = true;
     }
 
     window.addEventListener("pointermove", (ev) => {
@@ -15434,10 +15547,12 @@ Style & Localization Guidelines:
       );
 
       try {
+        const requestPage = selectedPage, requestEdit = clientEditRevision;
         const res = await fetch("/translate_manual_region", {
           method: "POST",
           headers: {"Content-Type": "application/json"},
           body: JSON.stringify({
+            expected_revision: selectedPage?.version?.revision,
             source_path: selectedPage.source_path,
             dest_path: selectedPage.dest_path || null,
             source_dir: currentFolder || null,
@@ -15461,8 +15576,9 @@ Style & Localization Guidelines:
           return;
         }
 
+        if (!acceptPageResponse(requestPage, requestEdit, data)) return;
         selectedPage.dest_path = data.saved_output_path || selectedPage.dest_path;
-        selectedPage.is_translated = true;
+        selectedPage.is_translated = !data.version?.missing_blocks;
         if (Array.isArray(data.blocks)) {
           currentBlocks = data.blocks.map(b => ({ ...b }));
           selectedPage.blocks = currentBlocks;
@@ -15507,10 +15623,12 @@ Style & Localization Guidelines:
       );
 
       try {
+        const requestPage = selectedPage, requestEdit = clientEditRevision;
         const res = await fetch("/retranslate_single_block", {
           method: "POST",
           headers: {"Content-Type": "application/json"},
           body: JSON.stringify({
+            expected_revision: selectedPage?.version?.revision,
             source_path: selectedPage.source_path,
             dest_path: selectedPage.dest_path || null,
             source_dir: currentFolder || null,
@@ -15533,8 +15651,9 @@ Style & Localization Guidelines:
           sayMiko(`Ошибка доперевода блока #${blockId}: ${data.detail || "ошибка"}`);
           return;
         }
+        if (!acceptPageResponse(requestPage, requestEdit, data)) return;
         selectedPage.dest_path = data.saved_output_path || selectedPage.dest_path;
-        selectedPage.is_translated = true;
+        selectedPage.is_translated = !data.version?.missing_blocks;
         if (Array.isArray(data.blocks)) {
           currentBlocks = data.blocks.map(b => ({ ...b }));
           selectedPage.blocks = currentBlocks;
@@ -15708,7 +15827,7 @@ Style & Localization Guidelines:
     }
 
     function formatPinBadgeText(b) {
-      const isDel = Boolean(b.is_deleted) || !(b.translated_text || "").trim();
+      const isDel = Boolean(b.is_deleted);
       if (isDel) return `#${b.id} (ориг)`;
       const fs = b.font_size ? `${b.font_size}px` : `~${estimateAutoFontSizeForBox(b)}px`;
       return `#${b.id} · ${fs}`;
@@ -15770,6 +15889,7 @@ Style & Localization Guidelines:
       blk.font_size = null;
       blk._dirtyPreview = true;
       clientEditRevision++;
+      hasPendingUnsavedPageEdits = true;
       updateSingleBlockCardControls(blockId);
       updatePinDomForBlock(blockId);
       if (popupBlockId === blockId) populateInlinePopup(blockId);
@@ -15866,7 +15986,7 @@ Style & Localization Guidelines:
       if (!blk) return;
       ensureBlockCleanBbox(blk);
       const isMod = isBlockBboxModified(blk);
-      const isDel = Boolean(blk.is_deleted) || !(blk.translated_text || "").trim();
+      const isDel = Boolean(blk.is_deleted);
       const estFs = estimateAutoFontSizeForBox(blk);
       const useUpper = Boolean(document.getElementById("chk-uppercase")?.checked);
       const dispText = useUpper ? String(blk.translated_text || "").toUpperCase() : String(blk.translated_text || "");
@@ -15939,7 +16059,7 @@ Style & Localization Guidelines:
           const widthPct = Math.max(1.5, Math.min(100 - leftPct, ((x2 - x1) / nw) * 100));
           const heightPct = Math.max(1.5, Math.min(100 - topPct, ((y2 - y1) / nh) * 100));
 
-          const isDel = Boolean(b.is_deleted) || !(b.translated_text || "").trim();
+          const isDel = Boolean(b.is_deleted);
           const isMod = isBlockBboxModified(b);
           const estFs = estimateAutoFontSizeForBox(b);
           const dispText = useUpper ? String(b.translated_text || "").toUpperCase() : String(b.translated_text || "");
@@ -16160,6 +16280,7 @@ Style & Localization Guidelines:
             liveB.is_deleted = false;
             liveB._dirtyPreview = true;
             clientEditRevision++;
+            hasPendingUnsavedPageEdits = true;
 
             pin.classList.add("wheeling-pin");
             wheelPendingBlockId = b.id;
@@ -16255,6 +16376,7 @@ Style & Localization Guidelines:
 
       st.block._dirtyPreview = true;
       clientEditRevision++;
+      hasPendingUnsavedPageEdits = true;
 
       if (!pinDragRafId) {
         pinDragRafId = requestAnimationFrame(() => {
@@ -16467,9 +16589,14 @@ Style & Localization Guidelines:
           return;
         }
         if (data.status === "cancelled" || !data.file_path) return;
+        if (!(await flushPendingPageSaveBeforeLeave())) return;
+        currentFolder = "";
+        folderPages = [];
+        currentBlocks = [];
         selectedPage = {
           index: 1,
           rel_path: data.filename,
+          version: undefined,
           filename: data.filename,
           source_path: data.file_path,
           dest_path: "",
@@ -16497,6 +16624,7 @@ Style & Localization Guidelines:
 
     async function translateSelectedPage() {
       if (!selectedPage) return;
+      if (!(await flushPendingPageSaveBeforeLeave())) return;
       if (currentBlocks && currentBlocks.length > 0) {
         syncInputsToCurrentBlocks();
         pushPageHistorySnapshot();
@@ -16508,7 +16636,9 @@ Style & Localization Guidelines:
         window.triggerKitsuneAppEvent("cook", "Колдую над страничкой, сейчас всё переведём~ 🍲✨", 6000);
       }
 
+      const requestPage = selectedPage, requestEdit = clientEditRevision;
       const payload = {
+        expected_revision: selectedPage?.version?.revision,
         file_path: selectedPage.source_path,
         source_dir: currentFolder || null,
         lang: document.getElementById("sel-source-lang").value,
@@ -16542,8 +16672,9 @@ Style & Localization Guidelines:
           return;
         }
 
+        if (!acceptPageResponse(requestPage, requestEdit, data)) return;
         selectedPage.dest_path = data.saved_output_path || selectedPage.dest_path;
-        selectedPage.is_translated = true;
+        selectedPage.is_translated = !data.version?.missing_blocks;
         if (Array.isArray(data.blocks)) {
           currentBlocks = data.blocks.map(b => ({ ...b }));
           selectedPage.blocks = currentBlocks;
@@ -16606,7 +16737,7 @@ Style & Localization Guidelines:
       }
     }
 
-    async function onPrimaryFolderButtonClick() {
+    async function onPrimaryFolderButtonClick(resume = false) {
       if (isJobRunning) {
         const mainBtn = document.getElementById("btn-primary-folder");
         if (mainBtn) {
@@ -16623,16 +16754,20 @@ Style & Localization Guidelines:
         if (!currentFolder) return;
       }
 
+      if (!(await flushPendingPageSaveBeforeLeave())) return;
       const sbSkip = document.getElementById("chk-sidebar-skip-existing");
       const modalSkip = document.getElementById("chk-skip-existing");
       const skipExistingChecked = sbSkip ? sbSkip.checked : (modalSkip ? modalSkip.checked : true);
       const forceChk = document.getElementById("chk-force-retranslate");
-      const shouldForceRetranslate = Boolean(forceChk && forceChk.checked);
+      const shouldForceRetranslate = !resume && Boolean(forceChk && forceChk.checked);
       const allAlreadyDone = Array.isArray(folderPages) && folderPages.length > 0 && folderPages.every(p => Boolean(p.is_translated));
       // Если все страницы помечены готовыми или снята галочка "Пропускать готовые", не пропускаем файлы (skip_existing=false),
       // НО сохраняем кэш переводов (force_retranslate=false), если пользователь явно не включил "Принудительно заново"!
-      const effectiveSkipExisting = (shouldForceRetranslate || allAlreadyDone) ? false : skipExistingChecked;
+      const effectiveSkipExisting = resume || (!shouldForceRetranslate && !allAlreadyDone && skipExistingChecked);
+      const retry = document.getElementById("lm-btn-resume")?.retry;
+      if (resume && (retry?.folder !== currentFolder || retry.lang !== targetLang)) return;
       const payload = {
+        selected_files: resume && retry.files?.length ? retry.files : undefined,
         folder_path: currentFolder,
         lang: document.getElementById("sel-source-lang").value,
         target_lang: targetLang,
@@ -16816,6 +16951,14 @@ Style & Localization Guidelines:
       if (closeBtn) closeBtn.style.display = isActive ? "none" : "inline-block";
 
       const badgeEl = document.getElementById("lm-run-badge");
+      const resumeBtn = document.getElementById("lm-btn-resume");
+      if (resumeBtn) {
+        resumeBtn.hidden = !["partial", "error", "stopped"].includes(status) || !currentFolder ||
+          st.source_dir !== currentFolder || st.target_lang !== targetLang;
+        const files = [...new Set([...(st.failed_files || []), ...(st.incomplete_files || [])])];
+        resumeBtn.retry = { folder: st.source_dir, lang: st.target_lang, files: status === "stopped" ? [] : files };
+        resumeBtn.textContent = status === "stopped" ? "Продолжить перевод" : "Повторить пропуски" + (files.length ? " · " + files.length + " стр." : "");
+      }
       if (badgeEl) {
         const bIdx = Number(live.batch_index || 0);
         const bTot = Number(live.batches_total || 0);
@@ -16826,6 +16969,8 @@ Style & Localization Guidelines:
           badgeEl.textContent = bTot > 0 ? `Пачка ${bIdx}/${bTot}${stShort}` : `В работе${stShort}`;
         } else if (status === "completed") {
           badgeEl.textContent = "✅ Перевод завершён";
+        } else if (status === "partial") {
+          badgeEl.textContent = "Пропуски · страниц с ошибкой " + (st.failed_files?.length || 0) + " · реплик без перевода " + (st.missing_blocks || 0);
         } else if (status === "stopped") {
           badgeEl.textContent = "⏸ Пауза";
         } else {
@@ -16835,7 +16980,7 @@ Style & Localization Guidelines:
 
       const totEl = document.getElementById("lm-total-elapsed");
       if (totEl) {
-        totEl.textContent = `${formatLiveDuration(st.elapsed_sec)} · ${st.current || 0}/${st.total || 0}`;
+        totEl.textContent = `${formatLiveDuration(st.elapsed_sec)} · ${st.current ?? st.done ?? 0}/${st.total || 0}`;
       }
 
       const curOrderIdx = LM_STAGE_ORDER.indexOf(curStage);
@@ -17138,14 +17283,17 @@ Style & Localization Guidelines:
         if (wasRunning) {
           if (status === "completed") {
             sayMiko(`🎉 Глава полностью переведена (${cur}/${total} стр. за ${formatLiveDuration(st.elapsed_sec)})! Все страницы обновлены ✨`);
+          } else if (status === "partial") {
+            sayMiko(st.message + " Нажмите «Повторить пропуски».");
           } else if (status === "stopped") {
-            sayMiko(`⏸ Перевод остановлен на ${cur}/${total} стр. Весь прогресс сохранён!`);
+            sayMiko(st.message || "Перевод остановлен");
           } else if (status === "error") {
             sayMiko(`⚠️ Ошибка перевода: ${st.message || "проверьте лог операций"}`);
           }
         }
         if ((wasRunning || status === "completed" || status === "stopped") && currentFolder) {
           await inspectCurrentFolder({ preserveCurrentSelection: true });
+          if (status === "partial" || status === "error" || status === "stopped") sayMiko(st.message + " Продолжение сохранит готовые реплики.");
           if (wasRunning && status === "completed") {
             openChapterQaInspector(true);
           }
@@ -17911,7 +18059,7 @@ Style & Localization Guidelines:
           }
           renderLiveMonitor(st);
           connectFolderLiveStream();
-        } else if ((st.status === "completed" || st.status === "stopped" || st.status === "error") && st.live?.run_id) {
+        } else if (["partial","completed","stopped","error"].includes(st.status) && st.live?.run_id) {
           renderLiveMonitor(st);
         }
       } catch (err) {
@@ -18464,7 +18612,11 @@ Style & Localization Guidelines:
         flushUxTelemetryQueue(true);
       }
     });
-    window.addEventListener("beforeunload", () => {
+    window.addEventListener("beforeunload", (event) => {
+      if (isSavingEdits || hasPendingUnsavedPageEdits) {
+        event.preventDefault();
+        event.returnValue = "";
+      }
       flushUxTelemetryQueue(true);
     });
 

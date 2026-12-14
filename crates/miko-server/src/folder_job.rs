@@ -1,8 +1,10 @@
+use crate::page_store as store;
+pub use crate::page_store::save_manifest;
 use crate::AppState;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
-use miko_cleaner::{compute_clean_state_hash_opts, CleanOptions, RustCleanerEngine};
+use miko_cleaner::{CleanOptions, RustCleanerEngine};
 use miko_core::models::normalize_clean_bbox;
 use miko_core::security::reject_unc_path;
 use miko_core::{FolderJobState, TextBlock};
@@ -10,8 +12,8 @@ use miko_ocr::{OcrOptions, RustOcrEngine};
 use miko_renderer::RenderOptions;
 use miko_translator::{
     builtin_canon_en, builtin_fandom_db, extract_series_hint_from_path, is_explicit_nsfw_line,
-    kana_to_romaji, merge_glossaries, merge_overrides, strip_model_prefix, ChapterAnalysis,
-    QaMode, TranslateBatchRequest, TranslateRunControl,
+    kana_to_romaji, merge_glossaries, merge_overrides, strip_model_prefix, ChapterAnalysis, QaMode,
+    TranslateBatchRequest, TranslateRunControl,
 };
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
@@ -28,6 +30,8 @@ const MAX_JOB_LOGS: usize = 80;
 
 #[derive(Clone)]
 struct PrePage {
+    revision: u64,
+    source_stamp: Value,
     global_idx: usize,
     fname: String,
     img_path: PathBuf,
@@ -242,12 +246,12 @@ fn is_supported_img(p: &Path) -> bool {
     })
 }
 
-fn file_mtime_secs(p: &Path) -> i64 {
+pub(crate) fn file_stamp_ns(p: &Path) -> i64 {
     std::fs::metadata(p)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
+        .map(|d| d.as_nanos() as i64)
         .unwrap_or(0)
 }
 
@@ -360,22 +364,10 @@ pub fn manifest_path(output_dir: &Path) -> PathBuf {
 }
 
 pub fn load_manifest(output_dir: &Path) -> Value {
-    let p = manifest_path(output_dir);
-    let Ok(raw) = std::fs::read_to_string(&p) else {
-        return json!({ "pages": {}, "phrase_cache": {}, "ocr_prepass": {} });
-    };
-    let mut val = serde_json::from_str::<Value>(&raw)
-        .unwrap_or_else(|_| json!({ "pages": {}, "phrase_cache": {}, "ocr_prepass": {} }));
-    if !val.get("pages").is_some_and(|v| v.is_object()) {
-        val["pages"] = json!({});
-    }
-    if !val.get("phrase_cache").is_some_and(|v| v.is_object()) {
-        val["phrase_cache"] = json!({});
-    }
-    if !val.get("ocr_prepass").is_some_and(|v| v.is_object()) {
-        val["ocr_prepass"] = json!({});
-    }
-    val
+    store::read(output_dir).unwrap_or_else(|e| {
+        tracing::error!("{e}");
+        json!({"load_error":e.to_string()})
+    })
 }
 
 pub(crate) fn is_page_fully_translated_in_manifest(
@@ -384,8 +376,15 @@ pub(crate) fn is_page_fully_translated_in_manifest(
     dest_path: &Path,
     target_lang: &str,
 ) -> bool {
-    let dest_size = std::fs::metadata(dest_path).map(|m| m.len()).unwrap_or(0);
-    if !dest_path.is_file() || dest_size <= 128 {
+    let page = &manifest["pages"][fname];
+    if !dest_path.is_file()
+        || page["needs_render"] == true
+        || (!page["output_stamp"].is_null() && page["output_stamp"] != store::stamp(dest_path))
+        || page["target_lang"]
+            .as_str()
+            .is_some_and(|l| !l.eq_ignore_ascii_case(target_lang))
+        || (page["output_stamp"].is_null() && image::image_dimensions(dest_path).is_err())
+    {
         return false;
     }
     let Some(blocks_arr) = manifest
@@ -395,7 +394,7 @@ pub(crate) fn is_page_fully_translated_in_manifest(
         .and_then(|m| m.get("blocks"))
         .and_then(|v| v.as_array())
     else {
-        return true;
+        return false;
     };
     let is_romaji = target_lang.trim().eq_ignore_ascii_case("romaji");
     for item in blocks_arr {
@@ -439,17 +438,28 @@ fn compute_ocr_opts_sig(opts: &OcrOptions) -> String {
     hex::encode(digest)[..16].to_string()
 }
 
-pub fn save_manifest(output_dir: &Path, manifest: &Value) -> std::io::Result<()> {
-    std::fs::create_dir_all(output_dir)?;
-    let target = manifest_path(output_dir);
-    let tmp = output_dir.join(".translation_state.tmp.json");
-    let body = serde_json::to_vec_pretty(manifest).map_err(std::io::Error::other)?;
-    std::fs::write(&tmp, body)?;
-    if target.exists() {
-        let _ = std::fs::remove_file(&target);
-    }
-    std::fs::rename(&tmp, &target)?;
-    Ok(())
+pub(crate) fn needs_translation(b: &TextBlock, lang: &str) -> bool {
+    !b.is_deleted
+        && !b.original_text.trim().is_empty()
+        && b.translated_text.trim().is_empty()
+        && !lang.eq_ignore_ascii_case("romaji")
+        && !miko_core::is_text_already_in_target_lang(b.original_text.trim(), lang)
+}
+fn reset_flags(state: &AppState) {
+    state.folder_stop_flag.store(false, AtomicOrd::SeqCst);
+    state.folder_pause_flag.store(false, AtomicOrd::SeqCst);
+    state
+        .folder_pause_after_page
+        .store(false, AtomicOrd::SeqCst);
+}
+fn next_run_id() -> String {
+    format!(
+        "rs_{}",
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    )
 }
 
 pub fn push_folder_state(state: &AppState, mutator: impl FnOnce(&mut FolderJobState)) {
@@ -650,6 +660,9 @@ pub struct BatchFolderReport {
     pub total: usize,
     pub processed: usize,
     pub skipped: usize,
+    pub failed_files: Vec<String>,
+    pub incomplete_files: Vec<String>,
+    pub missing_blocks: usize,
     pub total_ms: u128,
     pub output_dir: String,
 }
@@ -659,16 +672,25 @@ pub async fn process_chapter_folder_sync(
     state: Arc<AppState>,
     opts: BatchFolderOptions,
 ) -> Result<BatchFolderReport, String> {
+    let _slot = state
+        .folder_slot
+        .clone()
+        .try_lock_owned()
+        .map_err(|_| "Перевод уже выполняется")?;
+    reset_flags(&state);
+    run_chapter(state, opts, next_run_id()).await
+}
+
+async fn run_chapter(
+    state: Arc<AppState>,
+    opts: BatchFolderOptions,
+    run_id: String,
+) -> Result<BatchFolderReport, String> {
     let t_batch = Instant::now();
     std::fs::create_dir_all(&opts.output_dir).map_err(|e| e.to_string())?;
     let _ = state.allowed_roots.register_root(&opts.source_dir);
     let _ = state.allowed_roots.register_root(&opts.output_dir);
 
-    state.folder_stop_flag.store(false, AtomicOrd::SeqCst);
-    state.folder_pause_flag.store(false, AtomicOrd::SeqCst);
-    state
-        .folder_pause_after_page
-        .store(false, AtomicOrd::SeqCst);
     state.translator.reset_censorship_bypass();
     if let Ok(mut dyn_m) = state.folder_dynamic_model.write() {
         *dyn_m = opts
@@ -685,19 +707,16 @@ pub async fn process_chapter_folder_sync(
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let existing_run_id = state.folder_job.read().ok().and_then(|j| {
-        if matches!(j.status.as_str(), "starting" | "running") {
-            j.live
-                .get("run_id")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        } else {
-            None
-        }
-    });
-    let run_id = existing_run_id.unwrap_or_else(|| format!("rs_{}", unix_ts_now() % 100_000));
-    let mut manifest = load_manifest(&opts.output_dir);
+    let mut manifest = store::read(&opts.output_dir).map_err(|e| e.to_string())?;
+    if opts.source_dir.canonicalize().ok() == opts.output_dir.canonicalize().ok() {
+        return Err("Папка вывода совпадает с оригиналом".to_owned());
+    }
+    if manifest["target_lang"]
+        .as_str()
+        .is_some_and(|l| !l.eq_ignore_ascii_case(&opts.target_lang))
+    {
+        return Err("У папки результата другой язык перевода".to_owned());
+    }
     manifest["source_dir"] = json!(opts.source_dir.to_string_lossy());
     manifest["target_lang"] = json!(opts.target_lang);
 
@@ -712,9 +731,15 @@ pub async fn process_chapter_folder_sync(
     );
 
     push_folder_state(&state, |j| {
+        if state.folder_stop_flag.load(AtomicOrd::SeqCst) {
+            return;
+        }
         j.status = "running".to_string();
         j.total = total;
         j.done = 0;
+        j.failed_files.clear();
+        j.incomplete_files.clear();
+        j.missing_blocks = 0;
         j.elapsed_sec = 0;
         j.current_file.clear();
         j.phase = "ocr".to_string();
@@ -795,7 +820,9 @@ pub async fn process_chapter_folder_sync(
 
     let mut processed = 0usize;
     let mut skipped = 0usize;
-    let mut failed_pages = 0usize;
+    let mut failed_files = Vec::new();
+    let mut incomplete_files = Vec::new();
+    let mut missing_blocks = 0usize;
     let mut stopped_early = false;
     let mut rolling_context: Vec<String> = Vec::new();
     let mut chapter_brief_str = String::new();
@@ -816,7 +843,6 @@ pub async fn process_chapter_folder_sync(
     let batch_sz = (cfg.batch_pages.clamp(1, 100) as usize).max(1);
     let use_two_phase = cfg.chapter_prepass;
 
-
     // Вспомогательный шаг OCR одной страницы БЕЗ удержания RgbImage в памяти между фазами
     let ocr_single_page = |idx: usize,
                            img_path: &PathBuf,
@@ -828,7 +854,15 @@ pub async fn process_chapter_folder_sync(
         let run_id = run_id.clone();
         let step_started_ms = step_started_ms.clone();
         let img_path = img_path.clone();
-        let m_pages_blocks = if !opts.force_retranslate {
+        let key = img_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("page.png");
+        let old = &manifest_ref["pages"][key];
+        let revision = store::revision(old);
+        let no_page = old.is_null();
+        let source_stamp = store::stamp(&img_path);
+        let m_pages_blocks = if !opts.force_retranslate && store::current(old, &img_path) {
             manifest_ref["pages"]
                 .get(
                     img_path
@@ -862,6 +896,13 @@ pub async fn process_chapter_folder_sync(
                 .unwrap_or("page.png")
                 .to_string();
             let dest_path = opts.output_dir.join(&fname);
+            if no_page
+                && !opts.force_retranslate
+                && dest_path.is_file()
+                && image::image_dimensions(&dest_path).is_ok()
+            {
+                return Err(format!("Не перезаписан файл без данных перевода {fname}. Для замены выберите перевод заново."));
+            }
             let cur_cfg = state
                 .config
                 .read()
@@ -885,7 +926,7 @@ pub async fn process_chapter_folder_sync(
                 ..Default::default()
             };
             let ocr_sig = compute_ocr_opts_sig(&ocr_opts);
-            let mtime = file_mtime_secs(&img_path);
+            let mtime = file_stamp_ns(&img_path);
 
             if let Some(raw_arr) = m_pages_blocks {
                 if let Ok(mut saved_blocks) =
@@ -896,6 +937,8 @@ pub async fn process_chapter_folder_sync(
                     }
                     return Ok((
                         PrePage {
+                            revision,
+                            source_stamp,
                             global_idx: idx,
                             fname,
                             img_path,
@@ -913,7 +956,7 @@ pub async fn process_chapter_folder_sync(
                 let same_mtime = pre_val.get("mtime").and_then(|v| v.as_i64()) == Some(mtime);
                 let same_sig =
                     pre_val.get("ocr_opts_sig").and_then(|v| v.as_str()) == Some(ocr_sig.as_str());
-                if same_mtime && same_sig {
+                if same_mtime && same_sig && pre_val["source_stamp"] == source_stamp {
                     if let Some(raw_arr) = pre_val.get("blocks").and_then(|v| v.as_array()) {
                         if let Ok(mut pre_blocks) =
                             serde_json::from_value::<Vec<TextBlock>>(Value::Array(raw_arr.clone()))
@@ -923,6 +966,8 @@ pub async fn process_chapter_folder_sync(
                             }
                             return Ok((
                                 PrePage {
+                                    revision,
+                                    source_stamp,
                                     global_idx: idx,
                                     fname,
                                     img_path,
@@ -1043,11 +1088,14 @@ pub async fn process_chapter_folder_sync(
 
             let prepass_val = json!({
                 "blocks": blocks,
+                "source_stamp":source_stamp,
                 "mtime": mtime,
                 "ocr_opts_sig": ocr_sig,
             });
             Ok((
                 PrePage {
+                    revision,
+                    source_stamp,
                     global_idx: idx,
                     fname,
                     img_path,
@@ -1097,6 +1145,7 @@ pub async fn process_chapter_folder_sync(
 
             if opts.skip_existing
                 && !opts.force_retranslate
+                && store::current(&manifest["pages"][&fname], img_path)
                 && is_page_fully_translated_in_manifest(
                     &manifest,
                     &fname,
@@ -1107,7 +1156,7 @@ pub async fn process_chapter_folder_sync(
                 skipped += 1;
                 let el = t_batch.elapsed().as_secs();
                 push_folder_state(&state, |j| {
-                    j.done = idx + 1;
+                    j.done = processed + skipped - incomplete_files.len();
                     j.elapsed_sec = el;
                     j.current_file = fname.clone();
                     j.phase = "skipped".to_string();
@@ -1125,10 +1174,6 @@ pub async fn process_chapter_folder_sync(
                         None,
                     );
                 });
-                if state.folder_pause_after_page.load(AtomicOrd::SeqCst) {
-                    stopped_early = true;
-                    break 'prepass_loop;
-                }
                 continue;
             }
 
@@ -1138,13 +1183,13 @@ pub async fn process_chapter_folder_sync(
                         manifest["ocr_prepass"][&pre_page.fname] = p_json;
                         dirty_prepass += 1;
                         if dirty_prepass.is_multiple_of(8) {
-                            let _ = save_manifest(&opts.output_dir, &manifest);
+                            store::metadata(&opts.output_dir, &manifest)?;
                         }
                     }
                     prepass_pages_all.push(pre_page);
                 }
                 Err(err_msg) => {
-                    failed_pages += 1;
+                    failed_files.push(fname.clone());
                     tracing::error!("{}", err_msg);
                     let el_err = t_batch.elapsed().as_secs();
                     push_folder_state(&state, |j| {
@@ -1171,14 +1216,29 @@ pub async fn process_chapter_folder_sync(
         }
 
         if dirty_prepass > 0 {
-            let _ = save_manifest(&opts.output_dir, &manifest);
+            store::metadata(&opts.output_dir, &manifest)?;
         }
 
         if !stopped_early && !prepass_pages_all.is_empty() {
-            let all_blocks: Vec<TextBlock> = prepass_pages_all
+            let by_idx: HashMap<_, _> = prepass_pages_all
                 .iter()
-                .flat_map(|p| p.blocks.iter().cloned())
+                .map(|p| (p.global_idx, p))
                 .collect();
+            let mut all_blocks = Vec::new();
+            for (idx, path) in opts.images.iter().enumerate() {
+                if let Some(p) = by_idx.get(&idx) {
+                    all_blocks.extend(p.blocks.iter().cloned());
+                } else if let Ok(k) = store::key(path) {
+                    let page = &manifest["pages"][k];
+                    if store::current(page, path) {
+                        if let Ok(b) =
+                            serde_json::from_value::<Vec<TextBlock>>(page["blocks"].clone())
+                        {
+                            all_blocks.extend(b);
+                        }
+                    }
+                }
+            }
             let series_hint = extract_series_hint_from_path(&opts.source_dir);
             let merged_canon = merge_overrides(builtin_canon_en(), &canon_overrides);
             let analysis = ChapterAnalysis::build(
@@ -1202,7 +1262,7 @@ pub async fn process_chapter_folder_sync(
                 manifest["name_lock"] = json!([]);
             }
             manifest["chapter_analysis"] = json!(analysis);
-            let _ = save_manifest(&opts.output_dir, &manifest);
+            store::metadata(&opts.output_dir, &manifest)?;
 
             chapter_brief_str = analysis.chapter_brief(600);
             let selected = state
@@ -1468,6 +1528,7 @@ pub async fn process_chapter_folder_sync(
 
                 if opts.skip_existing
                     && !opts.force_retranslate
+                    && store::current(&manifest["pages"][&fname], img_path)
                     && is_page_fully_translated_in_manifest(
                         &manifest,
                         &fname,
@@ -1478,7 +1539,7 @@ pub async fn process_chapter_folder_sync(
                     skipped += 1;
                     let el = t_batch.elapsed().as_secs();
                     push_folder_state(&state, |j| {
-                        j.done = idx + 1;
+                        j.done = processed + skipped - incomplete_files.len();
                         j.elapsed_sec = el;
                         j.current_file = fname.clone();
                         j.phase = "skipped".to_string();
@@ -1500,10 +1561,6 @@ pub async fn process_chapter_folder_sync(
                             obj.insert("batches_total".into(), json!(batches_total));
                         }
                     });
-                    if state.folder_pause_after_page.load(AtomicOrd::SeqCst) {
-                        stopped_early = true;
-                        break 'batch_loop;
-                    }
                     continue;
                 }
 
@@ -1524,7 +1581,7 @@ pub async fn process_chapter_folder_sync(
                         prepared_pages.push(pre_page);
                     }
                     Err(err_msg) => {
-                        failed_pages += 1;
+                        failed_files.push(fname.clone());
                         tracing::error!("{}", err_msg);
                         let el_err = t_batch.elapsed().as_secs();
                         push_folder_state(&state, |j| {
@@ -1550,7 +1607,7 @@ pub async fn process_chapter_folder_sync(
                 }
             }
             if dirty_legacy_prepass {
-                let _ = save_manifest(&opts.output_dir, &manifest);
+                store::metadata(&opts.output_dir, &manifest)?;
             }
         }
 
@@ -1572,6 +1629,42 @@ pub async fn process_chapter_folder_sync(
         }
 
         // --- ЭТАП 3: Пакетный перевод реплик пачки с `NameLock`, `Canon` и `lookahead` ---
+        if rolling_context.is_empty() && !opts.force_retranslate {
+            if let Some(first) = prepared_pages.first() {
+                for src in opts.images[..first.global_idx].iter().rev() {
+                    let Ok(k) = store::key(src) else { continue };
+                    let saved = &manifest["pages"][k];
+                    if !store::current(saved, src) {
+                        continue;
+                    }
+                    if let Some(arr) = saved["blocks"].as_array() {
+                        for b in arr.iter().rev() {
+                            let (o, t) = (
+                                b["original_text"].as_str().unwrap_or("").trim(),
+                                b["translated_text"].as_str().unwrap_or("").trim(),
+                            );
+                            let local_only = cfg.preflight_nsfw_split
+                                && (is_explicit_nsfw_line(builtin_canon_en(), o)
+                                    || is_explicit_nsfw_line(builtin_canon_en(), t));
+                            if !local_only
+                                && b["is_deleted"] != true
+                                && !o.is_empty()
+                                && !t.is_empty()
+                            {
+                                rolling_context.push(format!("{o} => {t}"))
+                            }
+                            if rolling_context.len() == 16 {
+                                break;
+                            }
+                        }
+                    }
+                    if rolling_context.len() == 16 {
+                        break;
+                    }
+                }
+                rolling_context.reverse();
+            }
+        }
         let cur_cfg = state
             .config
             .read()
@@ -1631,14 +1724,14 @@ pub async fn process_chapter_folder_sync(
             .filter(|(_, b)| {
                 !b.is_deleted
                     && !b.original_text.trim().is_empty()
-                    && (opts.mock_text.is_some() || b.translated_text.trim().is_empty())
+                    && b.translated_text.trim().is_empty()
+                    && (opts.target_lang.eq_ignore_ascii_case("romaji")
+                        || needs_translation(b, &opts.target_lang))
             })
             .map(|(i, _)| i)
             .collect();
 
-        if !combined_blocks.is_empty()
-            && (!to_translate_indices.is_empty() || prefetch_hits > 0)
-        {
+        if !combined_blocks.is_empty() && (!to_translate_indices.is_empty() || prefetch_hits > 0) {
             let b_cnt = to_translate_indices.len();
             let first_pg = prepared_pages
                 .first()
@@ -1656,7 +1749,8 @@ pub async fn process_chapter_folder_sync(
             let first_fname = prepared_pages[0].fname.clone();
 
             if let Some(ref mock) = opts.mock_text {
-                for b in &mut combined_blocks {
+                for &i in &to_translate_indices {
+                    let b = &mut combined_blocks[i];
                     if !b.is_deleted && !b.original_text.trim().is_empty() {
                         b.translated_text = mock.clone();
                         if b.romaji_text.trim().is_empty() {
@@ -1713,18 +1807,22 @@ pub async fn process_chapter_folder_sync(
                 {
                     let (next_start, next_end) = batch_ranges[batch_idx + 1];
                     let next_look_cap = cur_cfg.lookahead_lines.clamp(0, 8) as usize;
-                    let next_lookahead = collect_lookahead(&prepass_pages_all[next_end..], next_look_cap);
+                    let next_lookahead =
+                        collect_lookahead(&prepass_pages_all[next_end..], next_look_cap);
                     let merged_canon_pf = if !canon_overrides.is_empty() {
                         Some(merge_overrides(builtin_canon_en(), &canon_overrides))
                     } else {
                         None
                     };
-                    let canon_ref = merged_canon_pf.as_ref().unwrap_or_else(|| builtin_canon_en());
+                    let canon_ref = merged_canon_pf
+                        .as_ref()
+                        .unwrap_or_else(|| builtin_canon_en());
                     let mut pf_positions = Vec::new();
                     let mut pf_blocks: Vec<TextBlock> = Vec::new();
                     for np in &prepass_pages_all[next_start..next_end] {
                         if opts.skip_existing
                             && !opts.force_retranslate
+                            && store::current(&manifest["pages"][&np.fname], &np.img_path)
                             && is_page_fully_translated_in_manifest(
                                 &manifest,
                                 &np.fname,
@@ -1735,7 +1833,7 @@ pub async fn process_chapter_folder_sync(
                             continue;
                         }
                         for (i, b) in np.blocks.iter().enumerate() {
-                            if b.is_deleted || (!opts.force_retranslate && !b.translated_text.trim().is_empty()) {
+                            if !needs_translation(b, &opts.target_lang) {
                                 continue;
                             }
                             let src = b.original_text.trim();
@@ -1800,7 +1898,8 @@ pub async fn process_chapter_folder_sync(
                             if live_cfg.cloud_only_no_local_fallback
                                 || live_model.starts_with("ollama::")
                                 || live_model.starts_with("llamacpp::")
-                                || strip_model_prefix(&live_model).1 != strip_model_prefix(&pf_model).1
+                                || strip_model_prefix(&live_model).1
+                                    != strip_model_prefix(&pf_model).1
                             {
                                 return Vec::new();
                             }
@@ -1824,7 +1923,8 @@ pub async fn process_chapter_folder_sync(
                                 glossary: pf_glossary,
                                 context_lines: Vec::new(),
                                 anti_censorship: pf_cfg_snap.anti_censorship_prompt,
-                                anti_censorship_custom_prompt: pf_cfg_snap.anti_censorship_custom_prompt,
+                                anti_censorship_custom_prompt: pf_cfg_snap
+                                    .anti_censorship_custom_prompt,
                                 custom_system_prompt: pf_cfg_snap.custom_system_prompt,
                                 custom_context_prompt: pf_ctx_custom,
                                 use_cache: pf_use_cache,
@@ -1968,7 +2068,8 @@ pub async fn process_chapter_folder_sync(
                     state.folder_stop_flag.clone(),
                     state.folder_stop_notify.clone(),
                 );
-                let review_enabled = local_review_enabled(&cur_cfg, &active_model, &opts.target_lang);
+                let review_enabled =
+                    local_review_enabled(&cur_cfg, &active_model, &opts.target_lang);
                 let template = TranslateBatchRequest {
                     blocks: Vec::new(),
                     target_lang: opts.target_lang.clone(),
@@ -2013,7 +2114,9 @@ pub async fn process_chapter_folder_sync(
                     _ = abort_fut => None,
                 };
                 if let Some(pf) = next_pf_setup {
-                    if !pf.triggered.load(AtomicOrd::SeqCst) || state.folder_stop_flag.load(AtomicOrd::SeqCst) {
+                    if !pf.triggered.load(AtomicOrd::SeqCst)
+                        || state.folder_stop_flag.load(AtomicOrd::SeqCst)
+                    {
                         pf.abort_untriggered.store(true, AtomicOrd::SeqCst);
                         pf.abort_notify.notify_waiters();
                     } else {
@@ -2030,9 +2133,7 @@ pub async fn process_chapter_folder_sync(
                             .iter()
                             .filter(|b| !b.translated_text.trim().is_empty())
                             .count();
-                        for (&orig_i, tr_blk) in
-                            to_translate_indices.iter().zip(tr_res.blocks)
-                        {
+                        for (&orig_i, tr_blk) in to_translate_indices.iter().zip(tr_res.blocks) {
                             combined_blocks[orig_i] = tr_blk;
                         }
                         active_model = tr_res.active_model;
@@ -2105,7 +2206,7 @@ pub async fn process_chapter_folder_sync(
                         }
                     }
                     Some(Err(err)) => {
-                        failed_pages += prepared_pages.len();
+                        failed_files.extend(prepared_pages.iter().map(|p| p.fname.clone()));
                         let warn_msg = format!(
                             "[ОШИБКА LLM] Пачка {b_num}/{batches_total} ({range_lbl}): не удалось перевести ({err})"
                         );
@@ -2132,7 +2233,7 @@ pub async fn process_chapter_folder_sync(
                         continue 'batch_loop;
                     }
                     None => {
-                        failed_pages += prepared_pages.len();
+                        failed_files.extend(prepared_pages.iter().map(|p| p.fname.clone()));
                         let warn_msg = format!(
                             "[ПРЕРВАНО] Пачка {b_num}/{batches_total} ({range_lbl}): запрос ИИ прерван пользователем"
                         );
@@ -2172,8 +2273,39 @@ pub async fn process_chapter_folder_sync(
                 rolling_context.drain(0..drain_n);
             }
 
-            for (p, &(start, len)) in prepared_pages.iter_mut().zip(page_slices.iter()) {
-                p.blocks = combined_blocks[start..start + len].to_vec();
+            // Save translated blocks before starting any potentially expensive render.
+            let mut drafts = Vec::new();
+            for (p, &(start, len)) in prepared_pages.iter_mut().zip(&page_slices) {
+                let next = &combined_blocks[start..start + len];
+                if next.iter().zip(&p.blocks).any(|(a, b)| {
+                    a.translated_text != b.translated_text || a.romaji_text != b.romaji_text
+                }) {
+                    let mut page = store::page_data(next);
+                    page["source_stamp"] = p.source_stamp.clone();
+                    page["model"] = json!(active_model);
+                    page["target_lang"] = json!(opts.target_lang);
+                    page["uppercase"] = json!(opts.uppercase);
+                    page["min_font_size"] = json!(opts.min_font_size);
+                    page["max_font_size"] = json!(opts.max_font_size);
+                    page["font_scale_pct"] = json!(cur_cfg.font_scale_pct);
+                    page["default_font"] = json!(cur_cfg.default_font);
+                    page["overflow_mode"] = json!(cur_cfg.overflow_mode);
+                    page["detected_lang"] = json!(detected_lang);
+                    drafts.push((p.fname.clone(), p.revision, page));
+                    p.revision += 1;
+                }
+                p.blocks = next.to_vec();
+            }
+            if !drafts.is_empty() {
+                let conflicts = store::checkpoint(&opts.output_dir, drafts)?;
+                for name in &conflicts {
+                    push_folder_state(&state, |j| {
+                        j.logs
+                            .push(format!("Конфликт версий {name}. Сохранена ручная правка."))
+                    });
+                }
+                prepared_pages.retain(|p| !conflicts.contains(&p.fname));
+                failed_files.extend(conflicts);
             }
         }
 
@@ -2209,11 +2341,10 @@ pub async fn process_chapter_folder_sync(
 
         for p in prepared_pages {
             if state.folder_stop_flag.load(AtomicOrd::SeqCst) {
-                let page_all_translated = p.blocks.iter().all(|b| {
-                    b.is_deleted
-                        || b.original_text.trim().is_empty()
-                        || !b.translated_text.trim().is_empty()
-                });
+                let page_all_translated = !p
+                    .blocks
+                    .iter()
+                    .any(|b| needs_translation(b, &opts.target_lang));
                 if !page_all_translated {
                     stopped_early = true;
                     break 'batch_loop;
@@ -2270,15 +2401,15 @@ pub async fn process_chapter_folder_sync(
             let scale_pct = render_cfg.font_scale_pct;
             let overflow_mode = render_cfg.overflow_mode.clone();
             let def_font_path = render_cfg.resolve_default_font_path(&state.base_dir);
-            let mtime = file_mtime_secs(&p.img_path);
+            let mtime = file_stamp_ns(&p.img_path);
 
-            let clean_render_task =
-                tokio::task::spawn_blocking(move || -> Result<(Vec<TextBlock>, u128), String> {
+            let clean_render_task = tokio::task::spawn_blocking(
+                move || -> Result<(Vec<TextBlock>, u128, Vec<u8>), String> {
                     let t_p = Instant::now();
                     if blocks.is_empty() {
-                        std::fs::copy(&src_p_clone, &dest_p_clone)
-                            .map_err(|e| format!("Ошибка копирования пустой страницы: {e}"))?;
-                        return Ok((blocks, t_p.elapsed().as_millis()));
+                        let bytes = std::fs::read(&src_p_clone).map_err(|e| e.to_string())?;
+                        image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+                        return Ok((blocks, t_p.elapsed().as_millis(), bytes));
                     }
                     let rgb = image::open(&src_p_clone)
                         .map_err(|e| format!("Ошибка чтения {src_p_clone:?}: {e}"))?
@@ -2322,29 +2453,17 @@ pub async fn process_chapter_folder_sync(
                         )
                         .map_err(|e| e.to_string())?;
 
-                    render_res
-                        .rendered
-                        .save(&dest_p_clone)
-                        .map_err(|e| format!("Ошибка сохранения {dest_p_clone:?}: {e}"))?;
+                    drop(cguard);
+                    let bytes = store::encode(&dest_p_clone, &render_res.rendered)?;
+                    Ok((blocks, t_p.elapsed().as_millis(), bytes))
+                },
+            )
+            .await;
 
-                    let hash = compute_clean_state_hash_opts(
-                        &blocks,
-                        &src_str,
-                        mtime,
-                        9,
-                        miko_cleaner::CLEAN_ALGO_VERSION,
-                        "balanced",
-                        true,
-                    );
-                    let _ = st_cr.db.save_page_state(&src_str, &hash, &blocks);
-                    Ok((blocks, t_p.elapsed().as_millis()))
-                })
-                .await;
-
-            let (blocks_after, page_ms) = match clean_render_task {
+            let (blocks_after, page_ms, bytes) = match clean_render_task {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(err)) => {
-                    failed_pages += 1;
+                    failed_files.push(fname.clone());
                     let err_msg = format!("[ОШИБКА РЕНДЕРА] {fname}: {err} — страница пропущена");
                     tracing::error!("{}", err_msg);
                     let el_err = t_batch.elapsed().as_secs();
@@ -2370,7 +2489,7 @@ pub async fn process_chapter_folder_sync(
                     continue;
                 }
                 Err(join_err) => {
-                    failed_pages += 1;
+                    failed_files.push(fname.clone());
                     let err_msg = format!(
                         "[ПАНИКА КЛИНЕРА/РЕНДЕРА] {fname}: {join_err} — страница пропущена"
                     );
@@ -2399,53 +2518,50 @@ pub async fn process_chapter_folder_sync(
                 }
             };
 
-            if let Some(pc) = manifest
-                .get_mut("phrase_cache")
-                .and_then(|v| v.as_object_mut())
-            {
-                let lang_low = opts.target_lang.to_ascii_lowercase();
-                for b in &blocks_after {
-                    let orig = b.original_text.trim();
-                    let tr = b.translated_text.trim();
-                    let rom = b.romaji_text.trim();
-                    if !orig.is_empty() && !tr.is_empty() {
-                        pc.insert(format!("{lang_low}||{orig}"), json!(tr));
-                    }
-                    if !orig.is_empty() && !rom.is_empty() {
-                        pc.insert(format!("romaji||{orig}"), json!(rom));
-                    }
-                }
+            let mut page = store::page_data(&blocks_after);
+            page["model"] = json!(active_model);
+            page["target_lang"] = json!(opts.target_lang);
+            page["detected_lang"] = json!(detected_lang);
+            page["uppercase"] = json!(opts.uppercase);
+            page["min_font_size"] = json!(opts.min_font_size);
+            page["max_font_size"] = json!(opts.max_font_size);
+            page["font_scale_pct"] = json!(scale_pct);
+            page["default_font"] = json!(render_cfg.default_font);
+            page["overflow_mode"] = json!(render_cfg.overflow_mode);
+            if let Err(err) = store::publish(
+                &p.img_path,
+                &p.dest_path,
+                p.revision,
+                &p.source_stamp,
+                page,
+                &bytes,
+            ) {
+                failed_files.push(fname.clone());
+                push_folder_state(&state, |j| {
+                    j.logs.push(format!("[Ошибка записи] {fname}: {err}"))
+                });
+                continue;
             }
-            let active_cnt = blocks_after.iter().filter(|b| !b.is_deleted).count();
-            let free_cnt = blocks_after
-                .iter()
-                .filter(|b| b.is_free_text && !b.is_deleted)
-                .count();
-            manifest["pages"][&fname] = json!({
-                "blocks_count": active_cnt,
-                "free_text_count": free_cnt,
-                "detected_lang": detected_lang,
-                "model": active_model,
-                "uppercase": opts.uppercase,
-                "min_font_size": opts.min_font_size,
-                "max_font_size": opts.max_font_size,
-                "updated_at": unix_ts_now(),
-                "blocks": blocks_after,
-            });
-            save_manifest(&opts.output_dir, &manifest).map_err(|e| e.to_string())?;
 
+            store::mirror(
+                &state,
+                &p.img_path,
+                &opts.target_lang,
+                &p.source_stamp,
+                &blocks_after,
+            );
             processed += 1;
             step_started_ms.store(t_batch.elapsed().as_millis() as u64, AtomicOrd::SeqCst);
             let el_done = t_batch.elapsed().as_secs();
             let total_step_s = p.t_page.elapsed().as_secs_f32();
             let untranslated_cnt = blocks_after
                 .iter()
-                .filter(|b| {
-                    !b.is_deleted
-                        && !b.original_text.trim().is_empty()
-                        && b.translated_text.trim().is_empty()
-                })
+                .filter(|b| needs_translation(b, &opts.target_lang))
                 .count();
+            if untranslated_cnt > 0 {
+                incomplete_files.push(fname.clone());
+                missing_blocks += untranslated_cnt;
+            }
             let mut ev_msg = if avg_llm_ms_per_page > 0 {
                 format!(
                     "[OK] #{}/{total} {fname}: {} бл. · ИИ ~{:.1}с · вёрстка {page_ms}мс",
@@ -2468,23 +2584,24 @@ pub async fn process_chapter_folder_sync(
                 )
             };
             if untranslated_cnt > 0 {
+                ev_msg = ev_msg.replacen("[OK]", "[Пропуски]", 1);
                 ev_msg.push_str(&format!(
                     " · ⚠️ недопереведено {untranslated_cnt} бл. (оригинал сохранён)"
                 ));
             }
             let pause_after = state.folder_pause_after_page.load(AtomicOrd::SeqCst);
             push_folder_state(&state, |j| {
-                j.done = idx + 1;
+                j.done = processed + skipped - incomplete_files.len();
                 j.elapsed_sec = el_done;
                 j.current_file = fname.clone();
                 j.phase = "render".to_string();
-                j.message = format!("✅ Готово {}/{total}: {fname}", idx + 1);
+                j.message = ev_msg.clone();
                 j.logs.push(ev_msg.clone());
                 push_live_event_obj(
                     &mut j.live,
                     &run_id,
                     "render",
-                    &format!("✅ Готово {}/{total}: {fname}", idx + 1),
+                    &ev_msg,
                     &active_model,
                     0,
                     blocks_after.len(),
@@ -2503,12 +2620,12 @@ pub async fn process_chapter_folder_sync(
                     }
                 }
             });
-            if pause_after {
-                stopped_early = true;
-                break 'batch_loop;
-            }
         }
-        if stop_requested_before_render || state.folder_stop_flag.load(AtomicOrd::SeqCst) {
+        if stop_requested_before_render
+            || state.folder_stop_flag.load(AtomicOrd::SeqCst)
+            || (state.folder_pause_after_page.load(AtomicOrd::SeqCst)
+                && batch_idx + 1 < batches_total)
+        {
             stopped_early = true;
             break 'batch_loop;
         }
@@ -2521,38 +2638,35 @@ pub async fn process_chapter_folder_sync(
 
     ticker_alive.store(false, AtomicOrd::SeqCst);
 
+    let failed_pages = failed_files.len();
+    let ready = processed + skipped - incomplete_files.len();
     let final_status = if stopped_early {
         "stopped"
-    } else {
+    } else if ready == total && failed_pages == 0 {
         "completed"
+    } else if processed + skipped == 0 {
+        "error"
+    } else {
+        "partial"
     }
-    .to_string();
+    .to_owned();
     let total_ms = t_batch.elapsed().as_millis();
     let total_el = t_batch.elapsed().as_secs();
     let mut final_logs_snapshot: Vec<String> = Vec::new();
     push_folder_state(&state, |j| {
         j.status = final_status.clone();
         j.elapsed_sec = total_el;
-        j.phase = if stopped_early { "stopped" } else { "done" }.to_string();
-        j.message = if failed_pages > 0 {
-            format!(
-                "{}: готово {processed}, ошибок страниц {failed_pages}, пропущено {skipped} за {total_ms} ms",
-                if stopped_early { "Остановлено" } else { "Глава завершена с пропусками" }
-            )
-        } else {
-            format!(
-                "{}: обработано {processed}, пропущено {skipped} за {total_ms} ms",
-                if stopped_early {
-                    "Остановлено"
-                } else {
-                    "Глава завершена"
-                }
-            )
-        };
+        j.done = ready;
+        j.failed_files = failed_files.clone();
+        j.incomplete_files = incomplete_files.clone();
+        j.missing_blocks = missing_blocks;
+        j.phase = final_status.clone();
+        j.message=format!("{} · готово {ready}/{total}, ошибок {failed_pages}, без перевода {missing_blocks} реплик. Время {total_el} с",
+            match final_status.as_str(){"completed"=>"Глава завершена","partial"=>"Есть пропуски","stopped"=>"Остановлено",_=>"Ошибка перевода"});
         let msg_clone = j.message.clone();
         j.logs.push(msg_clone.clone());
         final_logs_snapshot = j.logs.clone();
-        let stg = if stopped_early { "stopped" } else { "done" };
+        let stg = final_status.as_str();
         push_live_event_obj(
             &mut j.live,
             &run_id,
@@ -2580,7 +2694,16 @@ pub async fn process_chapter_folder_sync(
         total_ms,
         final_logs_snapshot.join("\n")
     );
-    let _ = std::fs::write(opts.output_dir.join("TRANSLATION_REPORT.txt"), &report_body);
+    let report_body=format!("{report_body}\nReady: {ready}\nMissing blocks: {missing_blocks}\nFailed files:\n{}\nIncomplete files:\n{}\n",failed_files.join("\n"),incomplete_files.join("\n"));
+    if let Err(e) = miko_core::atomic::atomic_write(
+        &opts.output_dir.join("TRANSLATION_REPORT.txt"),
+        report_body.as_bytes(),
+    ) {
+        push_folder_state(&state, |j| {
+            j.message.push_str(&format!(" Отчёт не записан ({e})"));
+            j.logs.push(j.message.clone());
+        });
+    }
     state.append_file_log(&format!(
         "CHAPTER SUMMARY | status={} | src={} | processed={}/{} | skipped={} | failed={} | {} ms",
         final_status,
@@ -2597,6 +2720,9 @@ pub async fn process_chapter_folder_sync(
         total,
         processed,
         skipped,
+        failed_files,
+        incomplete_files,
+        missing_blocks,
         total_ms,
         output_dir: opts.output_dir.to_string_lossy().to_string(),
     })
@@ -2640,17 +2766,13 @@ pub async fn translate_folder(
         )
             .into_response();
     }
-    let already_running = state
-        .folder_job
-        .read()
-        .is_ok_and(|j| matches!(j.status.as_str(), "running" | "starting" | "stopping"));
-    if already_running {
+    let Ok(slot) = state.folder_slot.clone().try_lock_owned() else {
         return (
             StatusCode::CONFLICT,
             Json(json!({"detail": "Перевод папки уже выполняется"})),
         )
             .into_response();
-    }
+    };
 
     let source_dir = unwrap_source_folder(Path::new(payload.folder_path.trim()));
     if !state.allowed_roots.is_within_allowed_roots(&source_dir) {
@@ -2698,7 +2820,10 @@ pub async fn translate_folder(
     let skip_existing = payload.skip_existing.unwrap_or(true);
     let force_retranslate = payload.force_retranslate.unwrap_or(false);
     let init_manifest = if skip_existing && !force_retranslate {
-        load_manifest(&output_dir)
+        match store::read(&output_dir) {
+            Ok(m) => m,
+            Err(e) => return store::failure(e),
+        }
     } else {
         Value::Null
     };
@@ -2707,12 +2832,13 @@ pub async fn translate_folder(
             .iter()
             .filter(|p| {
                 p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
-                    is_page_fully_translated_in_manifest(
-                        &init_manifest,
-                        n,
-                        &output_dir.join(n),
-                        &t_lang,
-                    )
+                    store::current(&init_manifest["pages"][n], p)
+                        && is_page_fully_translated_in_manifest(
+                            &init_manifest,
+                            n,
+                            &output_dir.join(n),
+                            &t_lang,
+                        )
                 })
             })
             .count()
@@ -2785,7 +2911,8 @@ pub async fn translate_folder(
         .clone()
         .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("auto"))
         .unwrap_or_else(|| cfg.selected_model.clone());
-    let init_run_id = format!("rs_{}", unix_ts_now() % 100_000);
+    reset_flags(&state);
+    let init_run_id = next_run_id();
     let init_cloud_only = cfg.cloud_only_no_local_fallback;
 
     // КРИТИЧНО: выставляем статус `running` СИНХРОННО ДО возврата HTTP 200,
@@ -2795,6 +2922,9 @@ pub async fn translate_folder(
         j.total = total_images;
         j.done = 0;
         j.elapsed_sec = 0;
+        j.failed_files.clear();
+        j.incomplete_files.clear();
+        j.missing_blocks = 0;
         j.current_file.clear();
         j.phase = "ocr".to_string();
         j.active_model = init_model.clone();
@@ -2838,8 +2968,10 @@ pub async fn translate_folder(
     };
 
     let st_bg = state.clone();
+    let run_id = init_run_id.clone();
     tokio::spawn(async move {
-        if let Err(err) = process_chapter_folder_sync(st_bg.clone(), batch_opts).await {
+        let _slot = slot;
+        if let Err(err) = run_chapter(st_bg.clone(), batch_opts, run_id).await {
             tracing::error!("Ошибка фонового перевода папки: {}", err);
             push_folder_state(&st_bg, |j| {
                 j.status = "error".to_string();
@@ -2852,6 +2984,7 @@ pub async fn translate_folder(
 
     Json(json!({
         "status": "started",
+        "run_id":init_run_id,
         "source_dir": source_dir.to_string_lossy(),
         "output_dir": output_dir.to_string_lossy(),
         "total_images": total_images,
@@ -2873,10 +3006,13 @@ pub async fn folder_stop(State(state): State<Arc<AppState>>) -> Json<Value> {
             "message": "Пакетный перевод сейчас не выполняется."
         }));
     }
-    state.folder_stop_flag.store(true, AtomicOrd::SeqCst);
-    state.folder_pause_flag.store(false, AtomicOrd::SeqCst);
-    state.folder_stop_notify.notify_waiters();
     push_folder_state(&state, |j| {
+        if !matches!(j.status.as_str(), "running" | "starting" | "stopping") {
+            return;
+        }
+        state.folder_stop_flag.store(true, AtomicOrd::SeqCst);
+        state.folder_pause_flag.store(false, AtomicOrd::SeqCst);
+        state.folder_stop_notify.notify_waiters();
         j.status = "stopping".to_string();
         j.phase = "stopping".to_string();
         j.message = "Остановка и сохранение прогресса...".to_string();
@@ -2950,7 +3086,7 @@ pub async fn folder_control(
                     obj.insert("pause_after_batch".to_string(), json!(next));
                 }
                 j.logs.push(format!(
-                    "Пауза после текущей страницы -> {}",
+                    "Остановка после текущей пачки -> {}",
                     if next { "ВКЛ" } else { "ВЫКЛ" }
                 ));
             });
@@ -2959,7 +3095,7 @@ pub async fn folder_control(
                 "action": act,
                 "pause_after_batch": next,
                 "message": if next {
-                    "Остановлю перевод сразу после завершения текущей страницы"
+                    "Остановлю перевод после завершения текущей пачки"
                 } else {
                     "Отложенная пауза отменена"
                 }
@@ -2980,7 +3116,10 @@ pub async fn folder_control(
             .into_response()
         }
         "skip_stage" => {
-            let reviewing = state.folder_job.read().is_ok_and(|job| job.phase == "proofread");
+            let reviewing = state
+                .folder_job
+                .read()
+                .is_ok_and(|job| job.phase == "proofread");
             if reviewing {
                 state.folder_abort_step.notify_waiters();
             }
@@ -3070,6 +3209,7 @@ pub struct PageBlocksPayload {
     pub source_path: String,
     pub source_dir: Option<String>,
     pub target_lang: Option<String>,
+    pub expected_revision: Option<u64>,
     pub force_rescan: Option<bool>,
     pub detect_free_text: Option<bool>,
     pub text_filter_mode: Option<String>,
@@ -3131,10 +3271,35 @@ pub async fn page_blocks(
         .unwrap_or("page.png")
         .to_string();
 
-    let mut manifest = load_manifest(&output_dir);
+    if !state.allowed_roots.is_within_allowed_roots(&source_dir) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"detail":"Папка вне разрешённых директорий"})),
+        )
+            .into_response();
+    }
+    let manifest = match store::read(&output_dir) {
+        Ok(m) => m,
+        Err(e) => return store::failure(e),
+    };
+    let page = &manifest["pages"][&fname];
+    let stamp = store::stamp(&src_p);
+    let version = store::info(&manifest, &fname);
     let force_rescan = payload.force_rescan.unwrap_or(false);
+    if force_rescan
+        && payload
+            .expected_revision
+            .is_some_and(|r| r != store::revision(page))
+    {
+        return store::failure("Конфликт версий при повторном распознавании");
+    }
 
-    if !force_rescan {
+    if !force_rescan
+        && store::current(page, &src_p)
+        && manifest["target_lang"]
+            .as_str()
+            .is_none_or(|l| l.eq_ignore_ascii_case(&t_lang))
+    {
         if let Some(raw_blocks) = manifest["pages"][&fname]["blocks"].as_array() {
             if let Ok(mut blocks) =
                 serde_json::from_value::<Vec<TextBlock>>(Value::Array(raw_blocks.clone()))
@@ -3147,6 +3312,7 @@ pub async fn page_blocks(
                 }
                 return Json(json!({
                     "status": "ok",
+                    "version":version,
                     "cached": true,
                     "source_path": src_p.to_string_lossy(),
                     "blocks_count": blocks.len(),
@@ -3155,24 +3321,6 @@ pub async fn page_blocks(
                 }))
                 .into_response();
             }
-        }
-        let src_str = src_p.to_string_lossy().to_string();
-        if let Ok(Some((_, mut blocks))) = state.db.load_page_state(&src_str) {
-            for b in &mut blocks {
-                normalize_clean_bbox(b);
-                if b.romaji_text.trim().is_empty() && !b.original_text.trim().is_empty() {
-                    b.romaji_text = kana_to_romaji(b.original_text.trim());
-                }
-            }
-            return Json(json!({
-                "status": "ok",
-                "cached": true,
-                "source_path": src_str,
-                "blocks_count": blocks.len(),
-                "detected_lang": "ja",
-                "blocks": blocks,
-            }))
-            .into_response();
         }
     }
 
@@ -3226,16 +3374,30 @@ pub async fn page_blocks(
                     b.romaji_text = kana_to_romaji(b.original_text.trim());
                 }
             }
-            manifest["pages"][&fname] = json!({
+            let new_page = json!({
+                "source_stamp":stamp,"target_lang":t_lang,
                 "blocks_count": blocks.len(),
                 "free_text_count": blocks.iter().filter(|b| b.is_free_text).count(),
                 "detected_lang": "ja",
                 "updated_at": unix_ts_now(),
                 "blocks": blocks,
             });
-            let _ = save_manifest(&output_dir, &manifest);
+            if store::stamp(&src_p) != stamp {
+                return store::failure("Конфликт версий исходника");
+            }
+            let rev = store::revision(page);
+            match store::checkpoint(&output_dir, vec![(fname.clone(), rev, new_page)]) {
+                Ok(conflicts) if conflicts.is_empty() => {}
+                Ok(_) => return store::failure("Конфликт версий при распознавании"),
+                Err(e) => return store::failure(e),
+            }
+            let version = store::info(&load_manifest(&output_dir), &fname);
+            if version["revision"] != rev + 1 {
+                return store::failure("Конфликт версий после распознавания");
+            }
             Json(json!({
                 "status": "ok",
+                "version":version,
                 "cached": false,
                 "source_path": src_p.to_string_lossy(),
                 "blocks_count": blocks.len(),
@@ -3278,6 +3440,7 @@ pub async fn page_romaji(Json(payload): Json<PageRomajiPayload>) -> Json<Value> 
 #[derive(Debug, Deserialize)]
 pub struct TranslateManualRegionPayload {
     pub source_path: String,
+    pub expected_revision: Option<u64>,
     pub dest_path: Option<String>,
     pub source_dir: Option<String>,
     pub bbox: [i32; 4],
@@ -3369,8 +3532,8 @@ pub async fn translate_manual_region(
     let src_c = src_p.clone();
     let bb = payload.bbox;
     let supplied_clone = supplied_text.clone();
-    let ocr_out = tokio::task::spawn_blocking(
-        move || -> Result<(String, [i32; 4], bool), String> {
+    let ocr_out =
+        tokio::task::spawn_blocking(move || -> Result<(String, [i32; 4], bool), String> {
             let rgb = image::open(&src_c).map_err(|e| e.to_string())?.to_rgb8();
             let (iw, ih) = (rgb.width() as i32, rgb.height() as i32);
             if iw <= 1 || ih <= 1 {
@@ -3396,9 +3559,8 @@ pub async fn translate_manual_region(
                 .recognize_manual_region(&rgb, clamped)
                 .map_err(|e| e.to_string())?;
             Ok((txt, clamped, is_closed_bubble))
-        },
-    )
-    .await;
+        })
+        .await;
 
     let (orig_text, clamped_bbox, is_closed_bubble) = match ocr_out {
         Ok(Ok(res)) => res,
@@ -3520,9 +3682,7 @@ pub async fn translate_manual_region(
             let base_dir = eff_folder
                 .as_deref()
                 .map(|s| unwrap_source_folder(Path::new(s)))
-                .unwrap_or_else(|| {
-                    unwrap_source_folder(src_p.parent().unwrap_or(Path::new(".")))
-                });
+                .unwrap_or_else(|| unwrap_source_folder(src_p.parent().unwrap_or(Path::new("."))));
             let out_dir = output_dir_for_folder(&base_dir, &t_lang);
             let _ = state.allowed_roots.register_root(&out_dir);
             let fname = src_p
@@ -3543,6 +3703,11 @@ pub async fn translate_manual_region(
             .into_response();
     }
 
+    let source_stamp = store::stamp(&src_p);
+    let expected = match store::edit_snapshot(&src_p, &dest_p, payload.expected_revision) {
+        Ok(r) => r,
+        Err(e) => return store::failure(e),
+    };
     let mut blocks = payload.blocks;
     for b in &mut blocks {
         normalize_clean_bbox(b);
@@ -3595,118 +3760,75 @@ pub async fn translate_manual_region(
         .unwrap_or_else(|| cfg.overflow_mode.clone());
     let ret_img = payload.return_image.unwrap_or(true);
     let img_fmt = payload.image_format.unwrap_or_else(|| "webp".to_string());
-    let orig_text_for_cache = orig_text.clone();
-    let tr_text_for_cache = translated_text.clone();
     let t_lang_for_cache = t_lang.clone();
 
-    let render_out = tokio::task::spawn_blocking(
-        move || -> Result<(Vec<TextBlock>, Option<String>, PathBuf), String> {
-            let rgb = image::open(&src_p)
-                .map_err(|e| format!("Ошибка декодирования изображения: {e}"))?
-                .to_rgb8();
-            let src_str = src_p.to_string_lossy().to_string();
-            let mtime = file_mtime_secs(&src_p);
-            let mut cguard = st_clone
-                .cleaner_engine
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if cguard.is_none() {
-                *cguard = Some(RustCleanerEngine::load(&st_clone.base_dir, true));
-            }
-            let clean_res = cguard
-                .as_mut()
-                .expect("cleaner init")
-                .clean_image(
-                    &rgb,
-                    &blocks,
-                    &CleanOptions {
-                        skip_untranslated: true,
-                        ..Default::default()
-                    },
-                    Some(&src_str),
-                    mtime,
-                )
-                .map_err(|e| e.to_string())?;
-            let default_font_path = cfg.resolve_default_font_path(&st_clone.base_dir);
-            let render_res = st_clone
-                .renderer
-                .render_page(
-                    &clean_res.cleaned,
-                    &mut blocks,
-                    &RenderOptions {
-                        min_font_size: min_fs,
-                        max_font_size: max_fs,
-                        font_scale_pct: cfg.font_scale_pct,
-                        uppercase,
-                        overflow_mode,
-                        default_font_path,
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-            if let Some(p) = dest_p.parent() {
-                let _ = std::fs::create_dir_all(p);
-            }
-            render_res
-                .rendered
-                .save(&dest_p)
-                .map_err(|e| format!("Ошибка сохранения результата: {e}"))?;
-
-            if let (Some(out_dir), Some(fname)) =
-                (dest_p.parent(), src_p.file_name().and_then(|s| s.to_str()))
-            {
-                let mut manifest = load_manifest(out_dir);
-                let active_cnt = blocks.iter().filter(|b| !b.is_deleted).count();
-                let free_cnt = blocks
-                    .iter()
-                    .filter(|b| b.is_free_text && !b.is_deleted)
-                    .count();
-                let now_ts = unix_ts_now();
-                if manifest["pages"][fname].is_object() {
-                    manifest["pages"][fname]["blocks"] = json!(blocks);
-                    manifest["pages"][fname]["blocks_count"] = json!(active_cnt);
-                    manifest["pages"][fname]["free_text_count"] = json!(free_cnt);
-                    manifest["pages"][fname]["updated_at"] = json!(now_ts);
-                } else {
-                    manifest["pages"][fname] = json!({
-                        "blocks_count": active_cnt,
-                        "free_text_count": free_cnt,
-                        "detected_lang": "ja",
-                        "updated_at": now_ts,
-                        "blocks": blocks,
-                    });
-                }
-                if !orig_text_for_cache.trim().is_empty() && !tr_text_for_cache.trim().is_empty() {
-                    if let Some(pc) = manifest
-                        .get_mut("phrase_cache")
-                        .and_then(|v| v.as_object_mut())
-                    {
-                        pc.insert(
-                            format!(
-                                "{}||{}",
-                                t_lang_for_cache.to_ascii_lowercase(),
-                                orig_text_for_cache.trim()
-                            ),
-                            json!(tr_text_for_cache.trim()),
-                        );
-                    }
-                }
-                let _ = save_manifest(out_dir, &manifest);
-            }
-            let b64_opt = if ret_img {
-                Some(crate::studio::encode_rgb_to_data_url(
-                    &render_res.rendered,
-                    &img_fmt,
-                )?)
-            } else {
-                None
-            };
-            Ok((blocks, b64_opt, dest_p))
-        },
-    )
+    let render_out = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let rgb = image::open(&src_p)
+            .map_err(|e| format!("Ошибка декодирования изображения: {e}"))?
+            .to_rgb8();
+        let src_str = src_p.to_string_lossy().to_string();
+        let mtime = file_stamp_ns(&src_p);
+        let mut cguard = st_clone
+            .cleaner_engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cguard.is_none() {
+            *cguard = Some(RustCleanerEngine::load(&st_clone.base_dir, true));
+        }
+        let clean_res = cguard
+            .as_mut()
+            .expect("cleaner init")
+            .clean_image(
+                &rgb,
+                &blocks,
+                &CleanOptions {
+                    skip_untranslated: true,
+                    ..Default::default()
+                },
+                Some(&src_str),
+                mtime,
+            )
+            .map_err(|e| e.to_string())?;
+        let default_font_path = cfg.resolve_default_font_path(&st_clone.base_dir);
+        let render_res = st_clone
+            .renderer
+            .render_page(
+                &clean_res.cleaned,
+                &mut blocks,
+                &RenderOptions {
+                    min_font_size: min_fs,
+                    max_font_size: max_fs,
+                    font_scale_pct: cfg.font_scale_pct,
+                    uppercase,
+                    overflow_mode,
+                    default_font_path,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        let mut page = store::page_data(&blocks);
+        page["target_lang"] = json!(t_lang_for_cache);
+        let version = store::publish(
+            &src_p,
+            &dest_p,
+            expected,
+            &source_stamp,
+            page,
+            &store::encode(&dest_p, &render_res.rendered)?,
+        )?;
+        let b64_opt = if ret_img {
+            Some(crate::studio::encode_rgb_to_data_url(
+                &render_res.rendered,
+                &img_fmt,
+            )?)
+        } else {
+            None
+        };
+        Ok((blocks, b64_opt, dest_p, version))
+    })
     .await;
 
     match render_out {
-        Ok(Ok((blocks_done, b64_opt, dp))) => {
+        Ok(Ok((blocks_done, b64_opt, dp, version))) => {
             let updated_or_new_blk = blocks_done
                 .iter()
                 .find(|b| b.id == target_block_id)
@@ -3714,6 +3836,7 @@ pub async fn translate_manual_region(
                 .or_else(|| blocks_done.last().cloned());
             Json(json!({
                 "status": "ok",
+                "version":version,
                 "block": updated_or_new_blk,
                 "new_block": updated_or_new_blk,
                 "blocks": blocks_done,
@@ -3725,11 +3848,7 @@ pub async fn translate_manual_region(
             }))
             .into_response()
         }
-        Ok(Err(e)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"detail": e})),
-        )
-            .into_response(),
+        Ok(Err(e)) => store::failure(e),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"detail": e.to_string()})),
@@ -3783,7 +3902,10 @@ pub async fn folder_find_replace(
         .trim()
         .to_ascii_lowercase();
     let output_dir = output_dir_for_folder(&source_dir, &t_lang);
-    let mut manifest = load_manifest(&output_dir);
+    let mut manifest = match store::read(&output_dir) {
+        Ok(m) => m,
+        Err(e) => return store::failure(e),
+    };
     let dry_run = payload.dry_run.unwrap_or(true);
     let match_case = payload.match_case.unwrap_or(false);
     let search_orig = payload
@@ -3856,13 +3978,6 @@ pub async fn folder_find_replace(
 
     let mut rerendered_count = 0usize;
     if !dry_run && !affected_pages.is_empty() {
-        if let Err(e) = save_manifest(&output_dir, &manifest) {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"detail": e.to_string()})),
-            )
-                .into_response();
-        }
         let cfg = state
             .config
             .read()
@@ -3870,9 +3985,17 @@ pub async fn folder_find_replace(
             .clone();
         for rel_key in &affected_pages {
             let src_p = source_dir.join(rel_key);
-            if !src_p.is_file() {
-                continue;
+            if !src_p.is_file()
+                || !state.allowed_roots.is_within_allowed_roots(&src_p)
+                || src_p.file_name().and_then(|n| n.to_str()) != Some(rel_key.as_str())
+            {
+                return store::failure("Недоступен исходник для замены");
             }
+            if !store::current(&manifest["pages"][rel_key], &src_p) {
+                return store::failure("Конфликт версий исходника");
+            }
+            let expected = store::revision(&manifest["pages"][rel_key]);
+            let source_stamp = store::stamp(&src_p);
             let Ok(mut blocks) = serde_json::from_value::<Vec<TextBlock>>(
                 manifest["pages"][rel_key]["blocks"].clone(),
             ) else {
@@ -3892,7 +4015,7 @@ pub async fn folder_find_replace(
             let rr = tokio::task::spawn_blocking(move || -> Result<(), String> {
                 let rgb = image::open(&src_c).map_err(|e| e.to_string())?.to_rgb8();
                 let src_str = src_c.to_string_lossy().to_string();
-                let mtime = file_mtime_secs(&src_c);
+                let mtime = file_stamp_ns(&src_c);
                 let mut cg = st_cr
                     .cleaner_engine
                     .lock()
@@ -3932,26 +4055,22 @@ pub async fn folder_find_replace(
                 if let Some(par) = dest_c.parent() {
                     let _ = std::fs::create_dir_all(par);
                 }
-                render_res
-                    .rendered
-                    .save(&dest_c)
-                    .map_err(|e| e.to_string())?;
-                let hash = compute_clean_state_hash_opts(
-                    &blocks,
-                    &src_str,
-                    mtime,
-                    9,
-                    miko_cleaner::CLEAN_ALGO_VERSION,
-                    "balanced",
-                    true,
-                );
-                let _ = st_cr.db.save_page_state(&src_str, &hash, &blocks);
+                store::publish(
+                    &src_c,
+                    &dest_c,
+                    expected,
+                    &source_stamp,
+                    store::page_data(&blocks),
+                    &store::encode(&dest_c, &render_res.rendered)?,
+                )?;
                 Ok(())
             })
             .await;
 
-            if matches!(rr, Ok(Ok(()))) {
-                rerendered_count += 1;
+            match rr {
+                Ok(Ok(())) => rerendered_count += 1,
+                Ok(Err(e)) => return store::failure(e),
+                Err(e) => return store::failure(e),
             }
         }
     }
@@ -3995,34 +4114,43 @@ pub async fn folder_report(
     }
     let t_lang = q.target_lang.unwrap_or_else(|| "ru".to_string());
     let output_dir = output_dir_for_folder(&source_dir, &t_lang);
-    let manifest = load_manifest(&output_dir);
+    let manifest = match store::read(&output_dir) {
+        Ok(m) => m,
+        Err(e) => return store::failure(e),
+    };
+    let mut ready = 0;
 
     let mut total_blocks = 0usize;
     let mut free_blocks = 0usize;
     let mut pages_summary = Vec::new();
-    if let Some(pages) = manifest["pages"].as_object() {
-        let mut keys: Vec<&String> = pages.keys().collect();
-        keys.sort_by(|a, b| natural_cmp(a, b));
-        for k in keys {
-            let p = &pages[k];
-            let bc = p["blocks_count"].as_u64().unwrap_or(0) as usize;
-            let fc = p["free_text_count"].as_u64().unwrap_or(0) as usize;
-            total_blocks += bc;
-            free_blocks += fc;
-            pages_summary.push(json!({
-                "page": k,
-                "blocks_count": bc,
-                "free_text_count": fc,
-                "model": p["model"],
-            }));
+    for src in collect_folder_images(&source_dir) {
+        let Ok(k) = store::key(&src) else { continue };
+        let p = &manifest["pages"][k];
+        let done = store::current(p, &src)
+            && is_page_fully_translated_in_manifest(&manifest, k, &output_dir.join(k), &t_lang);
+        if done {
+            ready += 1;
         }
+        let bc = p["blocks_count"].as_u64().unwrap_or(0) as usize;
+        let fc = p["free_text_count"].as_u64().unwrap_or(0) as usize;
+        total_blocks += bc;
+        free_blocks += fc;
+        pages_summary.push(json!({
+            "page": k,
+            "is_translated":done,
+            "missing_blocks":store::info(&manifest,k)["missing_blocks"],
+            "blocks_count": bc,
+            "free_text_count": fc,
+            "model": p["model"],
+        }));
     }
 
     Json(json!({
         "status": "ok",
         "source_dir": source_dir.to_string_lossy(),
         "output_dir": output_dir.to_string_lossy(),
-        "translated_pages": pages_summary.len(),
+        "translated_pages":ready,
+        "total_pages":pages_summary.len(),
         "total_blocks": total_blocks,
         "free_text_blocks": free_blocks,
         "pages": pages_summary,
@@ -4102,6 +4230,9 @@ pub fn inspect_folder_pages_json(state: &AppState, raw_dir: &Path, target_lang: 
 
     let images = collect_folder_images(&source_dir);
     let manifest = load_manifest(&output_dir);
+    if manifest.get("load_error").is_some() {
+        return json!({"status":"error","detail":manifest["load_error"]});
+    }
     let pages_meta = manifest.get("pages").and_then(|v| v.as_object());
     let phrase_cache = manifest.get("phrase_cache").and_then(|v| v.as_object());
 
@@ -4115,11 +4246,16 @@ pub fn inspect_folder_pages_json(state: &AppState, raw_dir: &Path, target_lang: 
             .unwrap_or("page.png")
             .to_string();
         let dest_path = output_dir.join(&filename);
-        let dest_size = std::fs::metadata(&dest_path).map(|m| m.len()).unwrap_or(0);
-        let dest_exists = dest_path.is_file() && dest_size > 128;
+        let dest_exists = dest_path.is_file();
+        let saved = &manifest["pages"][&filename];
+        let current = store::current(saved, img_path)
+            && manifest["target_lang"]
+                .as_str()
+                .is_none_or(|l| l.eq_ignore_ascii_case(t_lang));
 
         let meta_opt = pages_meta
             .and_then(|m| m.get(&filename))
+            .filter(|_| current)
             .and_then(|v| v.as_object());
         let has_saved_blocks = meta_opt
             .and_then(|m| m.get("blocks"))
@@ -4135,14 +4271,6 @@ pub fn inspect_folder_pages_json(state: &AppState, raw_dir: &Path, target_lang: 
             {
                 for b in &mut parsed {
                     normalize_clean_bbox(b);
-                    let tr_s = b.translated_text.trim().to_string();
-                    if b.is_deleted || (t_lang != "romaji" && tr_s.is_empty()) {
-                        b.is_deleted = true;
-                        b.translated_text.clear();
-                    } else {
-                        b.is_deleted = false;
-                        b.translated_text = tr_s;
-                    }
                     let orig_s = b.original_text.trim().to_string();
                     if !orig_s.is_empty() && b.romaji_text.trim().is_empty() {
                         let cached_rom = phrase_cache
@@ -4158,52 +4286,8 @@ pub fn inspect_folder_pages_json(state: &AppState, raw_dir: &Path, target_lang: 
             }
         }
 
-        let has_valid_translations = if has_saved_blocks {
-            let raw_blocks_opt = meta_opt
-                .and_then(|m| m.get("blocks"))
-                .and_then(|v| v.as_array());
-            let raw_total = raw_blocks_opt.map(|a| a.len()).unwrap_or(0);
-            let all_explicitly_deleted = raw_blocks_opt.is_some_and(|arr| {
-                !arr.is_empty()
-                    && arr
-                        .iter()
-                        .all(|item| item.get("is_deleted").and_then(|v| v.as_bool()) == Some(true))
-            });
-            let has_untranslated = raw_blocks_opt.is_some_and(|arr| {
-                arr.iter().any(|item| {
-                    if item.get("is_deleted").and_then(|v| v.as_bool()) == Some(true) {
-                        return false;
-                    }
-                    let orig = item
-                        .get("original_text")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim();
-                    if orig.is_empty()
-                        || t_lang == "romaji"
-                        || miko_core::is_text_already_in_target_lang(orig, t_lang)
-                    {
-                        return false;
-                    }
-                    item.get("translated_text")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .is_empty()
-                })
-            });
-            !has_untranslated
-                && (raw_total == 0
-                    || all_explicitly_deleted
-                    || enriched_blocks
-                        .iter()
-                        .any(|b| !b.is_deleted && (t_lang == "romaji" || !b.translated_text.trim().is_empty())))
-        } else {
-            false
-        };
-
-        let is_translated = (dest_exists && (!has_saved_blocks || has_valid_translations))
-            || (has_saved_blocks && has_valid_translations);
+        let is_translated = current
+            && is_page_fully_translated_in_manifest(&manifest, &filename, &dest_path, t_lang);
         if is_translated {
             translated_count += 1;
         }
@@ -4229,6 +4313,9 @@ pub fn inspect_folder_pages_json(state: &AppState, raw_dir: &Path, target_lang: 
             "source_path": img_path.to_string_lossy(),
             "dest_path": dest_path.to_string_lossy(),
             "dest_exists": dest_exists,
+            "version":store::info(&manifest,&filename),
+            "source_changed":!current,"unverified":dest_exists && saved.is_null(),
+            "missing_blocks":enriched_blocks.iter().filter(|b|needs_translation(b,t_lang)).count(),
             "is_translated": is_translated,
             "blocks_count": blocks_count,
             "free_text_count": free_text_count,
@@ -4855,7 +4942,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&tmp).expect("mkdir");
         let dest = tmp.join("001.webp");
-        std::fs::write(&dest, vec![0x52u8; 256]).expect("write dummy file > 128 bytes");
+        image::RgbImage::new(10, 10).save(&dest).unwrap();
 
         let all_untr = json!({
             "pages": {
@@ -4866,7 +4953,9 @@ mod tests {
                 }
             }
         });
-        assert!(!is_page_fully_translated_in_manifest(&all_untr, "001.webp", &dest, "en"));
+        assert!(!is_page_fully_translated_in_manifest(
+            &all_untr, "001.webp", &dest, "en"
+        ));
 
         let partial = json!({
             "pages": {
@@ -4878,7 +4967,9 @@ mod tests {
                 }
             }
         });
-        assert!(!is_page_fully_translated_in_manifest(&partial, "001.webp", &dest, "en"));
+        assert!(!is_page_fully_translated_in_manifest(
+            &partial, "001.webp", &dest, "en"
+        ));
 
         let complete = json!({
             "pages": {
@@ -4890,10 +4981,12 @@ mod tests {
                 }
             }
         });
-        assert!(is_page_fully_translated_in_manifest(&complete, "001.webp", &dest, "en"));
+        assert!(is_page_fully_translated_in_manifest(
+            &complete, "001.webp", &dest, "en"
+        ));
 
         let legacy_no_manifest = json!({"pages": {}});
-        assert!(is_page_fully_translated_in_manifest(
+        assert!(!is_page_fully_translated_in_manifest(
             &legacy_no_manifest,
             "001.webp",
             &dest,
@@ -4909,7 +5002,9 @@ mod tests {
                 }
             }
         });
-        assert!(is_page_fully_translated_in_manifest(&same_lang, "001.webp", &dest, "en"));
+        assert!(is_page_fully_translated_in_manifest(
+            &same_lang, "001.webp", &dest, "en"
+        ));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

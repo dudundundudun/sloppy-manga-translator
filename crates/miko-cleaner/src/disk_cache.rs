@@ -75,13 +75,10 @@ impl CleanDiskCache {
         std::fs::create_dir_all(&self.cache_dir)?;
 
         let final_path = self.entry_path(key);
-        let tmp_path = self.cache_dir.join(format!("clean_{key}.tmp.webp"));
-        img.save_with_format(&tmp_path, ImageFormat::WebP)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-        if final_path.exists() {
-            let _ = std::fs::remove_file(&final_path);
-        }
-        std::fs::rename(&tmp_path, &final_path)?;
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut bytes, ImageFormat::WebP)
+            .map_err(std::io::Error::other)?;
+        miko_core::atomic::atomic_write(&final_path, bytes.get_ref())?;
 
         self.prune_disk();
         Ok(())

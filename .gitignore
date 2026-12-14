@@ -5,6 +5,7 @@
 
 # 1. Личные настройки и секретные API-ключи (СТРОГО НЕ ЗАГРУЖАТЬ!)
 config.json
+config.tmp.json
 gui_settings.json
 .env
 *.key

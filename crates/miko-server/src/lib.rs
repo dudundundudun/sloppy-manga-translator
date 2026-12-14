@@ -3,6 +3,7 @@ pub mod compat;
 pub mod folder_job;
 pub mod fonts;
 pub mod llm_hub;
+mod page_store;
 pub mod studio;
 pub mod win_dialog;
 
@@ -55,6 +56,7 @@ pub struct AppState {
     pub db: StudioDb,
     pub config: RwLock<AppConfig>,
     pub folder_job: RwLock<FolderJobState>,
+    pub folder_slot: Arc<tokio::sync::Mutex<()>>,
     pub folder_tx: watch::Sender<u64>,
     pub allowed_roots: AllowedRoots,
     pub available_fonts: RwLock<Vec<FontInfo>>,
@@ -111,6 +113,7 @@ impl AppState {
             db,
             config: RwLock::new(cfg),
             folder_job: RwLock::new(FolderJobState::default()),
+            folder_slot: Arc::new(tokio::sync::Mutex::new(())),
             folder_tx,
             allowed_roots,
             available_fonts: RwLock::new(fonts),
@@ -159,6 +162,7 @@ impl AppState {
             db,
             config: RwLock::new(cfg),
             folder_job: RwLock::new(FolderJobState::default()),
+            folder_slot: Arc::new(tokio::sync::Mutex::new(())),
             folder_tx,
             allowed_roots,
             available_fonts: RwLock::new(fonts),

@@ -7,7 +7,9 @@ struct CleanHashBlockSpec {
     coords: [i32; 4],
     is_free: bool,
     mask_dilate: u8,
-    poly_sig: u64,
+    polygon: Option<Vec<[i32; 2]>>,
+    text_bbox: Option<[i32; 4]>,
+    modified: bool,
     strokes: Vec<(i32, i32, i32, String)>,
 }
 
@@ -35,21 +37,6 @@ fn effective_clean_bbox(block: &TextBlock) -> [i32; 4] {
         }
     }
     cb
-}
-
-fn block_poly_sig(block: &TextBlock) -> u64 {
-    if block.is_free_text || block.clean_bbox_modified {
-        return 0;
-    }
-    let Some(ref poly) = block.bubble_polygon else {
-        return 0;
-    };
-    if poly.len() < 3 {
-        return 0;
-    }
-    let p0 = poly[0];
-    let pm = poly[poly.len() / 2];
-    ((poly.len() as u64) << 16) ^ (((p0[0] & 0xFF) as u64) << 8) ^ ((pm[1] & 0xFF) as u64)
 }
 
 fn is_block_skipped(block: &TextBlock, skip_untranslated: bool) -> bool {
@@ -108,7 +95,7 @@ pub fn compute_clean_state_hash_opts(
             continue;
         }
         let coords = effective_clean_bbox(blk);
-        let mut strokes: Vec<(i32, i32, i32, String)> = blk
+        let strokes: Vec<(i32, i32, i32, String)> = blk
             .custom_mask_strokes
             .as_ref()
             .map(|list| {
@@ -128,24 +115,17 @@ pub fn compute_clean_state_hash_opts(
                     .collect()
             })
             .unwrap_or_default();
-        strokes.sort();
+        // Strokes and overlapping blocks are applied in input order.
         specs.push(CleanHashBlockSpec {
             coords,
             is_free: blk.is_free_text,
             mask_dilate: blk.mask_dilate.unwrap_or(0),
-            poly_sig: block_poly_sig(blk),
+            polygon: blk.bubble_polygon.clone(),
+            text_bbox: blk.text_bbox,
+            modified: blk.clean_bbox_modified,
             strokes,
         });
     }
-
-    specs.sort_by(|a, b| {
-        a.coords
-            .cmp(&b.coords)
-            .then(a.is_free.cmp(&b.is_free))
-            .then(a.mask_dilate.cmp(&b.mask_dilate))
-            .then(a.poly_sig.cmp(&b.poly_sig))
-            .then(a.strokes.cmp(&b.strokes))
-    });
 
     let norm_src = src_file.replace('\\', "/").to_ascii_lowercase();
     let payload = CleanHashPayload {
@@ -154,7 +134,7 @@ pub fn compute_clean_state_hash_opts(
         dilate_size,
         inpaint_backend,
         pipeline_mode,
-        clean_ver: "v7.0-rust-clean",
+        clean_ver: "v8-ordered-masks",
         active_clean_blocks: specs,
     };
     let encoded = serde_json::to_vec(&payload).unwrap_or_default();

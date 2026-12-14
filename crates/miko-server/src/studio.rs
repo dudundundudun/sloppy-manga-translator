@@ -1,3 +1,5 @@
+use crate::folder_job::file_stamp_ns;
+use crate::page_store as store;
 use crate::AppState;
 use axum::extract::{Query, State};
 use axum::http::{header, StatusCode};
@@ -5,7 +7,7 @@ use axum::response::{IntoResponse, Json, Response};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use image::{ImageFormat, RgbImage};
-use miko_cleaner::{compute_clean_state_hash_opts, CleanOptions, RustCleanerEngine};
+use miko_cleaner::{CleanOptions, RustCleanerEngine};
 use miko_core::models::normalize_clean_bbox;
 use miko_core::security::reject_unc_path;
 use miko_core::TextBlock;
@@ -19,7 +21,7 @@ use serde_json::{json, Value};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::Instant;
 
 fn is_supported_ext(p: &Path) -> bool {
     p.extension().and_then(|s| s.to_str()).is_some_and(|e| {
@@ -76,15 +78,6 @@ pub fn decode_base64_rgb(raw: &str) -> Result<RgbImage, String> {
         return Err("Изображение превышает лимит 40 Мпикс".to_string());
     }
     Ok(im.to_rgb8())
-}
-
-fn file_mtime_secs(p: &Path) -> i64 {
-    std::fs::metadata(p)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 #[derive(Debug, Deserialize)]
@@ -179,6 +172,7 @@ pub struct RetranslateSinglePayload {
     pub folder_path: Option<String>,
     pub source_dir: Option<String>,
     pub source_path: Option<String>,
+    pub expected_revision: Option<u64>,
     pub dest_path: Option<String>,
     pub block_id: Option<i64>,
     pub uppercase: Option<bool>,
@@ -342,7 +336,12 @@ pub async fn retranslate_single_block(
     payload.blocks[idx].skip_reason = None;
     let updated_blk = payload.blocks[idx].clone();
 
-    let Some(raw_sp) = payload.source_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(raw_sp) = payload
+        .source_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         return Json(json!({
             "status": "ok",
             "original_text": src_text,
@@ -376,7 +375,9 @@ pub async fn retranslate_single_block(
                 .filter(|s| !s.is_empty())
                 .map(|s| crate::folder_job::unwrap_source_folder(Path::new(s)))
                 .unwrap_or_else(|| {
-                    crate::folder_job::unwrap_source_folder(src_p.parent().unwrap_or(Path::new(".")))
+                    crate::folder_job::unwrap_source_folder(
+                        src_p.parent().unwrap_or(Path::new(".")),
+                    )
                 });
             let out_dir = crate::folder_job::output_dir_for_folder(&base_dir, &t_lang);
             let _ = state.allowed_roots.register_root(&out_dir);
@@ -398,6 +399,12 @@ pub async fn retranslate_single_block(
             .into_response();
     }
 
+    let source_stamp = store::stamp(&src_p);
+    let expected = match store::edit_snapshot(&src_p, &dest_p, payload.expected_revision) {
+        Ok(r) => r,
+        Err(e) => return store::failure(e),
+    };
+    let lang = t_lang.clone();
     let mut blocks = payload.blocks;
     for b in &mut blocks {
         normalize_clean_bbox(b);
@@ -413,12 +420,12 @@ pub async fn retranslate_single_block(
     let img_fmt = payload.image_format.unwrap_or_else(|| "webp".to_string());
     let active_model = res.active_model;
 
-    let render_out = tokio::task::spawn_blocking(move || -> Result<(Vec<TextBlock>, Option<String>, PathBuf), String> {
+    let render_out = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let rgb = image::open(&src_p)
             .map_err(|e| format!("Ошибка декодирования изображения: {e}"))?
             .to_rgb8();
         let src_str = src_p.to_string_lossy().to_string();
-        let mtime = file_mtime_secs(&src_p);
+        let mtime = file_stamp_ns(&src_p);
         let mut cguard = st_clone
             .cleaner_engine
             .lock()
@@ -456,50 +463,28 @@ pub async fn retranslate_single_block(
                 },
             )
             .map_err(|e| e.to_string())?;
-        if let Some(p) = dest_p.parent() {
-            let _ = std::fs::create_dir_all(p);
-        }
-        render_res
-            .rendered
-            .save(&dest_p)
-            .map_err(|e| format!("Ошибка сохранения результата: {e}"))?;
-
-        if let (Some(out_dir), Some(fname)) =
-            (dest_p.parent(), src_p.file_name().and_then(|s| s.to_str()))
-        {
-            if crate::folder_job::manifest_path(out_dir).is_file() {
-                let mut manifest = crate::folder_job::load_manifest(out_dir);
-                let active_cnt = blocks.iter().filter(|b| !b.is_deleted).count();
-                let free_cnt = blocks
-                    .iter()
-                    .filter(|b| b.is_free_text && !b.is_deleted)
-                    .count();
-                if manifest["pages"][fname].is_object() {
-                    manifest["pages"][fname]["blocks"] = json!(blocks);
-                    manifest["pages"][fname]["blocks_count"] = json!(active_cnt);
-                    manifest["pages"][fname]["free_text_count"] = json!(free_cnt);
-                } else {
-                    manifest["pages"][fname] = json!({
-                        "blocks_count": active_cnt,
-                        "free_text_count": free_cnt,
-                        "detected_lang": "ja",
-                        "blocks": blocks,
-                    });
-                }
-                let _ = crate::folder_job::save_manifest(out_dir, &manifest);
-            }
-        }
+        let mut page = store::page_data(&blocks);
+        page["target_lang"] = json!(lang);
+        let version = store::publish(
+            &src_p,
+            &dest_p,
+            expected,
+            &source_stamp,
+            page,
+            &store::encode(&dest_p, &render_res.rendered)?,
+        )?;
         let b64_opt = if ret_img {
             Some(encode_rgb_to_data_url(&render_res.rendered, &img_fmt)?)
         } else {
             None
         };
-        Ok((blocks, b64_opt, dest_p))
+        Ok((blocks, b64_opt, dest_p, version))
     })
     .await;
 
     match render_out {
-        Ok(Ok((blocks_done, b64_opt, dp))) => Json(json!({
+        Ok(Ok((blocks_done, b64_opt, dp, version))) => Json(json!({
+            "version":version,
             "status": "ok",
             "original_text": src_text,
             "translated_text": translated,
@@ -511,11 +496,7 @@ pub async fn retranslate_single_block(
             "blocks": blocks_done,
         }))
         .into_response(),
-        Ok(Err(e)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"detail": e})),
-        )
-            .into_response(),
+        Ok(Err(e)) => store::failure(e),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"detail": e.to_string()})),
@@ -573,12 +554,15 @@ struct PipelineRunRequest {
     return_image: bool,
 }
 
-async fn fetch_remote_rgb_image(image_url: &str, page_url: Option<&str>) -> Result<RgbImage, String> {
+async fn fetch_remote_rgb_image(
+    image_url: &str,
+    page_url: Option<&str>,
+) -> Result<RgbImage, String> {
     if !miko_core::security::is_safe_public_http_url(image_url) {
         return Err("Недопустимый или локальный image_url".to_string());
     }
     let client = reqwest::Client::builder()
-        .timeout( std::time::Duration::from_secs(25))
+        .timeout(std::time::Duration::from_secs(25))
         .connect_timeout(std::time::Duration::from_secs(8))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 5 {
@@ -596,7 +580,10 @@ async fn fetch_remote_rgb_image(image_url: &str, page_url: Option<&str>) -> Resu
         "User-Agent",
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
     );
-    if let Some(ref_url) = page_url.map(str::trim).filter(|s| s.starts_with("http://") || s.starts_with("https://")) {
+    if let Some(ref_url) = page_url
+        .map(str::trim)
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+    {
         req = req.header("Referer", ref_url);
     }
     let resp = req
@@ -606,7 +593,10 @@ async fn fetch_remote_rgb_image(image_url: &str, page_url: Option<&str>) -> Resu
     if !resp.status().is_success() {
         return Err(format!("Сервер изображения вернул HTTP {}", resp.status()));
     }
-    if resp.content_length().is_some_and(|len| len > 25 * 1024 * 1024) {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > 25 * 1024 * 1024)
+    {
         return Err("Удалённое изображение превышает лимит 25 МБ".to_string());
     }
     let bytes = resp
@@ -793,7 +783,7 @@ async fn run_full_rgb_pipeline(
     let src_str = src_file_hint
         .as_ref()
         .map(|p| p.to_string_lossy().to_string());
-    let src_mtime = src_file_hint.as_deref().map(file_mtime_secs).unwrap_or(0);
+    let src_mtime = src_file_hint.as_deref().map(file_stamp_ns).unwrap_or(0);
 
     let (rendered_img, clean_ep, blocks_out) = tokio::task::spawn_blocking(
         move || -> Result<(RgbImage, String, Vec<TextBlock>), String> {
@@ -853,21 +843,6 @@ async fn run_full_rgb_pipeline(
         None
     };
 
-    if let Some(ref sp) = src_file_hint {
-        let state_hash = compute_clean_state_hash_opts(
-            &blocks_out,
-            &sp.to_string_lossy(),
-            src_mtime,
-            9,
-            miko_cleaner::CLEAN_ALGO_VERSION,
-            "balanced",
-            true,
-        );
-        let _ = state
-            .db
-            .save_page_state(&sp.to_string_lossy(), &state_hash, &blocks_out);
-    }
-
     let val = json!({
         "status": "ok",
         "runtime": "rust",
@@ -896,11 +871,7 @@ pub async fn translate_page(
             Ok(im) => im,
             Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"detail": e}))).into_response(),
         }
-    } else if let Some(url) = payload
-        .image_url
-        .as_ref()
-        .filter(|s| !s.trim().is_empty())
-    {
+    } else if let Some(url) = payload.image_url.as_ref().filter(|s| !s.trim().is_empty()) {
         match fetch_remote_rgb_image(url, payload.page_url.as_deref()).await {
             Ok(im) => im,
             Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"detail": e}))).into_response(),
@@ -965,7 +936,9 @@ pub async fn translate_page(
                     .map(str::trim)
                     .filter(|s| !s.is_empty() && reject_unc_path(Some(s), "save_dir").is_ok())
                     .map(PathBuf::from)
-                    .filter(|p| p == &default_root || state.allowed_roots.is_within_allowed_roots(p))
+                    .filter(|p| {
+                        p == &default_root || state.allowed_roots.is_within_allowed_roots(p)
+                    })
                     .unwrap_or(default_root);
                 let chapter_seg = sanitize_folder_segment(
                     payload.chapter_title.as_deref().unwrap_or("Web_Manga"),
@@ -980,13 +953,16 @@ pub async fn translate_page(
                     .unwrap_or(1)
                     .clamp(1, 99_999);
                 let chapter_dir = base_save.join(chapter_seg);
-                if std::fs::create_dir_all(&chapter_dir).is_ok() {
-                    let _ = state.allowed_roots.register_root(&base_save);
-                    let out_file = chapter_dir.join(format!("{idx_num:03}.png"));
-                    if rendered_img.save(&out_file).is_ok() {
-                        val["saved_output_path"] = json!(out_file.to_string_lossy());
-                    }
+                let out_file = chapter_dir.join(format!("{idx_num:03}.png"));
+                let bytes = match store::encode(&out_file, &rendered_img) {
+                    Ok(v) => v,
+                    Err(e) => return store::failure(e),
+                };
+                if let Err(e) = miko_core::atomic::atomic_write(&out_file, &bytes) {
+                    return store::failure(e);
                 }
+                let _ = state.allowed_roots.register_root(&base_save);
+                val["saved_output_path"] = json!(out_file.to_string_lossy());
             }
             Json(val).into_response()
         }
@@ -1003,6 +979,7 @@ pub struct TranslatePageFilePayload {
     pub source_path: Option<String>,
     pub file_path: Option<String>,
     pub source_dir: Option<String>,
+    pub expected_revision: Option<u64>,
     pub dest_path: Option<String>,
     pub target_lang: Option<String>,
     pub model: Option<String>,
@@ -1026,7 +1003,10 @@ pub async fn translate_page_file(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<TranslatePageFilePayload>,
 ) -> Response {
-    let had_file_path_alias = payload.file_path.as_ref().is_some_and(|s| !s.trim().is_empty());
+    let had_file_path_alias = payload
+        .file_path
+        .as_ref()
+        .is_some_and(|s| !s.trim().is_empty());
     let Some(raw_src) = payload
         .source_path
         .as_deref()
@@ -1085,56 +1065,65 @@ pub async fn translate_page_file(
         .unwrap_or_else(|| "ru".to_string())
         .to_ascii_lowercase();
 
-    let dest_opt: Option<PathBuf> = if let Some(dp) = payload.dest_path.as_ref().filter(|s| !s.trim().is_empty()) {
-        let dest_p = PathBuf::from(dp.trim());
-        let parent_chk = dest_p
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(&dest_p);
-        if !state.allowed_roots.is_within_allowed_roots(parent_chk) {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({"detail": "Путь dest_path вне разрешённых директорий"})),
-            )
-                .into_response();
-        }
-        Some(dest_p)
-    } else if let Some(raw_sd) = payload
-        .source_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let src_dir = crate::folder_job::unwrap_source_folder(Path::new(raw_sd));
-        if !state.allowed_roots.is_within_allowed_roots(&src_dir) {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({"detail": "Путь source_dir вне разрешённых директорий"})),
-            )
-                .into_response();
-        }
-        let out_dir = crate::folder_job::output_dir_for_folder(&src_dir, &t_lang);
-        let _ = state.allowed_roots.register_root(&out_dir);
-        let fname = src_p
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("page.png");
-        Some(out_dir.join(fname))
-    } else if had_file_path_alias {
-        let parent_src = crate::folder_job::unwrap_source_folder(
-            src_p.parent().unwrap_or(Path::new(".")),
-        );
-        let out_dir = crate::folder_job::output_dir_for_folder(&parent_src, &t_lang);
-        let _ = state.allowed_roots.register_root(&out_dir);
-        let fname = src_p
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("page.png");
-        Some(out_dir.join(fname))
-    } else {
-        None
-    };
+    let dest_opt: Option<PathBuf> =
+        if let Some(dp) = payload.dest_path.as_ref().filter(|s| !s.trim().is_empty()) {
+            let dest_p = PathBuf::from(dp.trim());
+            let parent_chk = dest_p
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(&dest_p);
+            if !state.allowed_roots.is_within_allowed_roots(parent_chk) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"detail": "Путь dest_path вне разрешённых директорий"})),
+                )
+                    .into_response();
+            }
+            Some(dest_p)
+        } else if let Some(raw_sd) = payload
+            .source_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let src_dir = crate::folder_job::unwrap_source_folder(Path::new(raw_sd));
+            if !state.allowed_roots.is_within_allowed_roots(&src_dir) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"detail": "Путь source_dir вне разрешённых директорий"})),
+                )
+                    .into_response();
+            }
+            let out_dir = crate::folder_job::output_dir_for_folder(&src_dir, &t_lang);
+            let _ = state.allowed_roots.register_root(&out_dir);
+            let fname = src_p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("page.png");
+            Some(out_dir.join(fname))
+        } else if had_file_path_alias {
+            let parent_src =
+                crate::folder_job::unwrap_source_folder(src_p.parent().unwrap_or(Path::new(".")));
+            let out_dir = crate::folder_job::output_dir_for_folder(&parent_src, &t_lang);
+            let _ = state.allowed_roots.register_root(&out_dir);
+            let fname = src_p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("page.png");
+            Some(out_dir.join(fname))
+        } else {
+            None
+        };
 
+    let source_stamp = store::stamp(&src_p);
+    let expected = match dest_opt
+        .as_ref()
+        .map(|dp| store::snapshot(&src_p, dp, payload.expected_revision))
+        .transpose()
+    {
+        Ok(r) => r.unwrap_or(0),
+        Err(e) => return store::failure(e),
+    };
     let rgb = match image::open(&src_p) {
         Ok(im) => im.to_rgb8(),
         Err(e) => {
@@ -1159,7 +1148,7 @@ pub async fn translate_page_file(
         PipelineRunRequest {
             rgb,
             src_file_hint: Some(src_p.clone()),
-            target_lang: t_lang,
+            target_lang: t_lang.clone(),
             model_override: payload
                 .ollama_model
                 .or(payload.model)
@@ -1187,32 +1176,17 @@ pub async fn translate_page_file(
     {
         Ok((mut val, rendered_img, active_cnt)) => {
             if let Some(dp) = dest_opt {
-                if let Some(parent) = dp.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                if rendered_img.save(&dp).is_ok() {
-                    val["saved_output_path"] = json!(dp.to_string_lossy());
-                    if let (Some(out_dir), Some(fname)) =
-                        (dp.parent(), src_p.file_name().and_then(|s| s.to_str()))
-                    {
-                        if crate::folder_job::manifest_path(out_dir).is_file()
-                            || payload.source_dir.is_some()
-                        {
-                            let mut manifest = crate::folder_job::load_manifest(out_dir);
-                            let free_cnt = val["free_text_blocks_count"].as_u64().unwrap_or(0);
-                            manifest["pages"][fname] = json!({
-                                "blocks_count": active_cnt,
-                                "free_text_count": free_cnt,
-                                "detected_lang": val["detected_lang"].as_str().unwrap_or("ja"),
-                                "model": val["ollama_model"].as_str().unwrap_or(""),
-                                "uppercase": up_flag,
-                                "min_font_size": min_fs,
-                                "max_font_size": max_fs,
-                                "blocks": val["blocks"],
-                            });
-                            let _ = crate::folder_job::save_manifest(out_dir, &manifest);
-                        }
+                let page = json!({"blocks_count":active_cnt,"free_text_count":val["free_text_blocks_count"],
+                    "detected_lang":val["detected_lang"],"model":val["ollama_model"],
+                    "target_lang":t_lang,"uppercase":up_flag,"min_font_size":min_fs,"max_font_size":max_fs,"blocks":val["blocks"]});
+                match store::encode(&dp, &rendered_img).and_then(|bytes| {
+                    store::publish(&src_p, &dp, expected, &source_stamp, page, &bytes)
+                }) {
+                    Ok(version) => {
+                        val["version"] = version;
+                        val["saved_output_path"] = json!(dp.to_string_lossy());
                     }
+                    Err(e) => return store::failure(e),
                 }
             }
             Json(val).into_response()
@@ -1228,8 +1202,11 @@ pub async fn translate_page_file(
 #[derive(Debug, Deserialize)]
 pub struct SaveEditedPagePayload {
     pub source_path: String,
+    pub expected_revision: Option<u64>,
     pub dest_path: Option<String>,
-    pub blocks: Vec<TextBlock>,
+    pub target_lang: Option<String>,
+    pub restore_revision: Option<u64>,
+    pub blocks: Option<Vec<TextBlock>>,
     pub uppercase: Option<bool>,
     pub min_font_size: Option<u32>,
     pub max_font_size: Option<u32>,
@@ -1242,7 +1219,7 @@ pub struct SaveEditedPagePayload {
 
 pub async fn save_edited_page(
     State(state): State<Arc<AppState>>,
-    Json(payload): Json<SaveEditedPagePayload>,
+    Json(mut payload): Json<SaveEditedPagePayload>,
 ) -> Response {
     if let Err(err) = reject_unc_path(Some(&payload.source_path), "source_path") {
         return (
@@ -1292,7 +1269,54 @@ pub async fn save_edited_page(
             .into_response();
     }
 
-    let mut blocks = payload.blocks;
+    let source_stamp = store::stamp(&src_p);
+    let expected = match store::edit_snapshot(&src_p, &dest_p, payload.expected_revision) {
+        Ok(r) => r,
+        Err(e) => return store::failure(e),
+    };
+    if let Some(wanted) = payload.restore_revision {
+        let Ok(key) = store::key(&src_p) else {
+            return store::failure("Нет имени файла");
+        };
+        let manifest = match store::read(dest_parent) {
+            Ok(m) => m,
+            Err(e) => return store::failure(e),
+        };
+        let Some(saved) = manifest["history"][key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|v| store::revision(v) == wanted)
+        else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"detail":"Версия недоступна"})),
+            )
+                .into_response();
+        };
+        if !store::current(saved, &src_p) {
+            return store::failure(
+                "Конфликт версий исходника. Восстановление на другой оригинал отменено.",
+            );
+        }
+        payload.blocks = match serde_json::from_value(saved["blocks"].clone()) {
+            Ok(b) => Some(b),
+            Err(e) => return store::failure(e),
+        };
+        payload.uppercase = saved["uppercase"].as_bool();
+        payload.min_font_size = saved["min_font_size"].as_u64().map(|v| v as u32);
+        payload.max_font_size = saved["max_font_size"].as_u64().map(|v| v as u32);
+        payload.font_scale_pct = saved["font_scale_pct"].as_u64().map(|v| v as u32);
+        payload.overflow_mode = saved["overflow_mode"].as_str().map(str::to_owned);
+        payload.default_font = saved["default_font"].as_str().map(str::to_owned);
+    }
+    let Some(mut blocks) = payload.blocks else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"detail":"Укажите blocks или restore_revision"})),
+        )
+            .into_response();
+    };
     for b in &mut blocks {
         normalize_clean_bbox(b);
     }
@@ -1319,7 +1343,7 @@ pub async fn save_edited_page(
             .map_err(|e| format!("Ошибка декодирования изображения: {e}"))?
             .to_rgb8();
         let src_str = src_clone.to_string_lossy().to_string();
-        let mtime = file_mtime_secs(&src_clone);
+        let mtime = file_stamp_ns(&src_clone);
 
         let mut cguard = st_clone
             .cleaner_engine
@@ -1350,6 +1374,8 @@ pub async fn save_edited_page(
         } else {
             cfg.resolve_default_font_path(&st_clone.base_dir)
         };
+        let overflow_mode = overflow_override.unwrap_or(cfg.overflow_mode);
+        let font = explicit_default_font.unwrap_or(cfg.default_font);
         let render_res = st_clone
             .renderer
             .render_page(
@@ -1360,72 +1386,46 @@ pub async fn save_edited_page(
                     max_font_size: max_fs,
                     font_scale_pct: scale_pct,
                     uppercase,
-                    overflow_mode: overflow_override.unwrap_or(cfg.overflow_mode),
+                    overflow_mode: overflow_mode.clone(),
                     default_font_path,
                 },
             )
             .map_err(|e| e.to_string())?;
-
-        if let Some(p) = dest_clone.parent() {
-            let _ = std::fs::create_dir_all(p);
-        }
-        render_res
-            .rendered
-            .save(&dest_clone)
-            .map_err(|e| format!("Ошибка сохранения результата: {e}"))?;
-
-        // Синхронизируем правки текста и шрифта прямо в `.translation_state.json`, если страница принадлежит папке перевода
-        if let (Some(out_dir), Some(fname)) = (
-            dest_clone.parent(),
-            src_clone.file_name().and_then(|s| s.to_str()),
-        ) {
-            if crate::folder_job::manifest_path(out_dir).is_file() {
-                let mut manifest = crate::folder_job::load_manifest(out_dir);
-                let free_cnt = blocks
-                    .iter()
-                    .filter(|b| b.is_free_text && !b.is_deleted)
-                    .count();
-                if manifest["pages"][fname].is_object() {
-                    manifest["pages"][fname]["blocks"] = json!(blocks);
-                    manifest["pages"][fname]["blocks_count"] = json!(blocks.len());
-                    manifest["pages"][fname]["free_text_count"] = json!(free_cnt);
-                    manifest["pages"][fname]["uppercase"] = json!(uppercase);
-                    manifest["pages"][fname]["min_font_size"] = json!(min_fs);
-                    manifest["pages"][fname]["max_font_size"] = json!(max_fs);
-                } else {
-                    manifest["pages"][fname] = json!({
-                        "blocks_count": blocks.len(),
-                        "free_text_count": free_cnt,
-                        "detected_lang": "ja",
-                        "uppercase": uppercase,
-                        "min_font_size": min_fs,
-                        "max_font_size": max_fs,
-                        "blocks": blocks,
-                    });
-                }
-                let _ = crate::folder_job::save_manifest(out_dir, &manifest);
-            }
-        }
-
-        let hash = compute_clean_state_hash_opts(
-            &blocks,
-            &src_str,
-            mtime,
-            9,
-            miko_cleaner::CLEAN_ALGO_VERSION,
-            "balanced",
-            true,
-        );
-        let _ = st_clone.db.save_page_state(&src_str, &hash, &blocks);
 
         let b64_opt = if ret_img {
             Some(encode_rgb_to_data_url(&render_res.rendered, &img_fmt)?)
         } else {
             None
         };
+        let mut page = store::page_data(&blocks);
+        if let Some(ref lang) = payload.target_lang {
+            page["target_lang"] = json!(lang);
+        }
+        page["uppercase"] = json!(uppercase);
+        page["min_font_size"] = json!(min_fs);
+        page["max_font_size"] = json!(max_fs);
+        page["font_scale_pct"] = json!(scale_pct);
+        page["overflow_mode"] = json!(overflow_mode);
+        page["default_font"] = json!(font);
+        let version = store::publish(
+            &src_clone,
+            &dest_clone,
+            expected,
+            &source_stamp,
+            page,
+            &store::encode(&dest_clone, &render_res.rendered)?,
+        )?;
+        store::mirror(
+            &st_clone,
+            &src_clone,
+            payload.target_lang.as_deref().unwrap_or("ru"),
+            &source_stamp,
+            &blocks,
+        );
 
         Ok(json!({
             "status": "ok",
+            "version":version,
             "runtime": "rust",
             "saved_output_path": dest_clone.to_string_lossy(),
             "blocks_rendered": render_res.blocks_rendered,
@@ -1439,11 +1439,7 @@ pub async fn save_edited_page(
 
     match res {
         Ok(Ok(val)) => Json(val).into_response(),
-        Ok(Err(e)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"detail": e})),
-        )
-            .into_response(),
+        Ok(Err(e)) => store::failure(e),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"detail": e.to_string()})),

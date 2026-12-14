@@ -492,11 +492,14 @@ impl AppConfig {
     /// Сохраняет актуальные настройки в `config.json` атомарно (с сохранением пользовательских стеков и прочих полей).
     pub fn save_to_config_json(&self, base_dir: &Path) -> std::io::Result<()> {
         let cfg_path = base_dir.join("config.json");
-        let mut root = std::fs::read_to_string(&cfg_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-            .filter(|v| v.is_object())
-            .unwrap_or_else(|| serde_json::json!({}));
+        let mut root: serde_json::Value = match std::fs::read(&cfg_path) {
+            Ok(raw) => serde_json::from_slice(&raw)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+            Err(e) => return Err(e),
+        };
+        if !root.is_object() {
+            return Err(std::io::Error::other("Повреждён config.json"));
+        }
 
         if let Some(obj) = root.as_object_mut() {
             obj.insert(
@@ -662,13 +665,7 @@ impl AppConfig {
         }
 
         let body = serde_json::to_vec_pretty(&root).map_err(std::io::Error::other)?;
-        let tmp_path = base_dir.join("config.tmp.json");
-        std::fs::write(&tmp_path, body)?;
-        if cfg_path.exists() {
-            let _ = std::fs::remove_file(&cfg_path);
-        }
-        std::fs::rename(&tmp_path, &cfg_path)?;
-        Ok(())
+        crate::atomic::atomic_write(&cfg_path, &body)
     }
 
     /// Читает безопасные дефолты из config.json без раскрытия секретных ключей наружу.
@@ -862,6 +859,12 @@ pub struct FolderJobState {
     pub status: String,
     pub total: usize,
     pub done: usize,
+    #[serde(default)]
+    pub failed_files: Vec<String>,
+    #[serde(default)]
+    pub incomplete_files: Vec<String>,
+    #[serde(default)]
+    pub missing_blocks: usize,
     pub current: usize,
     pub elapsed_sec: u64,
     pub current_file: String,
@@ -882,6 +885,9 @@ impl Default for FolderJobState {
             status: "idle".to_string(),
             total: 0,
             done: 0,
+            failed_files: Vec::new(),
+            incomplete_files: Vec::new(),
+            missing_blocks: 0,
             current: 0,
             elapsed_sec: 0,
             current_file: String::new(),
@@ -1004,8 +1010,5 @@ fn normalize_comparable_text(text: &str) -> String {
 pub fn is_translation_effectively_unchanged(block: &TextBlock) -> bool {
     let orig = normalize_comparable_text(&block.original_text);
     let tr = normalize_comparable_text(&block.translated_text);
-    !orig.is_empty()
-        && !tr.is_empty()
-        && orig.chars().any(|c| c.is_alphanumeric())
-        && orig == tr
+    !orig.is_empty() && !tr.is_empty() && orig.chars().any(|c| c.is_alphanumeric()) && orig == tr
 }

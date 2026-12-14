@@ -1,3 +1,4 @@
+use crate::page_store as store;
 use crate::{bootstrap, folder_job, AppState};
 use axum::extract::{Query, State};
 use axum::http::{header, StatusCode};
@@ -405,7 +406,11 @@ pub async fn folder_clean_noise(
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .trim();
-                    if (rem_free && is_free) || (rem_empty && tr.is_empty()) {
+                    let pending = tr.is_empty()
+                        && b["original_text"]
+                            .as_str()
+                            .is_some_and(|s| !s.trim().is_empty());
+                    if !pending && ((rem_free && is_free) || (rem_empty && tr.is_empty())) {
                         b["is_deleted"] = json!(true);
                         removed_blocks += 1;
                         page_changed = true;
@@ -417,7 +422,9 @@ pub async fn folder_clean_noise(
             }
         }
     }
-    let _ = folder_job::save_manifest(&out_dir, &manifest);
+    if let Err(e) = folder_job::save_manifest(&out_dir, &manifest) {
+        return store::failure(e);
+    }
 
     Json(json!({
         "status": "ok",
@@ -429,6 +436,7 @@ pub async fn folder_clean_noise(
 
 #[derive(Debug, Deserialize)]
 pub struct ShortenBlockPayload {
+    pub expected_revision: Option<u64>,
     pub block_id: Option<i64>,
     pub text: Option<String>,
     #[allow(dead_code)]
@@ -507,16 +515,31 @@ pub async fn shorten_block_text(
         payload.blocks[idx].translated_text = shortened.clone();
     }
 
+    let mut version = Value::Null;
     let mut b64_img: Option<String> = None;
     let ret_img = payload.return_image.unwrap_or(false);
     let img_fmt = payload.image_format.unwrap_or_else(|| "webp".to_string());
     if let (Some(ref sp), Some(ref dp)) = (&payload.source_path, &payload.dest_path) {
+        if reject_unc_path(Some(sp), "source_path").is_err()
+            || reject_unc_path(Some(dp), "dest_path").is_err()
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"detail":"Недопустимый путь"})),
+            )
+                .into_response();
+        }
         let src_p = PathBuf::from(sp.trim());
         let dst_p = PathBuf::from(dp.trim());
         if state.allowed_roots.is_within_allowed_roots(&src_p)
             && state.allowed_roots.is_within_allowed_roots(&dst_p)
             && src_p.is_file()
         {
+            let expected = match store::edit_snapshot(&src_p, &dst_p, payload.expected_revision) {
+                Ok(r) => r,
+                Err(e) => return store::failure(e),
+            };
+            let source_stamp = store::stamp(&src_p);
             let st_clone = state.clone();
             let mut blks_clone = payload.blocks.clone();
             let up = payload.uppercase.unwrap_or(cfg.uppercase);
@@ -525,78 +548,84 @@ pub async fn shorten_block_text(
             let scale_pct = cfg.font_scale_pct;
             let def_font = cfg.resolve_default_font_path(&state.base_dir);
             let ovf = payload.overflow_mode.unwrap_or(cfg.overflow_mode);
-            if let Some((updated, maybe_b64)) = tokio::task::spawn_blocking(
-                move || -> Result<(Vec<TextBlock>, Option<String>), String> {
-                    let rgb = image::open(&src_p).map_err(|e| e.to_string())?.to_rgb8();
-                    let mut cguard = st_clone
-                        .cleaner_engine
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if cguard.is_none() {
-                        *cguard = Some(RustCleanerEngine::load(&st_clone.base_dir, true));
-                    }
-                    let src_s = src_p.to_string_lossy().to_string();
-                    let cl = cguard
-                        .as_mut()
-                        .expect("cleaner")
-                        .clean_image(
-                            &rgb,
-                            &blks_clone,
-                            &CleanOptions {
-                                skip_untranslated: true,
-                                ..Default::default()
-                            },
-                            Some(&src_s),
-                            0,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    let rr = st_clone
-                        .renderer
-                        .render_page(
-                            &cl.cleaned,
-                            &mut blks_clone,
-                            &RenderOptions {
-                                min_font_size: min_fs,
-                                max_font_size: max_fs,
-                                font_scale_pct: scale_pct,
-                                uppercase: up,
-                                overflow_mode: ovf,
-                                default_font_path: def_font,
-                            },
-                        )
-                        .map_err(|e| e.to_string())?;
-                    rr.rendered.save(&dst_p).map_err(|e| e.to_string())?;
-                    if let (Some(out_dir), Some(fname)) =
-                        (dst_p.parent(), src_p.file_name().and_then(|s| s.to_str()))
-                    {
-                        if folder_job::manifest_path(out_dir).is_file() {
-                            let mut man = folder_job::load_manifest(out_dir);
-                            if man["pages"][fname].is_object() {
-                                man["pages"][fname]["blocks"] = json!(blks_clone);
-                                let _ = folder_job::save_manifest(out_dir, &man);
-                            }
-                        }
-                    }
-                    let encoded = if ret_img {
-                        crate::studio::encode_rgb_to_data_url(&rr.rendered, &img_fmt).ok()
-                    } else {
-                        None
-                    };
-                    Ok((blks_clone, encoded))
-                },
-            )
+            match tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let rgb = image::open(&src_p).map_err(|e| e.to_string())?.to_rgb8();
+                let mut cguard = st_clone
+                    .cleaner_engine
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if cguard.is_none() {
+                    *cguard = Some(RustCleanerEngine::load(&st_clone.base_dir, true));
+                }
+                let src_s = src_p.to_string_lossy().to_string();
+                let cl = cguard
+                    .as_mut()
+                    .expect("cleaner")
+                    .clean_image(
+                        &rgb,
+                        &blks_clone,
+                        &CleanOptions {
+                            skip_untranslated: true,
+                            ..Default::default()
+                        },
+                        Some(&src_s),
+                        folder_job::file_stamp_ns(&src_p),
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rr = st_clone
+                    .renderer
+                    .render_page(
+                        &cl.cleaned,
+                        &mut blks_clone,
+                        &RenderOptions {
+                            min_font_size: min_fs,
+                            max_font_size: max_fs,
+                            font_scale_pct: scale_pct,
+                            uppercase: up,
+                            overflow_mode: ovf,
+                            default_font_path: def_font,
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                let mut page = store::page_data(&blks_clone);
+                page["target_lang"] = json!(t_lang);
+                let v = store::publish(
+                    &src_p,
+                    &dst_p,
+                    expected,
+                    &source_stamp,
+                    page,
+                    &store::encode(&dst_p, &rr.rendered)?,
+                )?;
+                let encoded = if ret_img {
+                    crate::studio::encode_rgb_to_data_url(&rr.rendered, &img_fmt).ok()
+                } else {
+                    None
+                };
+                Ok((blks_clone, encoded, v))
+            })
             .await
-            .ok()
-            .and_then(|r| r.ok())
             {
-                payload.blocks = updated;
-                b64_img = maybe_b64;
+                Ok(Ok((updated, maybe_b64, v))) => {
+                    payload.blocks = updated;
+                    b64_img = maybe_b64;
+                    version = v;
+                }
+                Ok(Err(e)) => return store::failure(e),
+                Err(e) => return store::failure(e),
             }
+        } else {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"detail":"Путь страницы недоступен"})),
+            )
+                .into_response();
         }
     }
 
     Json(json!({
         "status": "ok",
+        "version":version,
         "block_id": payload.block_id,
         "shortened_text": shortened,
         "blocks": payload.blocks,
@@ -672,7 +701,9 @@ pub async fn chapter_book_import(
             }
         }
     }
-    let _ = folder_job::save_manifest(&out_dir, &manifest);
+    if let Err(e) = folder_job::save_manifest(&out_dir, &manifest) {
+        return store::failure(e);
+    }
     Json(json!({
         "status": "ok",
         "updated_blocks": updated_blocks,
@@ -788,7 +819,16 @@ pub async fn chapter_qa_check(
         else {
             continue;
         };
-        translated_pages += 1;
+        if store::current(&manifest["pages"][&fname], img_path)
+            && folder_job::is_page_fully_translated_in_manifest(
+                &manifest,
+                &fname,
+                &out_dir.join(&fname),
+                &t_lang,
+            )
+        {
+            translated_pages += 1;
+        }
 
         let mut page_fs_list: Vec<i32> = blocks
             .iter()
@@ -808,6 +848,9 @@ pub async fn chapter_qa_check(
             }
             let tr = b.translated_text.trim();
             if tr.is_empty() {
+                if folder_job::needs_translation(b, &t_lang) {
+                    issues.push(json!({"page":fname,"page_index":idx+1,"source_path":img_path,"dest_path":out_dir.join(&fname),"block_id":b.id,"kind":"missing_translation","original_text":b.original_text,"text":"","reason":"Отсутствует перевод реплики"}));
+                }
                 continue;
             }
             let fs = b.font_size.or(b.rendered_font_size).unwrap_or(page_med);
@@ -824,7 +867,7 @@ pub async fn chapter_qa_check(
             let is_crowded = fs <= threshold + 1 && chars > ((area / 210).max(24));
 
             if is_tiny || is_severe_drop || glued {
-                let rec_fs = (page_med - 2).clamp((threshold + 2).max(15), 22);
+                let rec_fs = (page_med - 2).clamp((threshold + 2).clamp(15, 22), 22);
                 let (kind, reason) = if glued {
                     (
                         "glued_dots",
@@ -948,7 +991,10 @@ pub async fn chapter_qa_autofix(
     let t_lang = payload.target_lang.unwrap_or_else(|| "en".to_string());
     let out_dir = folder_job::output_dir_for_folder(&src_dir, &t_lang);
     let images = folder_job::collect_folder_images(&src_dir);
-    let mut manifest = folder_job::load_manifest(&out_dir);
+    let manifest = match store::read(&out_dir) {
+        Ok(m) => m,
+        Err(e) => return store::failure(e),
+    };
     let cfg = state
         .config
         .read()
@@ -1138,33 +1184,71 @@ pub async fn chapter_qa_autofix(
         let eff_min_fs = (cfg_c.min_font_size as i32).max(min_target - 1);
         let eff_max_fs = (cfg_c.max_font_size as i32).max(eff_min_fs + 4);
 
-        if let Ok(Ok(updated_blocks)) =
-            tokio::task::spawn_blocking(move || -> Result<Vec<TextBlock>, String> {
-                let rgb = image::open(&src_p).map_err(|e| e.to_string())?.to_rgb8();
-                let mut cg = st_cr
-                    .cleaner_engine
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if cg.is_none() {
-                    *cg = Some(RustCleanerEngine::load(&st_cr.base_dir, true));
+        let saved = &manifest["pages"][&fname];
+        if !store::current(saved, &src_p) {
+            return store::failure("Конфликт версий исходника");
+        }
+        let expected = store::revision(saved);
+        let source_stamp = store::stamp(&src_p);
+        match tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let rgb = image::open(&src_p).map_err(|e| e.to_string())?.to_rgb8();
+            let mut cg = st_cr
+                .cleaner_engine
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if cg.is_none() {
+                *cg = Some(RustCleanerEngine::load(&st_cr.base_dir, true));
+            }
+            let src_s = src_p.to_string_lossy().to_string();
+            let cl = cg
+                .as_mut()
+                .expect("cleaner")
+                .clean_image(
+                    &rgb,
+                    &blocks,
+                    &CleanOptions {
+                        skip_untranslated: true,
+                        ..Default::default()
+                    },
+                    Some(&src_s),
+                    folder_job::file_stamp_ns(&src_p),
+                )
+                .map_err(|e| e.to_string())?;
+            let def_font = cfg_c.resolve_default_font_path(&st_cr.base_dir);
+            let mut rr = st_cr
+                .renderer
+                .render_page(
+                    &cl.cleaned,
+                    &mut blocks,
+                    &RenderOptions {
+                        min_font_size: eff_min_fs,
+                        max_font_size: eff_max_fs,
+                        font_scale_pct: cfg_c.font_scale_pct,
+                        uppercase: cfg_c.uppercase,
+                        overflow_mode: cfg_c.overflow_mode.clone(),
+                        default_font_path: def_font.clone(),
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+
+            // Если какой-то крупный баббл всё ещё остался <= threshold (напр. сверхплотная фраза без AI),
+            // мягко фиксируем ему читаемый кегль `min_target` с защитной белой обводкой
+            let mut forced_any = false;
+            for b in &mut blocks {
+                let bw = (b.bbox[2] - b.bbox[0]).max(1);
+                let bh = (b.bbox[3] - b.bbox[1]).max(1);
+                if !b.is_deleted
+                    && !b.translated_text.trim().is_empty()
+                    && bw >= 62
+                    && bh >= 95
+                    && b.rendered_font_size.unwrap_or(20) <= threshold
+                {
+                    b.font_size = Some(min_target);
+                    forced_any = true;
                 }
-                let src_s = src_p.to_string_lossy().to_string();
-                let cl = cg
-                    .as_mut()
-                    .expect("cleaner")
-                    .clean_image(
-                        &rgb,
-                        &blocks,
-                        &CleanOptions {
-                            skip_untranslated: true,
-                            ..Default::default()
-                        },
-                        Some(&src_s),
-                        0,
-                    )
-                    .map_err(|e| e.to_string())?;
-                let def_font = cfg_c.resolve_default_font_path(&st_cr.base_dir);
-                let mut rr = st_cr
+            }
+            if forced_any {
+                rr = st_cr
                     .renderer
                     .render_page(
                         &cl.cleaned,
@@ -1174,61 +1258,29 @@ pub async fn chapter_qa_autofix(
                             max_font_size: eff_max_fs,
                             font_scale_pct: cfg_c.font_scale_pct,
                             uppercase: cfg_c.uppercase,
-                            overflow_mode: cfg_c.overflow_mode.clone(),
-                            default_font_path: def_font.clone(),
+                            overflow_mode: "overflow".to_string(),
+                            default_font_path: def_font,
                         },
                     )
                     .map_err(|e| e.to_string())?;
+            }
 
-                // Если какой-то крупный баббл всё ещё остался <= threshold (напр. сверхплотная фраза без AI),
-                // мягко фиксируем ему читаемый кегль `min_target` с защитной белой обводкой
-                let mut forced_any = false;
-                for b in &mut blocks {
-                    let bw = (b.bbox[2] - b.bbox[0]).max(1);
-                    let bh = (b.bbox[3] - b.bbox[1]).max(1);
-                    if !b.is_deleted
-                        && !b.translated_text.trim().is_empty()
-                        && bw >= 62
-                        && bh >= 95
-                        && b.rendered_font_size.unwrap_or(20) <= threshold
-                    {
-                        b.font_size = Some(min_target);
-                        forced_any = true;
-                    }
-                }
-                if forced_any {
-                    rr = st_cr
-                        .renderer
-                        .render_page(
-                            &cl.cleaned,
-                            &mut blocks,
-                            &RenderOptions {
-                                min_font_size: eff_min_fs,
-                                max_font_size: eff_max_fs,
-                                font_scale_pct: cfg_c.font_scale_pct,
-                                uppercase: cfg_c.uppercase,
-                                overflow_mode: "overflow".to_string(),
-                                default_font_path: def_font,
-                            },
-                        )
-                        .map_err(|e| e.to_string())?;
-                }
-
-                if let Some(par) = dst_p.parent() {
-                    let _ = std::fs::create_dir_all(par);
-                }
-                rr.rendered.save(&dst_p).map_err(|e| e.to_string())?;
-                Ok(blocks)
-            })
-            .await
+            store::publish(
+                &src_p,
+                &dst_p,
+                expected,
+                &source_stamp,
+                store::page_data(&blocks),
+                &store::encode(&dst_p, &rr.rendered)?,
+            )?;
+            Ok(())
+        })
+        .await
         {
-            manifest["pages"][&fname]["blocks"] = json!(updated_blocks);
-            fixed_pages += 1;
+            Ok(Ok(())) => fixed_pages += 1,
+            Ok(Err(e)) => return store::failure(e),
+            Err(e) => return store::failure(e),
         }
-    }
-
-    if fixed_pages > 0 {
-        let _ = folder_job::save_manifest(&out_dir, &manifest);
     }
 
     Json(json!({

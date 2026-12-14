@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use thiserror::Error;
 
-pub const CLEAN_ALGO_VERSION: &str = "rust_lama_v4";
+pub const CLEAN_ALGO_VERSION: &str = "rust_lama_v5";
 
 #[derive(Debug, Error)]
 pub enum CleanerError {
@@ -70,6 +70,7 @@ pub struct RustCleanerEngine {
     segmenter: Option<NeuralStrokeSegmenter>,
     lama: Option<AnimeLamaInpainter>,
     cache: CleanDiskCache,
+    model_stamp: String,
     pub ep: String,
 }
 
@@ -1350,10 +1351,14 @@ fn repair_broken_bubble_walls(
             for dx in -2..=2 {
                 let x = cx + dx;
                 let y = cy + dy;
-                if x >= 0 && y >= 0 && (x as usize) < cw && (y as usize) < ch
-                    && crop_mask[(y as usize) * cw + (x as usize)] > 0 {
-                        return true;
-                    }
+                if x >= 0
+                    && y >= 0
+                    && (x as usize) < cw
+                    && (y as usize) < ch
+                    && crop_mask[(y as usize) * cw + (x as usize)] > 0
+                {
+                    return true;
+                }
             }
         }
         false
@@ -1497,7 +1502,14 @@ impl RustCleanerEngine {
             base_ep
         };
 
+        let stamp = |p: &Path| {
+            std::fs::metadata(p)
+                .ok()
+                .map(|m| (m.len(), m.modified().ok()))
+        };
+        let model_stamp = format!("{:?}/{:?}", stamp(&seg_path), stamp(&lama_path));
         Self {
+            model_stamp,
             segmenter,
             lama,
             cache,
@@ -1507,6 +1519,7 @@ impl RustCleanerEngine {
 
     pub fn new_cv_only(cache_dir: PathBuf) -> Self {
         Self {
+            model_stamp: String::new(),
             segmenter: None,
             lama: None,
             cache: CleanDiskCache::new(cache_dir, 48, 240),
@@ -1622,12 +1635,21 @@ impl RustCleanerEngine {
 
         let cache_key = if opts.use_cache {
             src_file.map(|sf| {
+                let backend = format!(
+                    "{CLEAN_ALGO_VERSION}/{}/{}/{}/{}/{}/{:?}",
+                    self.ep,
+                    self.model_stamp,
+                    opts.use_neural_segmenter && self.segmenter.is_some(),
+                    opts.neural_conf.to_bits(),
+                    self.lama.is_some(),
+                    img.dimensions()
+                );
                 compute_clean_state_hash_opts(
                     blocks,
                     sf,
                     src_mtime,
                     opts.dilate_size,
-                    CLEAN_ALGO_VERSION,
+                    &backend,
                     &opts.pipeline_mode,
                     opts.skip_untranslated,
                 )
@@ -1637,7 +1659,11 @@ impl RustCleanerEngine {
         };
 
         if let Some(ref key) = cache_key {
-            if let Some(cached_img) = self.cache.get(key) {
+            if let Some(cached_img) = self
+                .cache
+                .get(key)
+                .filter(|c| c.dimensions() == img.dimensions())
+            {
                 return Ok(CleanPageResult {
                     cleaned: cached_img,
                     mask_nonzero: 0,
@@ -1671,7 +1697,9 @@ impl RustCleanerEngine {
         res.timings.total_ms = t_total.elapsed().as_millis();
 
         if let Some(ref key) = cache_key {
-            self.cache.put(key, &res.cleaned)?;
+            if let Err(e) = self.cache.put(key, &res.cleaned) {
+                tracing::warn!("Пропущена запись кэша очистки: {e}");
+            }
         }
 
         Ok(res)

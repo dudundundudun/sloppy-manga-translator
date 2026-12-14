@@ -376,16 +376,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               }
             }
           }
-          if (cancelled > 0 || !msg.requestId) {
-            callLocalServer(
-              "/folder_control",
-              {
-                method: "POST",
-                body: JSON.stringify({ action: "abort_request" }),
-              },
-              2500
-            ).catch(() => {});
-          }
+          // The tab owns only its own fetches. Chapter jobs have independent cancellation.
           sendResponse({ ok: true, data: { cancelled } });
           break;
         }

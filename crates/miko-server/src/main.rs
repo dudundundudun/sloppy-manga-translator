@@ -37,9 +37,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut mock_text: Option<String> = None;
     let mut repeat_n: usize = 1;
 
+    let mut force_retranslate = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--force-retranslate" => force_retranslate = true,
             "--host" => {
                 if let Some(v) = args.next() {
                     host = v;
@@ -363,6 +365,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 &blocks,
                 &miko_cleaner::CleanOptions {
                     use_cache: false,
+                    skip_untranslated: true,
                     ..Default::default()
                 },
                 None,
@@ -420,8 +423,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 model_override: None,
                 detect_free_text: cfg.detect_free_text,
                 text_filter_mode: cfg.text_filter_mode,
-                skip_existing: false,
-                force_retranslate: true,
+                skip_existing: !force_retranslate,
+                force_retranslate,
                 uppercase: cfg.uppercase,
                 min_font_size: cfg.min_font_size as i32,
                 max_font_size: cfg.max_font_size as i32,
@@ -444,6 +447,14 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             avg_ms,
             report.output_dir
         );
+        if report.status != "completed" {
+            return Err(format!(
+                "Глава не завершена. Ошибок {}, пропущено реплик {}",
+                report.failed_files.len(),
+                report.missing_blocks
+            )
+            .into());
+        }
         return Ok(());
     }
 
