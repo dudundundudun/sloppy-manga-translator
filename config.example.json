@@ -6,7 +6,7 @@
   "translation_profile": "balanced",
   "pipeline_mode": "balanced",
   "use_image_context": false,
-  "local_fallback_model_multilang": "ollama::hf.co/mradermacher/Huihui-Qwen3.5-9B-abliterated-GGUF:Q4_K_M",
+  "local_fallback_model_multilang": "auto",
   "anti_censorship_prompt": true,
   "anti_censorship_custom_prompt": "",
   "adult_canon_en": true,

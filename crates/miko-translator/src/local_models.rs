@@ -6,8 +6,7 @@ use std::path::Path;
 #[serde(rename_all = "snake_case")]
 pub enum ModelFamily {
     Gemma4,
-    Qwen3_8,
-    Qwen3_6,
+    Qwen4,
     Qwen3,
     Shisa,
     HyMt3,
@@ -19,8 +18,7 @@ impl ModelFamily {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Gemma4 => "gemma4",
-            Self::Qwen3_8 => "qwen3.8",
-            Self::Qwen3_6 => "qwen3.6",
+            Self::Qwen4 => "qwen4",
             Self::Qwen3 => "qwen3",
             Self::Shisa => "shisa",
             Self::HyMt3 => "hy_mt3",
@@ -74,7 +72,7 @@ pub struct HardwareFit {
     pub low_quant_warn: bool,
 }
 
-/// Единый каталог проверенных локальных моделей (≥Q5, включая тяжёлые до 35 ГБ, и VLM-OCR).
+/// Модели для установки из Hugging Face и библиотеки Ollama.
 pub const RECOMMENDED_LOCAL_MODELS: &[RecommendedLocalModel] = &[
     RecommendedLocalModel {
         id: "ollama::gemma4-31b-heretic-ara:Q6_K",
@@ -131,58 +129,22 @@ pub const RECOMMENDED_LOCAL_MODELS: &[RecommendedLocalModel] = &[
         description: "Лучший повседневный баланс качества, свободы на 18+ и скорости: по уровню перевода вплотную к 31B, свободно влезает с браузером и ускоряется ~1.7× в llama.cpp.",
     },
     RecommendedLocalModel {
-        id: "ollama::qwen3.8-27b-rvn:Q8_0",
-        ollama_tag: "hf.co/0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF:RVN-Q8_0-multilingual",
-        local_tag: "qwen3.8-27b-rvn:Q8_0",
-        hf_repo: "0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF",
-        hf_filename: "RVN-Q8_0-multilingual.gguf",
-        hf_quant: "Q8_0",
-        title: "🧱 Qwen3.8-27B RVN Multilingual (Q8_0, ~28.6 ГБ) — Топ кандзи, JSON и KO/ZH",
-        short_name: "Qwen3.8-27B RVN (Q8_0)",
-        size_gb: "28.6 ГБ",
-        size_bytes_approx: 30_709_000_000,
-        langs: "JA / KO / ZH ➔ EN / RU (18+, KL 0.0085)",
-        fit_tier: "heavy_ram",
-        role: "translation",
-        is_moe: false,
-        is_vlm: false,
-        description: "Самая чистая мультиязычная абляция по аудиту Abliterlitics (96.25% ASR, без петель). Эталон строгого JSON, редких кандзи, диалектов и перевода манхвы/маньхуа.",
-    },
-    RecommendedLocalModel {
-        id: "ollama::qwen3.8-27b-rvn:Q6_K",
-        ollama_tag: "hf.co/0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF:RVN-Q6_K-multilingual",
-        local_tag: "qwen3.8-27b-rvn:Q6_K",
-        hf_repo: "0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF",
-        hf_filename: "RVN-Q6_K-multilingual.gguf",
-        hf_quant: "Q6_K",
-        title: "🧱 Qwen3.8-27B RVN Multilingual (Q6_K, ~22.1 ГБ) — Компактный 6-бит",
-        short_name: "Qwen3.8-27B RVN (Q6_K)",
-        size_gb: "22.1 ГБ",
-        size_bytes_approx: 23_720_000_000,
-        langs: "JA / KO / ZH ➔ EN / RU (18+, KL 0.0085)",
-        fit_tier: "comfort_ram",
-        role: "translation",
-        is_moe: false,
-        is_vlm: false,
-        description: "Версия RVN-multilingual в Q6_K (влезает с открытым браузером). Рекомендуется запускать через llama.cpp для идеальной стабильности JSON без thinking.",
-    },
-    RecommendedLocalModel {
-        id: "ollama::qwen3.6-35b-a3b-heretic:Q6_K",
-        ollama_tag: "hf.co/llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-GGUF:Q6_K",
-        local_tag: "qwen3.6-35b-a3b-heretic:Q6_K",
-        hf_repo: "llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-GGUF",
-        hf_filename: "Qwen3.6-35B-A3B-uncensored-heretic-Q6_K.gguf",
-        hf_quant: "Q6_K",
-        title: "🚀 Qwen3.6-35B-A3B Heretic (Q6_K, ~28.6 ГБ) — Сверхбыстрый MoE 35B",
-        short_name: "Qwen3.6-35B-A3B Heretic (Q6_K)",
-        size_gb: "28.6 ГБ",
-        size_bytes_approx: 30_709_000_000,
-        langs: "JA / KO / ZH ➔ EN / RU (18+, KL 0.0015)",
-        fit_tier: "heavy_ram",
+        id: "ollama::qwen4:35b-a3b",
+        ollama_tag: "qwen4:35b-a3b",
+        local_tag: "qwen4:35b-a3b",
+        hf_repo: "",
+        hf_filename: "",
+        hf_quant: "Q4_K_M",
+        title: "Qwen4-35B-A3B · Ollama · Q4_K_M · ~37 ГБ",
+        short_name: "Qwen4-35B-A3B",
+        size_gb: "37 ГБ",
+        size_bytes_approx: 37_000_000_000,
+        langs: "Мультиязычный перевод",
+        fit_tier: "over_limit",
         role: "translation",
         is_moe: true,
-        is_vlm: false,
-        description: "MoE-модель с рекордно низкой потерей качества при снятии цензуры (KL 0.0015, 10/100 отказов) и высокой скоростью генерации в llama.cpp.",
+        is_vlm: true,
+        description: "Мультимодальная MoE-модель. Требуется Ollama 0.40.21 или новее. На ПК с 16 ГБ видеопамяти и 32 ГБ ОЗУ возможна нехватка памяти.",
     },
     RecommendedLocalModel {
         id: "ollama::gemma4-31b-heretic-ara:Q5_K_M",
@@ -256,24 +218,6 @@ pub const RECOMMENDED_LOCAL_MODELS: &[RecommendedLocalModel] = &[
         is_vlm: true,
         description: "Компактная модель зрения только в Ollama для снайперского чтения рукописных звуковых эффектов (SFX) и цветных обложек.",
     },
-    RecommendedLocalModel {
-        id: "ollama::qwen3-vl:8b",
-        ollama_tag: "qwen3-vl:8b",
-        local_tag: "qwen3-vl:8b",
-        hf_repo: "",
-        hf_filename: "",
-        hf_quant: "Q4_K_M",
-        title: "👁 Qwen 3 VL 8B (Vision) — VLM-OCR и визуальный контекст (~6.2 ГБ)",
-        short_name: "Qwen 3 VL 8B (Vision)",
-        size_gb: "6.2 ГБ",
-        size_bytes_approx: 6_657_000_000,
-        langs: "Vision OCR + Image-Aware: JA / KO / ZH",
-        fit_tier: "vram",
-        role: "vlm",
-        is_moe: false,
-        is_vlm: true,
-        description: "Мультимодальная модель для чтения стилизованных SFX и определения пола персонажей по странице (скачивается через Ollama).",
-    },
 ];
 
 /// Находит запись из кураторского каталога по `id`, `ollama_tag` или `local_tag`.
@@ -291,17 +235,15 @@ pub fn infer_model_family(name_or_repo: &str) -> ModelFamily {
     let low = name_or_repo.trim().to_ascii_lowercase();
     if low.contains("gemma-4") || low.contains("gemma4") || low.contains("g4-meromero") {
         ModelFamily::Gemma4
-    } else if low.contains("qwen3.8") || low.contains("qwen3_8") {
-        ModelFamily::Qwen3_8
-    } else if low.contains("qwen3.6") || low.contains("qwen3_6") {
-        ModelFamily::Qwen3_6
+    } else if low.contains("qwen4") || low.contains("qwen-4") {
+        ModelFamily::Qwen4
     } else if low.contains("hy-mt3") || low.contains("hymt3") {
         ModelFamily::HyMt3
     } else if low.contains("shisa") {
         ModelFamily::Shisa
     } else if low.contains("sugoi") {
         ModelFamily::Sugoi
-    } else if low.contains("qwen3") {
+    } else if low.contains("qwen3") || low.contains("qwen-3") {
         ModelFamily::Qwen3
     } else {
         ModelFamily::Generic
@@ -333,10 +275,8 @@ pub fn inference_profile_for_model(
             has_moe_hint || low.contains("26b"),
             100,
         ),
-        ModelFamily::Qwen3_8 => (None, None, 8192, 0.25, 0.85, 1.05, has_moe_hint, 100),
-        ModelFamily::Qwen3_6 | ModelFamily::Qwen3 => {
-            (None, None, 8192, 0.25, 0.85, 1.05, has_moe_hint, 96)
-        }
+        ModelFamily::Qwen4 => (None, None, 8192, 0.25, 0.85, 1.05, true, 96),
+        ModelFamily::Qwen3 => (None, None, 8192, 0.25, 0.85, 1.05, has_moe_hint, 96),
         ModelFamily::HyMt3 => (None, None, 8192, 0.20, 0.85, 1.05, true, 96),
         ModelFamily::Shisa => (None, None, 8192, 0.20, 0.90, 1.08, false, 96),
         ModelFamily::Sugoi => (None, None, 4096, 0.20, 0.90, 1.10, false, 32),
@@ -755,13 +695,29 @@ mod tests {
     }
 
     #[test]
-    fn test_qwen38_and_shisa_modelfiles_and_validation() {
+    fn qwen4_is_the_only_recommended_qwen_and_uses_ollama_library() {
+        let qwen = find_recommended_model("ollama::qwen4:35b-a3b").unwrap();
+        assert_eq!(qwen.role, "translation");
+        assert!(qwen.hf_repo.is_empty() && qwen.hf_filename.is_empty());
+        assert!(qwen.is_moe && qwen.is_vlm);
+        assert_eq!(qwen.fit_tier, assess_hardware_fit(qwen.size_bytes_approx, qwen.hf_quant).tier);
+        assert_eq!(RECOMMENDED_LOCAL_MODELS.iter().filter(|m| m.ollama_tag.to_ascii_lowercase().contains("qwen")).count(), 1);
+        for name in [qwen.id, qwen.ollama_tag, "unsloth/Qwen4-35B-A3B-GGUF"] {
+            let profile = inference_profile_for_model(name, None);
+            assert_eq!(profile.family, ModelFamily::Qwen4);
+            assert!(profile.is_moe);
+            assert_eq!(profile.default_num_ctx, 8192);
+        }
+    }
+
+    #[test]
+    fn test_qwen4_and_shisa_modelfiles_and_validation() {
         let mf_qwen = build_ollama_modelfile(
-            Path::new(r"C:\models\gguf\RVN-Q8_0-multilingual.gguf"),
-            "0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF",
+            Path::new(r"C:\models\gguf\Qwen4-35B-A3B-Q4_K_M.gguf"),
+            "unsloth/Qwen4-35B-A3B-GGUF",
             Some(6144),
         )
-        .expect("qwen3.8 modelfile");
+        .expect("qwen4 modelfile");
         assert!(!mf_qwen.contains("RENDERER gemma4"));
         assert!(mf_qwen.contains("PARAMETER num_ctx 6144"));
         assert!(mf_qwen.contains("PARAMETER repeat_penalty 1.05"));

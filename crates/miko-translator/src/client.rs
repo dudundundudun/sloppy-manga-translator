@@ -257,6 +257,8 @@ pub enum TranslatorError {
     ApiStatus { status: u16, body: String },
     #[error("Цензурный отказ облачной модели")]
     Refused,
+    #[error("Визуальный режим (mmproj) недоступен")]
+    VisionUnavailable,
     #[error("Не удалось получить переводы (сервер недоступен или вернул отказ)")]
     UnavailableOrRefused,
 }
@@ -1134,7 +1136,7 @@ impl RustTranslator {
             .await
             .map_err(|body| TranslatorError::ApiStatus { status: 503, body })?;
         if jpeg.is_some() && !self.llamacpp.vision_loaded().await {
-            return Err(TranslatorError::UnavailableOrRefused);
+            return Err(TranslatorError::VisionUnavailable);
         }
         let prof = inference_profile_for_model(model_ref, Some(num_ctx));
         let max_tokens = compute_local_max_tokens(prof.default_num_ctx, sys_prompt, user_prompt);
@@ -1263,7 +1265,7 @@ impl RustTranslator {
                 return (Some(LocalTarget::LlamaCpp(fb_bare.to_string())), None);
             }
 
-        let tags = self.ensure_ollama_models().await;
+        let mut tags = self.ensure_ollama_models().await;
         if has_explicit_pref && !matches!(fb_prefix, Some("llamacpp")) {
             if let Some(exact) = tags.iter().find(|t| t.eq_ignore_ascii_case(fb_bare)) {
                 return (Some(LocalTarget::Ollama(exact.clone())), None);
@@ -1279,40 +1281,39 @@ impl RustTranslator {
             }
         }
 
-        let ggufs = if self.llamacpp.is_installed() {
+        let mut ggufs = if self.llamacpp.is_installed() {
             self.llamacpp.list_local_gguf_models()
         } else {
             Vec::new()
         };
 
+        // Keep explicit model IDs usable, but exclude retired models before any
+        // keyword match (including "heretic") or first-available fallback.
+        tags.retain(|tag| auto_translation_candidate(tag));
+        ggufs.retain(|model| auto_translation_candidate(&model.rel_path));
         const PRIORITY_KEYWORDS: &[&str] = &[
             "gemma4-31b",
             "gemma-4-31b",
             "gemma4-26b",
             "gemma-4-26b",
-            "qwen3.8",
+            "qwen4",
+            "qwen-4",
             "heretic",
             "abliterated",
             "uncensored",
             "gemma4",
             "gemma-4",
-            "qwen3.6",
             "shisa-v2.1",
             "shisa",
             "translategemma",
             "gemma3",
-            "qwen3.5",
-            "qwen3",
             "sugoi",
             "aya",
         ];
 
         let mut best_target: Option<(usize, LocalTarget)> = None;
         for (rank, kw) in PRIORITY_KEYWORDS.iter().enumerate() {
-            if let Some(hit) = tags.iter().find(|t| {
-                let low = t.to_ascii_lowercase();
-                low.contains(kw) && !low.contains("-vl") && !low.contains("glm-ocr")
-            }) {
+            if let Some(hit) = tags.iter().find(|t| t.to_ascii_lowercase().contains(kw)) {
                 best_target = Some((rank, LocalTarget::Ollama(hit.clone())));
                 break;
             }
@@ -1331,12 +1332,7 @@ impl RustTranslator {
         }
 
         let chosen = best_target.map(|(_, t)| t).or_else(|| {
-            tags.iter()
-                .find(|t| {
-                    let low = t.to_ascii_lowercase();
-                    !low.contains("-vl") && !low.contains("glm-ocr")
-                })
-                .or_else(|| tags.first())
+            tags.first()
                 .cloned()
                 .map(LocalTarget::Ollama)
                 .or_else(|| ggufs.first().map(|g| LocalTarget::LlamaCpp(g.rel_path.clone())))
@@ -3498,10 +3494,26 @@ impl RustTranslator {
     }
 }
 
+fn auto_translation_candidate(model: &str) -> bool {
+    let name = model.to_ascii_lowercase();
+    !["qwen3", "qwen-3", "qwen2", "qwen-2", "-vl", "glm-ocr"]
+        .iter()
+        .any(|marker| name.contains(marker))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{detect_cloud_json_refusal, is_safety_http_error};
     use serde_json::json;
+
+    #[test]
+    fn retired_qwen_tags_are_not_auto_translation_candidates() {
+        for old in ["Qwen3.6-Heretic.gguf", "hf.co/test/Huihui-Qwen3.5:9b", "qwen3:14b", "qwen3-vl:8b", "qwen-3.8-27b"] {
+            assert!(!super::auto_translation_candidate(old));
+        }
+        assert!(super::auto_translation_candidate("qwen4:35b-a3b"));
+        assert!(super::auto_translation_candidate("gemma-4-31b.gguf"));
+    }
 
     #[tokio::test]
     async fn ollama_reports_waiting_before_any_response() {

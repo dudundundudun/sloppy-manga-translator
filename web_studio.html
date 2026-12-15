@@ -4695,6 +4695,9 @@
             <div class="lm-detail" id="lm-stage-detail">Ожидание запуска...</div>
             <span class="lm-inline-sse" id="lm-inline-sse" style="display:none;"></span>
           </div>
+          <div id="lm-local-wait" hidden style="font-size:11.5px; color:var(--text-muted); line-height:1.4;">
+            Локальная модель отвечает целиком. Счётчик фраз обновится после ответа, страницы появятся после перевода пачки.
+          </div>
           <div class="lm-stall-banner" id="lm-stall-banner">
             ⚠️ Ответ задерживается. Можно подождать или прервать запрос. Готовые реплики сохранены.
           </div>
@@ -5442,8 +5445,6 @@
                       <option value="ollama::gemma4-31b-heretic-ara:Q6_K">Gemma 4 31B Heretic (Q6_K, ~25.3 ГБ) — Топ качество JA→EN/RU</option>
                       <option value="ollama::gemma4-26b-a4b-heretic-ara:Q6_K">Gemma 4 26B-A4B Heretic (Q6_K, ~22.6 ГБ) — Баланс MoE</option>
                       <option value="ollama::gemma4-26b-a4b-heretic:Q8_0">Gemma 4 26B-A4B Heretic (Q8_0, ~26.9 ГБ) — Точность Q8_0</option>
-                      <option value="ollama::qwen3.8-27b-rvn:Q8_0">Qwen3.8-27B RVN (Q8_0, ~28.6 ГБ) — Кандзи и KO/ZH</option>
-                      <option value="ollama::qwen3.6-35b-a3b-heretic:Q6_K">Qwen3.6-35B-A3B Heretic (Q6_K, ~28.6 ГБ) — Быстрый MoE</option>
                       <option value="ollama::shisa-v2.1-14b:Q6_K">Shisa V2.1 14B Phi-4 (Q6_K, ~12.1 ГБ) — Помещается в 16 ГБ VRAM</option>
                     </select>
                     <span id="local-fallback-hint" style="font-size:12px; color:var(--text-muted);">Если облако откажется переводить 18+ фразу — она переведётся локально (llama.cpp / Ollama).</span>
@@ -5636,7 +5637,7 @@
                     <label class="toggle-row">
                       <span class="toggle-row-text">
                         <span class="toggle-row-title">Учитывать рисунок при вычитке</span>
-                        <span class="toggle-row-sub">Для Gemma 4 31B в llama.cpp нужен mmproj. Без него вычитка идёт по тексту. Работает в режиме «Локальный ПК».</span>
+                        <span class="toggle-row-sub">Для Gemma 4 (31B и 26B-A4B) в llama.cpp нужен mmproj. Без него вычитка идёт по тексту. Работает в режиме «Локальный ПК».</span>
                       </span>
                       <input id="chk-use-image-context" type="checkbox" onchange="onUseImageContextToggle(this.checked); setSettingsDirty(true)" />
                     </label>
@@ -5850,9 +5851,9 @@
                 </details>
               </div>
 
-              <div class="section-box" data-search-tab="tab-models" data-search-keywords="скачать локальная модель ollama llamacpp gguf gemma4 qwen3.8 qwen3.6 shisa 2026">
-                <div class="section-title">Каталог проверенных моделей 2026</div>
-                <div class="section-desc">Подборка моделей без цензуры (≥Q5) с лучшим качеством перевода японской и корейской манги.</div>
+              <div class="section-box" data-search-tab="tab-models" data-search-keywords="скачать локальная модель ollama llamacpp gguf gemma4 qwen4 qwen 4 35b a3b shisa 2026">
+                <div class="section-title">Каталог локальных моделей</div>
+                <div class="section-desc">Выберите модель для перевода или распознавания текста. Перед скачиванием проверьте размер и требования к памяти.</div>
                 <div style="display:grid; grid-template-columns: 2fr 1fr; gap:10px; align-items:end;">
                   <div class="field-box">
                     <label for="sel-recommended-pull">Модель для установки:</label>
@@ -5860,8 +5861,7 @@
                       <option value="hf.co/mradermacher/gemma-4-31b-it-heretic-ara-i1-GGUF:i1-Q6_K">Gemma 4 31B Heretic ARA (Q6_K, ~25.3 ГБ) — Топ качество JA→EN/RU</option>
                       <option value="hf.co/prithivMLmods/gemma-4-26B-A4B-Heretic-Stable-GGUF:Q8_0">Gemma 4 26B-A4B Heretic Stable (Q8_0, ~26.9 ГБ) — Точный MoE</option>
                       <option value="hf.co/mradermacher/gemma-4-26B-A4B-it-heretic-ara-i1-GGUF:i1-Q6_K">Gemma 4 26B-A4B Heretic ARA (Q6_K, ~22.6 ГБ) — Золотая середина 18+</option>
-                      <option value="hf.co/0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF:RVN-Q8_0-multilingual">Qwen3.8-27B RVN Multilingual (Q8_0, ~28.6 ГБ) — Кандзи и KO/ZH</option>
-                      <option value="hf.co/llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-GGUF:Q6_K">Qwen3.6-35B-A3B Heretic (Q6_K, ~28.6 ГБ) — Быстрый MoE 35B</option>
+                      <option value="qwen4:35b-a3b">Qwen4-35B-A3B · Ollama · Q4_K_M · ~37 ГБ</option>
                       <option value="hf.co/mradermacher/shisa-v2.1-unphi4-14b-GGUF:Q6_K">Shisa V2.1 14B Phi-4 (Q6_K, ~12.1 ГБ) — Помещается в 16 ГБ VRAM</option>
                     </select>
                   </div>
@@ -5885,7 +5885,7 @@
                   <div style="display:flex; flex-direction:column; gap:6px; font-size:12.5px; line-height:1.45;">
                     <div>• <b style="color:var(--sakura);">Gemma 4 31B Heretic ARA</b> — максимум естественного русского и английского слога (лучше закрыть тяжёлые вкладки браузера для Q6_K).</div>
                     <div>• <b style="color:#c084fc;">Gemma 4 26B-A4B Heretic</b> — оптимальный баланс скорости и 0–2% отказов 18+, быстрее всего в <code>llama.cpp</code>.</div>
-                    <div>• <b style="color:#38bdf8;">Qwen3.8-27B RVN и Qwen3.6-35B-A3B</b> — сильны в редких кандзи, корейском (KO) и китайском (ZH).</div>
+                    <div>• <b style="color:#38bdf8;">Qwen4-35B-A3B</b> — требуется Ollama 0.40.21 или новее. Загрузка около 37 ГБ. При 16 ГБ видеопамяти часть модели займёт оперативную память.</div>
                     <div>• <b style="color:var(--mint);">Shisa V2.1 14B (Q6_K)</b> — целиком помещается в 16 ГБ видеопамяти (4–7 сек/стр.).</div>
                   </div>
                 </details>
@@ -5917,8 +5917,7 @@
                   <button type="button" class="romaji-copy-btn" onclick="quickInspectHfRepo('mradermacher/gemma-4-31b-it-heretic-ara-i1-GGUF')">Gemma 4 31B</button>
                   <button type="button" class="romaji-copy-btn" onclick="quickInspectHfRepo('mradermacher/gemma-4-26B-A4B-it-heretic-ara-i1-GGUF')">Gemma 4 26B ARA</button>
                   <button type="button" class="romaji-copy-btn" onclick="quickInspectHfRepo('prithivMLmods/gemma-4-26B-A4B-Heretic-Stable-GGUF')">Gemma 4 26B Q8</button>
-                  <button type="button" class="romaji-copy-btn" onclick="quickInspectHfRepo('0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF')">Qwen3.8-27B RVN</button>
-                  <button type="button" class="romaji-copy-btn" onclick="quickInspectHfRepo('llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-GGUF')">Qwen3.6-35B</button>
+                  <button type="button" class="romaji-copy-btn" onclick="quickInspectHfRepo('unsloth/Qwen4-35B-A3B-GGUF')">Qwen4-35B-A3B</button>
                   <button type="button" class="romaji-copy-btn" onclick="quickInspectHfRepo('mradermacher/shisa-v2.1-unphi4-14b-GGUF')">Shisa V2.1 14B</button>
                 </div>
 
@@ -7340,7 +7339,7 @@ Style & Localization Guidelines:
             try { lastLoc = localStorage.getItem("miko_last_local_model_v1") || ""; } catch (_) {}
           }
           const firstLocOpt = Array.from(selEl.options).find(o => String(o.value).startsWith("llamacpp::") || String(o.value).startsWith("ollama::"))?.value || "";
-          const nextLoc = (lastLoc && (lastLoc.startsWith("llamacpp::") || lastLoc.startsWith("ollama::"))) ? lastLoc : firstLocOpt;
+          const nextLoc = /^(llamacpp|ollama)::/.test(lastLoc) && Array.from(selEl.options).some(o => o.value === lastLoc) ? lastLoc : firstLocOpt;
           if (nextLoc) {
             ensureSelectHasOption(selEl, nextLoc, nextLoc.replace(/^.*?::/, ""));
             selEl.value = nextLoc;
@@ -9514,29 +9513,14 @@ Style & Localization Guidelines:
         fit_tier: "comfort_ram",
         description: "Лучший повседневный баланс качества, свободы на 18+ и скорости: по уровню перевода вплотную к 31B, свободно влезает с браузером и ускоряется ~1.7× в llama.cpp."
       },
-      "hf.co/0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF:RVN-Q8_0-multilingual": {
-        short_name: "Qwen3.8-27B RVN (Q8_0)",
-        langs: "JA / KO / ZH ➔ EN / RU (18+, KL 0.0085)",
-        size_gb: "28.6 ГБ",
-        is_vlm: false,
-        fit_tier: "heavy_ram",
-        description: "Самая чистая мультиязычная абляция (96.25% ASR, без петель). Эталон строгого JSON, редких кандзи, диалектов и перевода манхвы/маньхуа."
-      },
-      "hf.co/0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF:RVN-Q6_K-multilingual": {
-        short_name: "Qwen3.8-27B RVN (Q6_K)",
-        langs: "JA / KO / ZH ➔ EN / RU (18+, KL 0.0085)",
-        size_gb: "22.1 ГБ",
-        is_vlm: false,
-        fit_tier: "comfort_ram",
-        description: "Версия RVN-multilingual в Q6_K (влезает с открытым браузером). Рекомендуется запускать через llama.cpp для идеальной стабильности JSON без thinking."
-      },
-      "hf.co/llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-GGUF:Q6_K": {
-        short_name: "Qwen3.6-35B-A3B Heretic (Q6_K)",
-        langs: "JA / KO / ZH ➔ EN / RU (18+, KL 0.0015)",
-        size_gb: "28.6 ГБ",
-        is_vlm: false,
-        fit_tier: "heavy_ram",
-        description: "MoE-модель с рекордно низкой потерей качества при снятии цензуры (KL 0.0015, 10/100 отказов) и высокой скоростью генерации в llama.cpp."
+      "qwen4:35b-a3b": {
+        short_name: "Qwen4-35B-A3B",
+        langs: "Мультиязычный перевод",
+        size_gb: "37 ГБ",
+        is_vlm: true,
+        is_moe: true,
+        fit_tier: "over_limit",
+        description: "Мультимодальная MoE-модель. Требуется Ollama 0.40.21 или новее. На ПК с 16 ГБ видеопамяти и 32 ГБ ОЗУ возможна нехватка памяти."
       },
       "hf.co/mradermacher/gemma-4-31b-it-heretic-ara-i1-GGUF:i1-Q5_K_M": {
         short_name: "Gemma 4 31B Heretic (Q5_K_M)",
@@ -9570,14 +9554,6 @@ Style & Localization Guidelines:
         fit_tier: "vram",
         description: "Компактная модель зрения для снайперского чтения рукописных звуковых эффектов (SFX) и цветных обложек (работает через Ollama)."
       },
-      "qwen3-vl:8b": {
-        short_name: "Qwen 3 VL 8B (Vision)",
-        langs: "Vision OCR + Image-Aware (только Ollama)",
-        size_gb: "6.2 ГБ",
-        is_vlm: true,
-        fit_tier: "vram",
-        description: "Мультимодальная модель для чтения стилизованных SFX и определения пола персонажей по странице (работает через Ollama)."
-      }
     };
     let recommendedModelsCatalog = { ...FALLBACK_RECOMMENDED_MODELS_META };
     window._lastHfInspectData = null;
@@ -9638,7 +9614,10 @@ Style & Localization Guidelines:
           const spdEl = document.getElementById("pull-speed-lbl");
           if (fillEl) fillEl.style.width = pct + "%";
           if (pctEl) pctEl.textContent = pct + "%";
-          if (lblEl) lblEl.textContent = st.message || "Скачивание...";
+          if (lblEl) {
+            lblEl.textContent = st.message || "Скачивание...";
+            lblEl.style.color = st.status === "error" ? "#fb7185" : "";
+          }
           if (spdEl) {
             const parts = [];
             if (Number(st.total_gb) > 0) parts.push(`${Number(st.downloaded_gb || 0).toFixed(2)} / ${Number(st.total_gb).toFixed(2)} ГБ`);
@@ -9701,7 +9680,11 @@ Style & Localization Guidelines:
       const btn = document.getElementById("btn-pull-model");
       if (btn) btn.disabled = true;
       document.getElementById("pull-progress-wrap").style.display = "flex";
-      document.getElementById("pull-status-lbl").textContent = `Запуск скачивания ${tag}...`;
+      const pullLbl = document.getElementById("pull-status-lbl");
+      if (pullLbl) {
+        pullLbl.textContent = `Запуск скачивания ${tag}...`;
+        pullLbl.style.color = "";
+      }
       const speedEl = document.getElementById("pull-speed-lbl");
       if (speedEl) speedEl.textContent = "";
       sayMiko(backend === "llamacpp"
@@ -9722,7 +9705,11 @@ Style & Localization Guidelines:
             if (errJson && errJson.detail) errMsg = String(errJson.detail);
           } catch (_) {}
           if (btn) btn.disabled = false;
-          document.getElementById("pull-status-lbl").textContent = `Ошибка запуска: ${errMsg}`;
+          const errLbl = document.getElementById("pull-status-lbl");
+          if (errLbl) {
+            errLbl.textContent = `Ошибка запуска: ${errMsg}`;
+            errLbl.style.color = "#fb7185";
+          }
           sayMiko(`Ой, не удалось запустить скачивание модели: ${errMsg}`);
           return;
         }
@@ -9730,7 +9717,11 @@ Style & Localization Guidelines:
       } catch (err) {
         if (btn) btn.disabled = false;
         const msg = (err && err.message) ? err.message : String(err);
-        document.getElementById("pull-status-lbl").textContent = `Ошибка запуска: ${msg}`;
+        const errLbl = document.getElementById("pull-status-lbl");
+        if (errLbl) {
+          errLbl.textContent = `Ошибка запуска: ${msg}`;
+          errLbl.style.color = "#fb7185";
+        }
         sayMiko(`Ой, не удалось запустить скачивание модели: ${msg}`);
       }
     }
@@ -16839,6 +16830,7 @@ Style & Localization Guidelines:
     }
 
     async function onPrimaryFolderButtonClick(resume = false) {
+      if (folderStartPending) return;
       if (isJobRunning) {
         const mainBtn = document.getElementById("btn-primary-folder");
         if (mainBtn) {
@@ -16855,7 +16847,7 @@ Style & Localization Guidelines:
         if (!currentFolder) return;
       }
 
-      if (!(await flushPendingPageSaveBeforeLeave())) return;
+      if (!(await flushPendingPageSaveBeforeLeave()) || isJobRunning || folderStartPending) return;
       const sbSkip = document.getElementById("chk-sidebar-skip-existing");
       const modalSkip = document.getElementById("chk-skip-existing");
       const skipExistingChecked = sbSkip ? sbSkip.checked : (modalSkip ? modalSkip.checked : true);
@@ -16891,22 +16883,30 @@ Style & Localization Guidelines:
         open_when_done: false
       };
 
-      const res = await fetch("/translate_folder", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify(payload)
-      });
-      if (!res.ok) {
-        let errTxt = `HTTP ${res.status}`;
-        try {
-          const errJson = await res.json();
-          if (errJson?.detail) errTxt = errJson.detail;
-        } catch (_) {}
-        sayMiko(`⚠️ Не удалось запустить перевод папки: ${errTxt}`);
-        return;
+      const mainBtn = document.getElementById("btn-primary-folder");
+      folderStartPending = true;
+      mainBtn.disabled = true;
+      let started;
+      try {
+        const res = await fetch("/translate_folder", {
+          method: "POST",
+          signal: AbortSignal.timeout?.(30000),
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify(payload)
+        });
+        if (!res.ok) {
+          const error = await res.json().catch(() => ({}));
+          throw new Error(error?.detail || `HTTP ${res.status}`);
+        }
+        started = await res.json();
+      } catch (err) {
+        // The server may have accepted the job before the reply was lost.
+        sayMiko(`⚠️ Не удалось подтвердить запуск перевода: ${err.message}`);
+      } finally {
+        folderStartPending = false;
+        mainBtn.disabled = false;
       }
-
-      const started = await res.json();
+      if (!started) return reattachRunningFolderJobIfAny();
       if (started.batch_pages) document.getElementById("inp-batch-pages").value = started.batch_pages;
       isJobRunning = true;
       lmUserHidden = false;
@@ -16928,12 +16928,13 @@ Style & Localization Guidelines:
           events: [{ time_str: new Date().toTimeString().slice(0, 8), text: `Старт перевода папки (${totalEst} стр.)` }]
         }
       });
-      const mainBtn = document.getElementById("btn-primary-folder");
       mainBtn.classList.add("stopping");
       mainBtn.textContent = "⏸ Пауза (остановить и сохранить прогресс)";
       connectFolderLiveStream(started.run_id);
     }
 
+    let folderStartPending = false;
+    let folderLookupPending = false;
     let folderMonitor = null;
     let folderEventSource = null;
     let lmUserHidden = false;
@@ -17043,6 +17044,9 @@ Style & Localization Guidelines:
       const tokAge = live.last_token_age_sec;
       const { activity, delayed } = monitorActivity(live, isActive);
       const curStage = String(live.stage || "idle");
+      const localWait = document.getElementById("lm-local-wait");
+      if (localWait) localWait.hidden = !(isActive && activity === "awaiting_response" &&
+        (curStage === "llm" || curStage === "micro_retry") && stepElSec >= 15);
       const isRateWait = curStage === "rate_limit_wait" || Number(live.rate_limit_remaining_sec || 0) > 0;
       const isRatePaused = Boolean(live.rate_limit_paused) || curStage === "paused_429";
       const isStalled = delayed && !isRateWait && !isRatePaused;
@@ -18179,33 +18183,52 @@ Style & Localization Guidelines:
       }
     }
 
-    async function reattachRunningFolderJobIfAny() {
+    async function readFolderStatus() {
+      const controller = new AbortController();
+      const deadline = setTimeout(() => controller.abort(), 8000);
       try {
-        const res = await fetch("/folder_status");
-        if (!res.ok) return;
-        const st = await res.json();
-        if (!st) return;
+        const res = await fetch("/folder_status", { signal:controller.signal, cache:"no-store" });
+        return res.ok ? await res.json() : null;
+      } finally {
+        clearTimeout(deadline);
+      }
+    }
+
+    async function reattachRunningFolderJobIfAny(initial = false) {
+      if (folderMonitor || folderLookupPending || folderStartPending) return;
+      if (!currentFolder && selectedPage) return;
+      folderLookupPending = true;
+      try {
+        const st = await readFolderStatus();
+        if (!st?.live?.run_id || folderMonitor || folderStartPending) return;
+        // A tab editing another chapter, language or single image must stay there.
+        if (!currentFolder && selectedPage) return;
+        if (currentFolder && (st.source_dir !== currentFolder || st.target_lang !== targetLang)) return;
         if (st.status === "starting" || st.status === "running" || st.status === "stopping") {
-          if (st.source_dir && !currentFolder) {
+          if (!st.source_dir) return;
+          if (!currentFolder) {
+            if (st.target_lang && st.target_lang !== targetLang) setTargetLang(st.target_lang);
             currentFolder = st.source_dir;
-            if (st.target_lang) targetLang = st.target_lang;
+          }
+          // Restore controls immediately. The snapshot only lists the last 32 publications.
+          connectFolderLiveStream(st.live.run_id);
+          const monitor = folderMonitor;
+          if (acceptsSnapshot(monitor, st)) await handleFolderStatusSnapshot(st);
+          if (folderMonitor === monitor && currentFolder === st.source_dir && targetLang === st.target_lang) {
             await inspectCurrentFolder({ preserveCurrentSelection: true });
           }
-          isJobRunning = true;
-          lmUserHidden = false;
-          const mainBtn = document.getElementById("btn-primary-folder");
-          if (mainBtn) {
-            mainBtn.classList.add("stopping");
-            mainBtn.textContent = "⏸ Пауза (остановить и сохранить прогресс)";
-          }
-          renderLiveMonitor(st);
-          connectFolderLiveStream(st.live?.run_id);
-        } else if (["partial","completed","stopped","error"].includes(st.status) && st.live?.run_id) {
+        } else if (initial && ["partial","completed","stopped","error"].includes(st.status)) {
           renderLiveMonitor(st);
         }
       } catch (err) {
         console.warn("Ошибка восстановления активного перевода:", err);
+      } finally {
+        folderLookupPending = false;
       }
+    }
+
+    function checkVisibleFolderJob() {
+      if (!document.hidden && !folderMonitor) return reattachRunningFolderJobIfAny();
     }
 
     function startFolderPolling(monitor) {
@@ -18213,17 +18236,12 @@ Style & Localization Guidelines:
       pollTimer = setInterval(async () => {
         if (monitor !== folderMonitor || !needsFolderPoll(monitor, Date.now())) return;
         monitor.pending = true;
-        const controller = new AbortController();
-        const deadline = setTimeout(() => controller.abort(), 8000);
         try {
-          const res = await fetch("/folder_status", { signal:controller.signal, cache:"no-store" });
-          if (!res.ok) return;
-          const st = await res.json();
+          const st = await readFolderStatus();
           if (monitor === folderMonitor && acceptsSnapshot(monitor, st)) await handleFolderStatusSnapshot(st);
         } catch (error) {
           console.warn("Ошибка опроса статуса папки", error);
         } finally {
-          clearTimeout(deadline);
           monitor.pending = false;
         }
       }, 1500);
@@ -19464,7 +19482,11 @@ Style & Localization Guidelines:
     loadLocalUiSettings();
     setTargetLang(targetLang);
     loadHealth(false);
-    reattachRunningFolderJobIfAny();
+    reattachRunningFolderJobIfAny(true);
+    document.addEventListener("visibilitychange", checkVisibleFolderJob);
+    window.addEventListener("focus", checkVisibleFolderJob);
+    window.addEventListener("online", checkVisibleFolderJob);
+    setInterval(checkVisibleFolderJob, 10000);
   </script>
 
   <!-- ==================== RUST PORTABLE FIRST-RUN SETUP WIZARD ==================== -->

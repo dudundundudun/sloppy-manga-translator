@@ -1784,7 +1784,18 @@ async fn test_llm_hub_settings_hf_llamacpp_and_model_storage() {
     let rec_models = h_val["recommended_models"]
         .as_array()
         .expect("recommended_models");
-    assert!(rec_models.len() >= 10);
+    assert_eq!(rec_models.len(), miko_translator::RECOMMENDED_LOCAL_MODELS.len());
+    assert!(
+        rec_models.iter().any(|m| m["ollama_tag"] == "qwen4:35b-a3b"),
+        "recommended_models should include qwen4:35b-a3b: {rec_models:?}"
+    );
+    assert!(
+        !rec_models.iter().any(|m| {
+            let tag = m["ollama_tag"].as_str().unwrap_or("").to_ascii_lowercase();
+            tag.contains("qwen3") || tag.contains("qwen2")
+        }),
+        "recommended_models must not include retired Qwen2/Qwen3 models: {rec_models:?}"
+    );
     let listed_models = h_val["models"].as_array().expect("models");
     let expected_llama_id = format!("llamacpp::{dummy_gguf_name}");
     assert!(

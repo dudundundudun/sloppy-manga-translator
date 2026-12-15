@@ -949,7 +949,7 @@
         </div>
         <div class="mt-row">
           <span class="mt-label">ID модели:</span>
-          <input id="mt-manual-model" class="mt-input" type="text" placeholder="auto или ollama::qwen2.5:14b" />
+          <input id="mt-manual-model" class="mt-input" type="text" placeholder="auto или ollama::qwen4:35b-a3b" />
         </div>
         <div class="mt-row">
           <span class="mt-label">Мин. шрифт: <b id="mt-min-font-val">12</b>px</span>
@@ -1312,7 +1312,7 @@
       if (b) b.disabled = isModelSwitching;
     });
 
-    const shortResolved = (eff || "qwen3.5").replace(/^(?:unsloth|ollama)::/, "");
+    const shortResolved = (eff || "auto").replace(/^(?:unsloth|ollama)::/, "");
     if (isAuto) {
       providerBadge.className = "mt-provider-badge auto";
       providerBadge.textContent = "✨ АВТО";
@@ -1963,7 +1963,7 @@
     modelListItems.innerHTML = "";
     const query = (modelSearchInput.value || "").trim().toLowerCase();
     const list = Array.isArray(models) ? models : [];
-    const shortActive = (activeModel || "qwen3.5").replace(/^.*?::/, "");
+    const shortActive = (activeModel || "auto").replace(/^.*?::/, "");
 
     const addGroupHeader = (title) => {
       const hdr = document.createElement("div");
@@ -2181,7 +2181,7 @@
         pollFolderStatus();
       }
 
-      let activeMod = hd.active_model || hd.ollama_model || "qwen3.5";
+      let activeMod = hd.active_model || hd.ollama_model || "auto";
       const easyOcrOk = hd.easyocr_installed;
       let modelsList = Array.isArray(hd.models) ? hd.models : null;
 

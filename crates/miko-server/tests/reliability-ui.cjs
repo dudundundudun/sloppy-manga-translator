@@ -380,7 +380,7 @@ async function testMonitor() {
     +excerpt("    function acceptsSnapshot(", "    async function reattachRunningFolderJobIfAny(")
     +excerpt("    function startFolderPolling(", "    async function pickWebSaveDirInStudio("),monitor);
   const stalled={stage:"llm",step_elapsed_sec:1200};
-  const widgets=Object.fromEntries(["live-monitor-card","lm-run-badge","lm-keys-lbl","lm-stall-banner"]
+  const widgets=Object.fromEntries(["live-monitor-card","lm-run-badge","lm-keys-lbl","lm-stall-banner","lm-local-wait"]
     .map(id=>[id,{style:{},classList:{toggle:noop}}]));
   const dom={document:{getElementById:id=>widgets[id],querySelectorAll:()=>[]}};
   vm.runInNewContext(excerpt("    let lmUserHidden =", "    function syncActivePageRowInList("),dom);
@@ -388,6 +388,7 @@ async function testMonitor() {
     ["received","Ответ получен"],["saving","Сохранение страниц"],["saved","Запись завершена"]]) {
     dom.renderLiveMonitor({status:"running",live:{...stalled,activity,expected_keys:3,received_keys:1}});
     assert.equal(widgets["lm-stall-banner"].style.display,"none");
+    assert.equal(widgets["lm-local-wait"].hidden,activity!=="awaiting_response");
     assert(widgets["lm-run-badge"].textContent.includes(label));
     assert.match(widgets["lm-keys-lbl"].textContent,/1\/3.*20м/);
   }
@@ -445,5 +446,160 @@ async function testMonitor() {
   assert.equal(pages.selectedPage.blocks[0].translated_text,"draft");
   assert.equal(pages.selectedPage.version.revision,1);
 }
+
+async function testFolderRecovery() {
+  const widgets = {
+    "btn-primary-folder":{classList:{add:noop},textContent:"Перевести всю папку",disabled:false},
+    "folder-count-lbl":{textContent:"0 / 128 готово"}, "progress-fill":{style:{}}
+  };
+  const job = {status:"running",source_dir:"chapter",target_lang:"en",sequence:6,
+    live:{run_id:"real"},done:25,total:128};
+  let release, lookups=0, starts=0, inspections=0, stream;
+  const tab = {
+    folderMonitor:null, folderEventSource:null, pollTimer:null, folderLookupPending:false, folderStartPending:false,
+    currentFolder:"chapter",targetLang:"en",selectedPage:{},folderPages:[],isJobRunning:false,jobStartedClientTs:0,
+    window:{},document:{hidden:true,getElementById:id=>widgets[id] || {}},
+    clearInterval:noop,setInterval:()=>1,AbortController,AbortSignal,setTimeout,clearTimeout,
+    EventSource:class { constructor(){stream=this;} addEventListener(_,fn){this.send=fn;} },
+    renderLiveMonitor:noop,syncActivePageRowInList:noop,applyPublishedPages:noop,sayMiko:noop,
+    flushPendingPageSaveBeforeLeave:async()=>true, translationOptions:()=>({}),overflowMode:"shrink",
+    inspectCurrentFolder:async opts=>{
+      inspections++;
+      assert.equal(opts.preserveCurrentSelection,true);
+      assert.equal(tab.isJobRunning,true);
+      assert.equal(widgets["folder-count-lbl"].textContent,"25 / 128 готово");
+    },
+    fetch:async (path,options)=>{
+      if (path==="/translate_folder") {
+        starts++;
+        throw new Error("response lost");
+      }
+      assert.equal(path,"/folder_status");
+      assert.equal(options.cache,"no-store");
+      lookups++;
+      return new Promise(resolve=>{release=st=>resolve({ok:!!st,json:async()=>st});});
+    }
+  };
+  vm.runInNewContext(excerpt("    async function onPrimaryFolderButtonClick(", "    let folderStartPending =")
+    +excerpt("    async function handleFolderStatusSnapshot(", "    /* ==================== TOOLBAR FONT STUDIO")
+    +excerpt("    function acceptsSnapshot(", "    async function pickWebSaveDirInStudio("),tab);
+  await tab.checkVisibleFolderJob();
+  assert.equal(lookups,0);
+  tab.document.hidden=false;
+  const failed=tab.checkVisibleFolderJob();
+  await tab.checkVisibleFolderJob();
+  assert.equal(lookups,1);
+  release(null);
+  await failed;
+  const wrong=tab.checkVisibleFolderJob();
+  tab.targetLang="ru";
+  release(job);
+  await wrong;
+  tab.targetLang="en";
+  const other=tab.checkVisibleFolderJob();
+  release({...job,source_dir:"other"});
+  await other;
+  assert.equal(tab.folderMonitor,null);
+  const recover=tab.checkVisibleFolderJob();
+  release(job);
+  await recover;
+  assert.equal(inspections,1);
+  assert.match(widgets["btn-primary-folder"].textContent,/Пауза/);
+  assert.equal(widgets["progress-fill"].style.width,"20%");
+  await tab.checkVisibleFolderJob();
+  assert.equal(lookups,4);
+  assert.equal(starts,0);
+  await stream.send({data:JSON.stringify({...job,sequence:5,done:0})});
+  assert.equal(widgets["folder-count-lbl"].textContent,"25 / 128 готово");
+  await stream.send({data:JSON.stringify({...job,sequence:7,done:26})});
+  assert.equal(widgets["folder-count-lbl"].textContent,"26 / 128 готово");
+
+  // A lost acknowledgement must be recovered with a GET, never by retrying the POST.
+  tab.folderMonitor=tab.folderEventSource=null;
+  tab.isJobRunning=false;
+  const click=tab.onPrimaryFolderButtonClick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(lookups,5);
+  release(job);
+  await click;
+  assert.equal(starts,1);
+  assert.equal(inspections,2);
+  assert.equal(tab.folderMonitor.runId,"real");
+}
+async function testModelCatalogAndQwen4() {
+  const recSelect = excerpt('<select id="sel-recommended-pull"', "</select>");
+  assert(recSelect.includes('value="qwen4:35b-a3b"'), "qwen4:35b-a3b missing from #sel-recommended-pull");
+  assert(!/qwen[23]/i.test(recSelect), "retired Qwen2/Qwen3 found in #sel-recommended-pull");
+  const fbSelect = excerpt('<select id="stack-sel-fallback"', "</select>");
+  assert(!/qwen[23]/i.test(fbSelect), "retired Qwen2/Qwen3 found in #stack-sel-fallback");
+
+  const llamaOpt = { value: "llamacpp", disabled: false };
+  const ollamaOpt = { value: "ollama", disabled: false };
+  const pullSel = { value: "qwen4:35b-a3b" };
+  const backendSel = { value: "llamacpp", options: [llamaOpt, ollamaOpt] };
+  const descBox = { innerHTML: "" };
+  const catCtx = {
+    window: {},
+    escapeHtml: s => String(s),
+    document: {
+      getElementById: id => ({
+        "sel-recommended-pull": pullSel,
+        "sel-pull-backend": backendSel,
+        "recommended-model-desc-box": descBox
+      })[id] || null
+    }
+  };
+  const cat = vm.runInNewContext(
+    excerpt("    const FALLBACK_RECOMMENDED_MODELS_META =", "    function startPullPolling(")
+      + "\n({ recommendedModelsCatalog, onRecommendedPullSelectChange });",
+    catCtx
+  );
+  assert(!Object.keys(cat.recommendedModelsCatalog).some(k => /qwen[23]/i.test(k)));
+  cat.onRecommendedPullSelectChange();
+  assert.equal(llamaOpt.disabled, true);
+  assert.equal(backendSel.value, "ollama");
+  assert.match(descBox.innerHTML, /0\.40\.21/);
+  assert.match(descBox.innerHTML, /37 ГБ/);
+
+  // Switching to local_only must ignore deleted Qwen models cached in localStorage.
+  const selModel = {
+    value: "unsloth::gemini-3.8-flash",
+    options: [
+      { value: "auto" },
+      { value: "unsloth::gemini-3.8-flash" },
+      { value: "llamacpp::gemma-4-31b-it-heretic-ara.i1-Q6_K.gguf" }
+    ],
+    appendChild(opt) { this.options.push(opt); }
+  };
+  const routeCtx = {
+    translationProfile: "eco_book",
+    pipelineMode: "ultra",
+    localStorage: { getItem: () => "ollama::qwen3:14b", setItem: noop },
+    document: {
+      createElement: () => ({}),
+      getElementById: id => ({
+        "sel-model": selModel,
+        "stack-sel-fallback": { value: "auto", options: [{ value: "auto" }] },
+        "chk-cloud-only-no-local-fallback": { checked: false },
+        "chk-preflight-nsfw-split": { checked: true },
+        "inp-unsloth-url": { value: "" },
+        "settings-modal": { classList: { contains: () => false } }
+      })[id] || null
+    },
+    syncTranslationProfileSelects: noop,
+    normalizePipelineMode: m => m,
+    pickFallbackCloudModelId: () => "unsloth::deepseek-v4-flash",
+    updateDeepSeekPresetCards: noop,
+    syncCloudOnlyUiState: noop,
+    setSettingsDirty: noop
+  };
+  vm.runInNewContext(
+    excerpt("    function ensureSelectHasOption(", "    async function setAiRoutingModeFromTopbar("),
+    routeCtx
+  );
+  routeCtx.selectAiRoutingMode("local_only");
+  assert.equal(selModel.value, "llamacpp::gemma-4-31b-it-heretic-ara.i1-Q6_K.gguf");
+}
+
 const watchdog=setTimeout(()=>{throw Error("UI test timeout");},15000);
-Promise.all([testSavedPage(), testMonitor(), testEditor(), testChapterEditor(), testChapterFont(), testReadings(), testExtension()]).then(()=>console.log("OK: SSE and polling, draft protection, editor, kana and kanji, chapter import and render, find, reports, extension, syntax and unique IDs")).catch(e=>{console.error(e);process.exitCode=1}).finally(()=>clearTimeout(watchdog));
+Promise.all([testSavedPage(), testMonitor(), testFolderRecovery(), testModelCatalogAndQwen4(), testEditor(), testChapterEditor(), testChapterFont(), testReadings(), testExtension()]).then(()=>console.log("OK: SSE and polling, folder recovery, Qwen4 catalog, draft protection, editor, kana and kanji, chapter import and render, find, reports, extension, syntax and unique IDs")).catch(e=>{console.error(e);process.exitCode=1}).finally(()=>clearTimeout(watchdog));

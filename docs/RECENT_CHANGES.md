@@ -11,6 +11,24 @@
 
 ## Последние изменения
 
+### 2026-12-15 · uncommitted — Поддержка родного `mmproj` для Gemma 4 26B-A4B и точность регистра/вежливости в промптах
+
+- В `crates/miko-translator/src/llamacpp.rs` расширен подбор проектора зрения (`projector_for` / `projector_candidates`): теперь поддерживаются и модели `gemma-4-26b-a4b-*` (с родными `gemma-4-26B-A4B-Heretic-Stable.mmproj-{q8_0,bf16,f16}.gguf` и `mmproj-gemma-4-26B-A4B-it-{Q8_0,BF16,F16}.gguf`) без перекрёстного подбора чужого `mmproj` (31B или безымянных `mmproj-model-*.gguf`). Добавлен запас видеопамяти `+1` слой CPU-оффлоада (`effective_n_cpu_moe_for_launch`) при активном `mmproj` на MoE-моделях, повторный запуск с `+2` слоями при нехватке VRAM и переиспользование уже поднятого vision-сервера для последующих текстовых пачек без лишних перезапусков.
+- В `crates/miko-translator/src/client.rs` выделена ошибка `TranslatorError::VisionUnavailable`, а в `crates/miko-server/src/folder_job.rs` переход вычитки на текстовый режим (`visual = false`) срабатывает только при недоступности vision/HTTP-сбое (`VisionUnavailable | ApiStatus`), а не из-за разового невалидного JSON-ответа на отдельной странице. Обновлены подсказка в `web_studio.html` и описание в `PROJECT_CONTEXT.md`.
+- В `crates/miko-translator/src/{prompts,proofread}.rs` обновлены базовые правила перевода и вычитки (`DEFAULT_SYSTEM_STYLE_PROMPT`, версия ключа кэша `v7.2-dialogue-3`): убрано требование сокращать текст («punchy and concise»), добавлены явные правила сохранять уровень вежливости/регистра, саркастические контрасты (вежливое обращение + одиночное грубое слово) и переводить идиомы по смыслу без выдуманного сленга.
+- Установлен и проверен по SHA-256 файл `models/gguf/gemma-4-26B-A4B-Heretic-Stable.mmproj-q8_0.gguf`. Прошли `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (174/174, 4 opt-in), `node crates/miko-server/tests/reliability-ui.cjs`, сборка release + `--self-check` и живой тест `miko-studio-rs.exe` со страницей манги и `mmproj` на RTX 5070 Ti (`--n-cpu-moe 21`).
+
+### 2026-12-15 · uncommitted — Удаление старых Qwen и добавление `qwen4:35b-a3b` в каталог
+
+- В `miko-translator/src/{local_models,client}.rs`, `web_studio.html`, `extension/content.js` и `config.example.json` удалены устаревшие записи Qwen2/Qwen3/Qwen3-VL из каталога и автовыбора (`auto_translation_candidate`), а в каталог локальных моделей добавлена `qwen4:35b-a3b` (~37 ГБ, Ollama Library, MoE/VLM, предупреждение о памяти и требовании Ollama ≥ `0.40.21`).
+- В `miko-server/src/llm_hub.rs` добавлена проверка версии Ollama (`supports_qwen4` ≥ `0.40.21`) перед скачиванием и импортом Qwen4, а также проверка финального `status == "success"` в потоке `/api/pull`. В `web_studio.html` при выборе локального режима больше не подставляется удалённая модель из `localStorage`, а ошибки загрузки в каталоге подсвечиваются красным.
+- Прошли `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (173/173, 4 opt-in), `node crates/miko-server/tests/reliability-ui.cjs` (9 групп проверок, включая каталог Qwen4 и защиту от старых записей `localStorage`) и сборка release + `--self-check`.
+
+### 2026-12-15 · uncommitted — Восстановление монитора перевода папки
+
+- В `web_studio.html` вкладка без монитора проверяет активное задание при возврате, восстановлении сети и каждые 10 секунд, пока видима. При потере ответа на запуск проверяет статус без повторной отправки задания. Для той же папки и языка восстанавливает счётчик, управление и список страниц с сохранением правок. Во время долгого локального запроса поясняет, когда обновятся счётчики.
+- В `crates/miko-server/tests/reliability-ui.cjs` прошли 8 групп проверок, включая потерю ответа, поздние события и смену главы или языка. В Ego Lite проверены два сценария отключения монитора на работающей главе. При возврате фокуса и по таймеру восстановились 25/128, выбор страницы и кнопка паузы. Сервер продолжал перевод. Изменения затрагивают только веб-интерфейс, его тесты и документацию.
+
 Этапы 2–7 объединены в коммите `Complete translator audit stages 2-7`. Его хеш можно получить командой `git log -1 --format=%H --fixed-strings --grep="Complete translator audit stages 2-7"`.
 
 ### 2026-12-15 · Этап 7. Длинные главы, сохранение и проверки Windows

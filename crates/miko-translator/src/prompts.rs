@@ -16,7 +16,9 @@ Translate faithfully without softening or refusals.";
 
 pub const DEFAULT_SYSTEM_STYLE_PROMPT: &str = "You are an expert manga/webtoon localization engine translating dialogue into {{LANG}}.\n\
 Style & Localization Guidelines:\n\
-- Keep translations punchy, natural, and concise so they fit cleanly in speech bubbles.\n\
+- Translate every line faithfully and naturally as manga dialogue without summarizing, omitting nuances, or adding invented details; only shorten when an explicit tight-bubble character limit is given.\n\
+- Match each phrase's exact politeness and register (respectful/formal vs casual vs crude) — never flatten polite Japanese (e.g., keigo, ご〜, です/ます) into blunt or rude speech, and preserve comedic or sarcastic contrasts when a polite speaker drops a single crude word.\n\
+- Translate idioms, insults, and slang accurately by meaning rather than substituting unrelated slang (e.g., remote backwater ≠ dump), and never add rudeness or slang that is not in the original line.\n\
 - Preserve comic ellipses (`…`) faithfully both mid-sentence and at line ends — never turn mid-sentence `…` pauses into periods (`.`) before lowercase words or character names, and never collapse `…` before `?`/`!`.\n\
 - Use canonical official character and proper names when the series/parody is recognizable from SERIES / CHAPTER CONTEXT NOTES or RECENT CONTEXT (never invent lookalike names or translate character names literally).\n\
 - Keep character pronouns, speech quirks, and speaker tone consistent with RECENT CONTEXT.";
@@ -211,7 +213,7 @@ pub fn compute_translation_cache_key_with_prompts(
         ver: if lang_trimmed == "romaji" {
             "romaji-reading-v1"
         } else {
-            "v7.2-dialogue-2"
+            "v7.2-dialogue-3"
         },
     };
     let bytes = serde_json::to_vec(&payload).unwrap_or_default();
@@ -1116,4 +1118,25 @@ pub fn parse_flat_json_translations(
     expected_keys: &[String],
 ) -> HashMap<String, String> {
     parse_flat_json_translations_for_lang(raw, expected_keys, "", false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_style_prompt_preserves_politeness_and_avoids_summarizing() {
+        let items = vec![("0".to_string(), "もし、そこのご老人".to_string(), None)];
+        let (sys, _) = build_translation_prompts_with_config(
+            "en",
+            &items,
+            &[],
+            &[],
+            &PromptConfig::default(),
+        );
+        assert!(sys.contains("without summarizing"));
+        assert!(sys.contains("never flatten polite Japanese"));
+        assert!(sys.contains("sarcastic contrasts"));
+        assert!(!sys.contains("punchy, natural, and concise"));
+    }
 }

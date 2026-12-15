@@ -236,13 +236,17 @@ async fn review_batch(
                                 progress.visual.insert(page.global_idx);
                                 return Ok(count);
                             }
-                            Err(_) => {
+                            Err(
+                                miko_translator::TranslatorError::VisionUnavailable
+                                | miko_translator::TranslatorError::ApiStatus { .. },
+                            ) => {
                                 visual = false;
                                 push_folder_state(state, |j| {
                                     j.logs.push(
                                     "[Вычитка] Изображение недоступно. Проверьте mmproj. Продолжаю по тексту.".into())
                                 });
                             }
+                            Err(err) => return Err(err),
                         }
                     }
                     state

@@ -656,18 +656,69 @@ impl LlamaCppManager {
             .is_some_and(|p| p.projector.is_some())
     }
 
+    fn projector_candidates(leaf_lower: &str) -> &'static [&'static str] {
+        if leaf_lower.starts_with("gemma-4-31b-it-") || leaf_lower.starts_with("gemma-4-31b-it.") {
+            &[
+                "mmproj-gemma-4-31B-it-Q8_0.gguf",
+                "mmproj-gemma-4-31B-it-BF16.gguf",
+                "mmproj-gemma-4-31B-it-F16.gguf",
+            ]
+        } else if leaf_lower.starts_with("gemma-4-26b-a4b-")
+            || leaf_lower.starts_with("gemma-4-26b-a4b.")
+        {
+            if leaf_lower.contains("heretic-stable") {
+                &[
+                    "gemma-4-26B-A4B-Heretic-Stable.mmproj-q8_0.gguf",
+                    "mmproj-gemma-4-26B-A4B-it-Q8_0.gguf",
+                    "gemma-4-26B-A4B-Heretic-Stable.mmproj-bf16.gguf",
+                    "gemma-4-26B-A4B-Heretic-Stable.mmproj-f16.gguf",
+                    "mmproj-gemma-4-26B-A4B-it-BF16.gguf",
+                    "mmproj-gemma-4-26B-A4B-it-F16.gguf",
+                ]
+            } else {
+                &[
+                    "mmproj-gemma-4-26B-A4B-it-Q8_0.gguf",
+                    "gemma-4-26B-A4B-Heretic-Stable.mmproj-q8_0.gguf",
+                    "mmproj-gemma-4-26B-A4B-it-BF16.gguf",
+                    "mmproj-gemma-4-26B-A4B-it-F16.gguf",
+                    "gemma-4-26B-A4B-Heretic-Stable.mmproj-bf16.gguf",
+                    "gemma-4-26B-A4B-Heretic-Stable.mmproj-f16.gguf",
+                ]
+            }
+        } else {
+            &[]
+        }
+    }
+
     // Never guess from an unrelated mmproj in a shared models directory.
     fn projector_for(&self, model: &Path, vision: bool) -> Option<PathBuf> {
         if !vision {
             return None;
         }
         let leaf = model.file_name()?.to_str()?.to_ascii_lowercase();
-        if !leaf.starts_with("gemma-4-31b-it-") && !leaf.starts_with("gemma-4-31b-it.") {
+        let candidates = Self::projector_candidates(&leaf);
+        if candidates.is_empty() {
             return None;
         }
-        self.resolve_gguf_path("mmproj-gemma-4-31B-it-Q8_0.gguf")
-            .ok()
-            .map(|(path, _, _)| path)
+        let gguf_root = self.gguf_dir().and_then(|d| fs::canonicalize(d).ok());
+        let rel_dir = model.parent().and_then(|parent| {
+            let root = gguf_root.as_ref()?;
+            let canon_parent = fs::canonicalize(parent).ok()?;
+            let rel = canon_parent.strip_prefix(root).ok()?;
+            let s = rel.to_string_lossy().replace('\\', "/");
+            (!s.is_empty()).then_some(s)
+        });
+        for cand in candidates {
+            if let Some(ref dir) = rel_dir {
+                if let Ok((path, _, _)) = self.resolve_gguf_path(&format!("{dir}/{cand}")) {
+                    return Some(path);
+                }
+            }
+            if let Ok((path, _, _)) = self.resolve_gguf_path(cand) {
+                return Some(path);
+            }
+        }
+        None
     }
 
     /// Starts or reuses a local server with the requested model and runtime options.
@@ -758,17 +809,29 @@ impl LlamaCppManager {
         );
         let mut projector = self.projector_for(&model_path, vision);
         let eff_ctx = prof.default_num_ctx;
-        let eff_moe = recommended_n_cpu_moe(model_ref, total_bytes, n_cpu_moe_override);
+        let base_moe = recommended_n_cpu_moe(model_ref, total_bytes, n_cpu_moe_override);
+        let mut eff_moe = effective_n_cpu_moe_for_launch(
+            prof.is_moe,
+            base_moe,
+            n_cpu_moe_override,
+            projector.is_some(),
+        );
         self.touch_activity();
 
         let mut guard = self.running.lock().await;
         if let Some(ref mut existing) = *guard {
             let still_alive = matches!(existing.child.try_wait(), Ok(None));
+            let moe_compatible = existing.n_cpu_moe == eff_moe
+                || (!vision
+                    && existing.projector.is_some()
+                    && n_cpu_moe_override == 0
+                    && existing.n_cpu_moe >= eff_moe
+                    && existing.n_cpu_moe <= eff_moe.saturating_add(3));
             if still_alive
                 && existing.model_path == model_path
                 && (!vision || existing.projector == projector)
                 && existing.num_ctx == eff_ctx
-                && existing.n_cpu_moe == eff_moe
+                && moe_compatible
             {
                 let base_url = format!("http://127.0.0.1:{}", existing.port);
                 if self.ping_health(&base_url).await {
@@ -811,6 +874,7 @@ impl LlamaCppManager {
             use_cache_ram_cap: true,
             use_log_file: log_path.is_some(),
         };
+        let mut tried_extra_moe_offload = false;
         for attempt in 0..6 {
             let port = pick_free_local_port()?;
             let mut cmd = Command::new(&bin_path);
@@ -959,7 +1023,24 @@ impl LlamaCppManager {
                             break;
                         }
                     }
+                    if attempt < 5
+                        && projector.is_some()
+                        && prof.is_moe
+                        && n_cpu_moe_override == 0
+                        && eff_moe > 0
+                        && !tried_extra_moe_offload
+                    {
+                        tried_extra_moe_offload = true;
+                        eff_moe = eff_moe.saturating_add(2).min(128);
+                        tracing::warn!(
+                            eff_moe,
+                            "Не удалось загрузить mmproj при текущем MoE-оффлоаде, повторный запуск с увеличенным --n-cpu-moe"
+                        );
+                        retry_with_adjusted_caps = true;
+                        break;
+                    }
                     if attempt < 5 && projector.take().is_some() {
+                        eff_moe = base_moe;
                         tracing::warn!(
                             "Не удалось загрузить mmproj, повторный запуск в текстовом режиме"
                         );
@@ -1005,6 +1086,21 @@ impl LlamaCppManager {
     async fn ping_health(&self, base_url: &str) -> bool {
         let url = format!("{base_url}/health");
         matches!(self.http.get(&url).send().await, Ok(resp) if resp.status().is_success())
+    }
+}
+
+/// Добавляет +1 слой CPU-оффлоада для MoE-модели при подключении `mmproj`,
+/// чтобы на 16 ГБ VRAM оставался запас под проектор зрения и буфер картинки.
+pub(crate) fn effective_n_cpu_moe_for_launch(
+    is_moe: bool,
+    base_moe: u32,
+    override_n: u32,
+    has_projector: bool,
+) -> u32 {
+    if has_projector && is_moe && base_moe > 0 && override_n == 0 {
+        base_moe.saturating_add(1).min(128)
+    } else {
+        base_moe
     }
 }
 
@@ -1252,6 +1348,41 @@ mod tests {
         assert!(mgr.projector_for(model, false).is_none());
         assert!(mgr.projector_for(model, true).is_some());
         assert!(mgr.projector_for(&primary, true).is_none());
+
+        // 26B-A4B must match its own mmproj and never cross-match 31B's mmproj
+        let model_26b = Path::new("gemma-4-26B-A4B-Heretic-Stable.Q8_0.gguf");
+        assert!(mgr.projector_for(model_26b, true).is_none());
+        let mmproj_26b = tmp.join("models/gguf/gemma-4-26B-A4B-Heretic-Stable.mmproj-q8_0.gguf");
+        fs::write(&mmproj_26b, [0; 64]).unwrap();
+        assert!(mgr.projector_for(model_26b, false).is_none());
+        let resolved_26b = mgr
+            .projector_for(model_26b, true)
+            .expect("26B-A4B must resolve its own mmproj");
+        assert_eq!(
+            resolved_26b.file_name().and_then(|s| s.to_str()),
+            Some("gemma-4-26B-A4B-Heretic-Stable.mmproj-q8_0.gguf")
+        );
+        // 31B still resolves 31B mmproj, never 26B-A4B mmproj
+        let resolved_31b = mgr
+            .projector_for(model, true)
+            .expect("31B must still resolve 31B mmproj");
+        assert_eq!(
+            resolved_31b.file_name().and_then(|s| s.to_str()),
+            Some("mmproj-gemma-4-31B-it-Q8_0.gguf")
+        );
+        // Split 26B-A4B in repo_dir also resolves the 26B-A4B mmproj (not generic mmproj-model-f16)
+        let resolved_split = mgr
+            .projector_for(&primary, true)
+            .expect("26B-A4B split model resolves 26B-A4B mmproj");
+        assert_eq!(
+            resolved_split.file_name().and_then(|s| s.to_str()),
+            Some("gemma-4-26B-A4B-Heretic-Stable.mmproj-q8_0.gguf")
+        );
+        // Effective MoE offload reserves headroom for mmproj only when auto-managed
+        assert_eq!(effective_n_cpu_moe_for_launch(true, 20, 0, false), 20);
+        assert_eq!(effective_n_cpu_moe_for_launch(true, 20, 0, true), 21);
+        assert_eq!(effective_n_cpu_moe_for_launch(true, 20, 18, true), 20);
+        assert_eq!(effective_n_cpu_moe_for_launch(false, 0, 0, true), 0);
 
         let _ = fs::remove_dir_all(&tmp);
     }

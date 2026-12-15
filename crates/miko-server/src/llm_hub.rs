@@ -4,9 +4,9 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use miko_translator::{
     assess_hardware_fit, build_ollama_modelfile, extract_gguf_quant, find_recommended_model,
-    inference_profile_for_model, is_auxiliary_mmproj, is_auxiliary_mtp, parse_hf_repo_input,
-    parse_split_gguf_part, recommended_n_cpu_moe, suggest_ollama_tag_for_hf,
-    validate_hf_gguf_filename, validate_ollama_tag,
+    infer_model_family, inference_profile_for_model, is_auxiliary_mmproj, is_auxiliary_mtp,
+    parse_hf_repo_input, parse_split_gguf_part, recommended_n_cpu_moe, suggest_ollama_tag_for_hf,
+    validate_hf_gguf_filename, validate_ollama_tag, ModelFamily,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -834,6 +834,11 @@ async fn import_gguf_into_ollama(
 
     let local_client = build_direct_http_client(10);
     ensure_ollama_daemon_running(&local_client).await?;
+    if infer_model_family(model_hint) == ModelFamily::Qwen4
+        || infer_model_family(&valid_tag) == ModelFamily::Qwen4
+    {
+        check_qwen4_ollama_version(&local_client).await?;
+    }
 
     let tag_owned = valid_tag.clone();
     let mf_clone = mf_path.clone();
@@ -1120,6 +1125,16 @@ async fn execute_hf_download_pipeline(
     num_ctx_override: Option<u32>,
     hf_token: Option<&str>,
 ) -> Result<String, String> {
+    if target_backend == "ollama"
+        && (infer_model_family(repo) == ModelFamily::Qwen4
+            || files.iter().any(|f| infer_model_family(f) == ModelFamily::Qwen4)
+            || custom_ollama_tag.is_some_and(|t| infer_model_family(t) == ModelFamily::Qwen4))
+    {
+        let local_client = build_direct_http_client(10);
+        ensure_ollama_daemon_running(&local_client).await?;
+        check_qwen4_ollama_version(&local_client).await?;
+    }
+
     let api_client = build_direct_http_client(20);
     let siblings = fetch_hf_repo_siblings(&api_client, repo, hf_token).await?;
     let mut sha256s = Vec::with_capacity(files.len());
@@ -1331,6 +1346,43 @@ pub async fn post_hf_import_ollama(
     }
 }
 
+fn supports_qwen4(version: &str) -> bool {
+    let mut parts = version.trim().trim_start_matches('v').split(['.', '-', '+']);
+    let mut number = || parts.next()?.parse::<u32>().ok();
+    match (number(), number(), number()) {
+        (Some(major), Some(minor), Some(patch)) => (major, minor, patch) >= (0, 40, 21),
+        _ => false,
+    }
+}
+
+async fn check_qwen4_ollama_version(client: &reqwest::Client) -> Result<(), String> {
+    check_qwen4_ollama_version_at(client, "http://127.0.0.1:11434").await
+}
+
+async fn check_qwen4_ollama_version_at(
+    client: &reqwest::Client,
+    base_url: &str,
+) -> Result<(), String> {
+    let url = format!("{}/api/version", base_url.trim_end_matches('/'));
+    let info = client
+        .get(&url)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|_| "Не удалось проверить версию Ollama. Проверьте, запущена ли Ollama.")?
+        .json::<Value>()
+        .await
+        .map_err(|_| "Ollama не вернула версию.")?;
+    let version = info["version"].as_str().unwrap_or("?");
+    if !supports_qwen4(version) {
+        return Err(format!(
+            "Установлена Ollama {version}. Для Qwen4 обновите Ollama до 0.40.21 или новее и перезапустите её."
+        ));
+    }
+    Ok(())
+}
+
 /// Умная версия `POST /pull_model`: для HF-моделей и кураторских пресетов качает напрямую через Rust (обход VPN Fake-IP),
 /// для чистых тегов библиотеки Ollama (например `glm-ocr:latest`) вызывает локальный `/api/pull`.
 pub async fn post_smart_pull_model(
@@ -1493,7 +1545,7 @@ pub async fn post_smart_pull_model(
         .into_response();
     }
 
-    // Стандартный Ollama Library pull (например glm-ocr:latest, qwen3-vl:8b)
+    // Стандартный Ollama Library pull (например glm-ocr:latest, qwen4:35b-a3b)
     let model_owned = clean_tag.to_string();
     {
         let mut st = state
@@ -1526,6 +1578,16 @@ pub async fn post_smart_pull_model(
             }
             return;
         }
+        if infer_model_family(&model_owned) == ModelFamily::Qwen4 {
+            if let Err(error) = check_qwen4_ollama_version(&client).await {
+                if let Ok(mut st) = bg_state.ollama_pull_state.write() {
+                    st.status = "error".to_string();
+                    st.message = error.clone();
+                    st.error = Some(error);
+                }
+                return;
+            }
+        }
         let res = client
             .post("http://127.0.0.1:11434/api/pull")
             .json(&json!({ "name": model_owned, "stream": true }))
@@ -1553,6 +1615,7 @@ pub async fn post_smart_pull_model(
         };
 
         let mut buf = Vec::new();
+        let mut confirmed = false;
         while let Ok(Some(chunk)) = resp.chunk().await {
             buf.extend_from_slice(&chunk);
             while let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
@@ -1570,6 +1633,7 @@ pub async fn post_smart_pull_model(
                         .get("status")
                         .and_then(|v| v.as_str())
                         .unwrap_or("Скачивание...");
+                    confirmed = status_txt == "success";
                     let completed = val.get("completed").and_then(|v| v.as_u64()).unwrap_or(0);
                     let total = val.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
                     let pct = if total > 0 {
@@ -1591,6 +1655,14 @@ pub async fn post_smart_pull_model(
             }
         }
 
+        if !confirmed && !serde_json::from_slice::<Value>(&buf).is_ok_and(|v| v["status"] == "success") {
+            if let Ok(mut st) = bg_state.ollama_pull_state.write() {
+                st.status = "error".to_string();
+                st.message = "Ollama не подтвердила завершение загрузки. Повторите попытку.".to_string();
+                st.error = Some(st.message.clone());
+            }
+            return;
+        }
         if set_def || set_fb {
             let full_id = format!("ollama::{model_owned}");
             if let Ok(mut cfg) = bg_state.config.write() {
@@ -2171,6 +2243,52 @@ async fn install_llamacpp_pipeline(state: &Arc<AppState>) -> Result<String, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qwen4_requires_ollama_with_native_support() {
+        assert!(!supports_qwen4("0.40.17"));
+        assert!(!supports_qwen4("0.40.20"));
+        assert!(!supports_qwen4("0.9.99"));
+        assert!(!supports_qwen4("unknown"));
+        assert!(supports_qwen4("0.40.21"));
+        assert!(supports_qwen4("0.40.21-rc1"));
+        assert!(supports_qwen4("v0.41.0"));
+        assert!(supports_qwen4("1.0.0"));
+    }
+
+    #[tokio::test]
+    async fn qwen4_version_check_blocks_old_ollama_and_allows_0_40_21() {
+        async fn serve_version(body: &'static str) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+            format!("http://{addr}")
+        }
+
+        let client = build_direct_http_client(4);
+        let old_url = serve_version(r#"{"version":"0.40.17"}"#).await;
+        let err = check_qwen4_ollama_version_at(&client, &old_url)
+            .await
+            .unwrap_err();
+        assert!(err.contains("0.40.17") && err.contains("0.40.21"), "unexpected error: {err}");
+
+        let new_url = serve_version(r#"{"version":"0.40.21"}"#).await;
+        check_qwen4_ollama_version_at(&client, &new_url)
+            .await
+            .expect("0.40.21 should be accepted");
+    }
 
     #[test]
     fn reject_incomplete_gguf_and_unsigned_or_damaged_asset() {
