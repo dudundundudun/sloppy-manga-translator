@@ -7,22 +7,125 @@ use crate::{
 use miko_core::TextBlock;
 use serde_json::{json, Value};
 
+fn strip_think_blocks(raw: &str) -> String {
+    let mut rest = raw;
+    let mut out = String::with_capacity(raw.len());
+    while let Some(start) = rest.find("<think>") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + "<think>".len()..];
+        if let Some(end) = after.find("</think>") {
+            rest = &after[end + "</think>".len()..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_json_object(raw: &str) -> Option<serde_json::Map<String, Value>> {
+    let cleaned = strip_think_blocks(raw);
+    let trimmed = cleaned
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```JSON")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+
+    let parsed = serde_json::from_str::<Value>(trimmed).ok().or_else(|| {
+        let start = trimmed.find('{')?;
+        let end = trimmed.rfind('}')?;
+        (end >= start)
+            .then(|| serde_json::from_str::<Value>(&trimmed[start..=end]).ok())
+            .flatten()
+    })?;
+
+    let Value::Object(mut map) = parsed else {
+        return None;
+    };
+    if map.len() == 1 {
+        let unwrap_key = map.keys().next().cloned().unwrap_or_default();
+        if matches!(
+            unwrap_key.to_ascii_lowercase().as_str(),
+            "edits" | "changes" | "corrections" | "translations" | "revised" | "result"
+        ) && map.get(&unwrap_key).is_some_and(Value::is_object)
+        {
+            if let Some(Value::Object(inner)) = map.remove(&unwrap_key) {
+                map = inner;
+            }
+        }
+    }
+    Some(map)
+}
+
+fn extract_candidate_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Object(obj) => ["text", "translation", "translated_text", "revised", "draft"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(Value::as_str))
+            .map(ToString::to_string),
+        _ => None,
+    }
+}
+
+fn preview_raw_for_log(raw: &str) -> String {
+    let single_line: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(160)
+        .collect();
+    single_line.trim().to_string()
+}
+
 fn apply_edits(
     req: &TranslateBatchRequest,
     blocks: &mut [TextBlock],
     keys: &[String],
     raw: &str,
 ) -> Result<usize, TranslatorError> {
-    let Ok(Value::Object(map)) = serde_json::from_str(raw.trim()) else {
+    let Some(map) = extract_json_object(raw) else {
+        tracing::warn!(
+            preview = %preview_raw_for_log(raw),
+            "Вычитка: ответ модели не содержит валидный JSON-объект"
+        );
         return Err(TranslatorError::UnavailableOrRefused);
     };
-    if map
-        .iter()
-        .any(|(key, value)| !keys.contains(key) || !value.is_string())
-    {
+    if map.is_empty() {
+        return Ok(0);
+    }
+
+    let mut recognized_entries = 0usize;
+    let mut filtered = serde_json::Map::new();
+    for (key, value) in &map {
+        let is_known_turn = key
+            .parse::<usize>()
+            .ok()
+            .is_some_and(|idx| idx < blocks.len());
+        if is_known_turn {
+            recognized_entries += 1;
+        }
+        // Read-only turns on the page are ignored silently instead of discarding valid edits.
+        if !keys.contains(key) || value.is_null() {
+            continue;
+        }
+        if let Some(text) = extract_candidate_string(value) {
+            filtered.insert(key.clone(), Value::String(text));
+        }
+    }
+    if recognized_entries == 0 {
+        tracing::warn!(
+            preview = %preview_raw_for_log(raw),
+            "Вычитка: JSON не содержит ни одного известного ID реплики текущей страницы"
+        );
         return Err(TranslatorError::UnavailableOrRefused);
     }
-    let edits = parse_flat_json_translations_for_lang(raw, keys, &req.target_lang, false);
+    if filtered.is_empty() {
+        return Ok(0);
+    }
+    let clean_json = Value::Object(filtered).to_string();
+    let edits = parse_flat_json_translations_for_lang(&clean_json, keys, &req.target_lang, false);
     let canon = (!req.canon_overrides.is_empty())
         .then(|| merge_overrides(builtin_canon_en(), &req.canon_overrides));
     let mut changed = 0;
@@ -192,5 +295,62 @@ mod tests {
             1
         );
         assert_eq!(page[0].translated_text, "Wait!");
+    }
+
+    #[test]
+    fn tolerant_parser_handles_fences_wrappers_nulls_and_readonly_echoes() {
+        let req = TranslateBatchRequest {
+            target_lang: "en".into(),
+            ..Default::default()
+        };
+        let make_page = || {
+            [
+                TextBlock {
+                    original_text: "もし、そこのご老人".into(),
+                    translated_text: "Excuse me, old man...".into(),
+                    ..Default::default()
+                },
+                TextBlock {
+                    original_text: "ちか".into(),
+                    translated_text: "Chika!".into(),
+                    ..Default::default()
+                },
+            ]
+        };
+        let keys = ["1".to_string()];
+
+        // 1. Model echoes read-only block "0" alongside a valid edit for editable block "1"
+        let mut p1 = make_page();
+        let raw_echo = r#"{"0":"Do not touch me!","1":"Too close."}"#;
+        assert_eq!(apply_edits(&req, &mut p1, &keys, raw_echo).unwrap(), 1);
+        assert_eq!(p1[0].translated_text, "Excuse me, old man...");
+        assert_eq!(p1[1].translated_text, "Too close.");
+
+        // 2. Markdown code fence + prose + null for unchanged key
+        let mut p2 = make_page();
+        let raw_fenced = "Sure, here are the edits:\n```json\n{\"0\": null, \"1\": \"Too close!\"}\n```";
+        assert_eq!(apply_edits(&req, &mut p2, &keys, raw_fenced).unwrap(), 1);
+        assert_eq!(p2[0].translated_text, "Excuse me, old man...");
+        assert_eq!(p2[1].translated_text, "Too close!");
+
+        // 3. Wrapper object + nested {"text": ...}
+        let mut p3 = make_page();
+        let raw_wrapped = r#"{"edits":{"1":{"text":"Way too close."}}}"#;
+        assert_eq!(apply_edits(&req, &mut p3, &keys, raw_wrapped).unwrap(), 1);
+        assert_eq!(p3[1].translated_text, "Way too close.");
+
+        // 4. Null-only edit is a safe no-op (Ok(0)), not an error
+        let mut p4 = make_page();
+        assert_eq!(
+            apply_edits(&req, &mut p4, &keys, r#"{"1": null}"#).unwrap(),
+            0
+        );
+        assert_eq!(p4[1].translated_text, "Chika!");
+
+        // 5. Completely alien keys still return Err
+        let mut p5 = make_page();
+        assert!(apply_edits(&req, &mut p5, &keys, r#"{"foo":"bar"}"#).is_err());
+        assert!(apply_edits(&req, &mut p5, &keys, r#"{"99":"Oops"}"#).is_err());
+        assert_eq!(p5[1].translated_text, "Chika!");
     }
 }

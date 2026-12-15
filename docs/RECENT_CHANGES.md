@@ -11,6 +11,11 @@
 
 ## Последние изменения
 
+### 2026-12-15 · uncommitted — Умный парсер ответов вычитки (`proofread.rs`)
+
+- В `crates/miko-translator/src/proofread.rs` улучшен разбор JSON-ответов локальной вычитки (`extract_json_object`, `apply_edits`): теперь аккуратно снимаются `<think>`-блоки, обёртки ```` ```json ````, короткий текст вокруг скобок и обёртки вида `{"edits": {...}}` / `{"0": {"text": "..."}}`; значения `null` и повторённые моделью `read-only` ID на смешанных страницах безопасно игнорируются без отбрасывания валидных правок для редактируемых строк. При реальном сбое формата пишется краткое диагностическое предупреждение в лог (`tracing::warn!`), а все защитные фильтры и запрет на изменение `read-only` строк сохранены.
+- Добавлен юнит-тест `tolerant_parser_handles_fences_wrappers_nulls_and_readonly_echoes`. Прошли `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (175/175, 4 opt-in), `node crates/miko-server/tests/reliability-ui.cjs` и сборка release + `--self-check`.
+
 ### 2026-12-15 · v7.3.0 — Релиз v7.3.0 (портативные архивы Lite + Full CUDA + Chrome Extension)
 
 - Версия workspace, сервера (`APP_VERSION_RS`), `web_studio.html`, расширения `extension/manifest.json` и документации поднята с `7.2.0` до `7.3.0`. Обновлён `README.md` (поддержка `mmproj` для `Gemma 4 26B-A4B`, актуальный каталог с `Qwen4-35B-A3B`, 174 теста).
