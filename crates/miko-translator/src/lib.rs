@@ -21,22 +21,24 @@ pub use client::{
 };
 pub use llamacpp::{LlamaCppManager, LlamaCppStatus, LocalGgufEntry};
 pub use local_models::{
-    assess_hardware_fit, build_ollama_modelfile, extract_gguf_quant, find_recommended_model,
+    assess_hardware_fit, assess_hardware_fit_for_model, build_ollama_modelfile,
+    effective_resident_bytes_llamacpp, extract_gguf_quant, find_recommended_model,
     infer_model_family, inference_profile_for_model, is_auxiliary_mmproj, is_auxiliary_mtp,
-    parse_hf_repo_input, parse_split_gguf_part, recommended_n_cpu_moe,
+    is_auxiliary_non_model, parse_hf_repo_input, parse_split_gguf_part, recommended_n_cpu_moe,
     suggest_ollama_tag_for_hf, validate_hf_gguf_filename, validate_ollama_tag, HardwareFit,
     LocalInferenceProfile, ModelFamily, RecommendedLocalModel, RECOMMENDED_LOCAL_MODELS,
 };
 pub use names::{
-    builtin_fandom_db, extract_katakana_name_candidates, infer_fandom_series_from_candidates,
-    match_fandom_series, resolve_name_lock, FandomDb, FandomSeries, NameCandidate,
+    builtin_fandom_db, extract_chapter_character_profiles, extract_katakana_name_candidates,
+    infer_fandom_series_from_candidates, match_fandom_series, resolve_name_lock, FandomDb,
+    FandomSeries, NameCandidate,
 };
 pub use prompts::{
     build_translation_prompts, build_translation_prompts_with_config,
     compose_context_with_series_hint, compute_translation_cache_key,
-    compute_translation_cache_key_with_prompts, detect_source_language,
-    extract_series_hint_from_path, filter_matching_glossary, has_foreign_script_leak,
-    is_refusal_response, kana_to_romaji, parse_flat_json_translations,
+    compute_translation_cache_key_with_prompts, detect_direct_address_qa_hints,
+    detect_source_language, extract_series_hint_from_path, filter_matching_glossary,
+    has_foreign_script_leak, is_refusal_response, kana_to_romaji, parse_flat_json_translations,
     parse_flat_json_translations_for_lang, restore_source_ellipses, target_lang_prompt_label,
     PromptConfig, DEFAULT_ANTI_CENSORSHIP_PREAMBLE, DEFAULT_SYSTEM_STYLE_PROMPT,
 };

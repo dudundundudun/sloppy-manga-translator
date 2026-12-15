@@ -42,7 +42,7 @@
      - `verify_closed_bubble_cavity` и `find_enclosing_diagram_box` защищают диаграммы и рамки без полигона от ложного отсева.
      - `compute_tight_ink_bbox` + `has_meaningful_ink` обрезают кроп по чернилам; `manga_ocr_nar_small.onnx` (+ словарь `nar_vocabulary_6817.json`) распознаёт текст; `filter.rs` фильтрует галлюцинации, SFX, вздохи и служебный шум.
    - `ChapterAnalysis::build` (`miko-translator/src/chapter.rs`, < 5 мс, без LLM) анализирует всю главу:
-     - Находит повторяющиеся имена в катакане и сопоставляет серию с базой фандомов (`assets/fandom_names.json`) -> строит **Name Lock**.
+     - Находит повторяющиеся имена в катакане, сопоставляет серию с базой фандомов (`assets/fandom_names.json`) и извлекает локальный «Паспорт героев главы» для авторской манги (`extract_chapter_character_profiles`: карточки `Имя(возраст)`, самопредставления, частые обращения с суффиксами, пометка `auto-lock:chapter-intro`) -> строит **Name Lock** и `character_profiles`.
      - Сопоставляет 18+ термины со встроенным каноном (`assets/canon_en_adult.json` + пользовательские оверрайды из SQLite `canon_overrides`).
      - Вычисляет плотность NSFW (`nsfw_line_ratio`, `nsfw_explicit_lines`) и формирует краткий `chapter_brief` (<= 600 символов).
 
@@ -104,7 +104,7 @@
 - `src/languages.rs` — приоритет словаря из `models/onnx`, затем из `models/manga-ocr-nar-small`, затем встроенного. `OcrCapabilities` показывает состав словаря и наличие файлов для интерфейса. Поле `japanese` отражает предварительную проверку.
 - `src/strips.rs` — на длинных вертикальных страницах детекция идёт полосами высотой 1536–3072 пикселя с перекрытием 25 %. Координаты рамок и полигонов восстанавливаются в системе всей страницы. Совпадения между полосами удаляются по площади пересечения и расстоянию от среза. Сортировка и распознавание выполняются на целой странице.
 - `src/detectors.rs` (876) — ONNX-обёртки `RtDetrDetector`, `YoloBubbleDetector`, `YoloSegDetector`, IoU и `fuse_detections`.
-- `src/filter.rs` (698) — `classify_filter_reason`, детекция галлюцинаций, SFX (`is_likely_sfx_text`, `should_skip_sfx_block`), вздохов (`is_pure_sigh_text`), заиканий NAR (`sanitize_nar_stutter`).
+- `src/filter.rs` — `classify_filter_reason`, детекция галлюцинаций, SFX (`is_likely_sfx_text`, `should_skip_sfx_block`), вздохов (`is_pure_sigh_text`), нормализация римских цифр в японских классах (`normalize_school_roman_numerals`) и заиканий NAR (`sanitize_nar_stutter`).
 - `src/pipeline.rs` (660) — `RustOcrEngine`, `OcrOptions`, `process_rgb_image`, слияние колонок, ручной OCR региона.
 - `src/lib.rs` (625) — публичные реэкспорты и тесты.
 - `src/tight_ink.rs` (549) — `compute_tight_ink_bbox`, `has_meaningful_ink`, `verify_closed_bubble_cavity`, `find_enclosing_diagram_box`.
@@ -126,12 +126,12 @@
 - `src/client.rs` (3 359) — `RustTranslator`, `TranslateBatchRequest/Result`, облачный/локальный роутинг, 3x параллельные облачные чанки, 8-фразное дробление при отказах, `partition_ranges_for_local_budget` (мега-батчинг), `call_llamacpp_chat`, `call_ollama_chat`, `EndpointCircuitBreaker`, `TranslateRunControl`.
 - `src/lib.rs` (2 185) — экспорты, утилиты глоссария (Sakura/TSV), высокоуровневые тесты.
 - `src/llamacpp.rs` (1 126) — `LlamaCppManager`, сканирование split-GGUF в `models/gguf/`, сборка CLI-аргументов (`build_llama_server_args`), авто-откат неподдерживаемых флагов, Win32 Job Object, 10-минутный idle-watchdog.
-- `src/prompts.rs` (1 091) — системные/пользовательские промпты, антицензурная обёртка, компактные лимиты символов для узких бабблов (<=42), парсер плоского JSON, `is_refusal_response`, `kana_to_romaji`, `compute_translation_cache_key_with_prompts`.
+- `src/prompts.rs` — системные/пользовательские промпты, антицензурная обёртка, детектор диалоговых пар «Вопрос → Ответ» (`detect_direct_address_qa_hints`), компактные лимиты символов для узких бабблов (<=42), парсер плоского JSON, `is_refusal_response`, `kana_to_romaji`, `compute_translation_cache_key_with_prompts`.
 - `src/local_models.rs` (825) — каталог `RECOMMENDED_LOCAL_MODELS`, `ModelFamily`, `inference_profile_for_model`, `assess_hardware_fit` (под 16 ГБ VRAM + 32 ГБ RAM), `recommended_n_cpu_moe`.
-- `src/canon.rs` (758) — `CanonDb`, загрузка `assets/canon_en_adult.json`, `merge_overrides`, `is_explicit_nsfw_line`, `match_pure_moan_en`.
-- `src/qa_lint.rs` (459) — `QaMode` (`Off` / `Fix` / `FixAndRetry`), `lint_pair`, детекция дрейфа имён (Левенштейн) и нарушений канона.
-- `src/names.rs` (414) — `FandomDb` (`assets/fandom_names.json`), извлечение имён из катаканы со стоп-листом заимствований, `resolve_name_lock`.
-- `src/chapter.rs` (166) — `ChapterAnalysis::build` и `chapter_brief`.
+- `src/canon.rs` — `CanonDb`, загрузка `assets/canon_en_adult.json` (включая школьные шифры `C学`/`K校`/`D学`/`S学`), `merge_overrides`, `is_explicit_nsfw_line`, `match_pure_moan_en`.
+- `src/qa_lint.rs` — `QaMode` (`Off` / `Fix` / `FixAndRetry`), `lint_pair`, детекция дрейфа имён (Левенштейн) и нарушений канона/грамматики.
+- `src/names.rs` — `FandomDb` (`assets/fandom_names.json`), извлечение имён из катаканы со стоп-листом заимствований, `resolve_name_lock`, `extract_chapter_character_profiles` («Паспорт героев главы»).
+- `src/chapter.rs` — `ChapterAnalysis::build` (включая `character_profiles`) и `chapter_brief`.
 
 ### `crates/miko-renderer` (5 458 строк) — вёрстка и шрифты
 - `src/lib.rs` (1 475) — экспорты, `list_available_fonts`, `FontInfo`, интеграционные тесты.

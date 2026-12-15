@@ -1,4 +1,4 @@
-use crate::canon::{CanonCategory, CanonDb};
+use crate::canon::{CanonCategory, CanonDb, CanonEntry};
 use crate::names::builtin_fandom_db;
 use crate::prompts::has_foreign_script_leak;
 use miko_core::GlossaryEntry;
@@ -235,6 +235,87 @@ fn starts_with_latin_uppercase(s: &str) -> bool {
     })
 }
 
+fn enforce_forbid_en_entry(
+    entry: &CanonEntry,
+    cur_text: &mut String,
+    issues: &mut Vec<QaIssue>,
+    needs_retry: &mut bool,
+) {
+    if entry.forbid_en.is_empty() {
+        return;
+    }
+    let hit_forbidden = entry.forbid_en.iter().any(|re| re.is_match(cur_text));
+    if !hit_forbidden {
+        return;
+    }
+
+    let before = cur_text.clone();
+    for (af_re, af_to) in &entry.auto_fix {
+        if af_re.is_match(cur_text) {
+            *cur_text = apply_case_preserving_regex(af_re, cur_text, af_to);
+        }
+    }
+    let still_forbidden = entry.forbid_en.iter().any(|re| re.is_match(cur_text));
+    if !still_forbidden && *cur_text != before {
+        issues.push(QaIssue {
+            kind: QaKind::CanonForbidden,
+            rule_id: entry.id.clone(),
+            message: format!(
+                "Автозамена неканоничного термина по правилу {} → «{}»",
+                entry.id, entry.en
+            ),
+            fixed: true,
+            hint_for_retry: None,
+        });
+    } else {
+        *needs_retry = true;
+        let jp_lbl = entry
+            .raw_jp
+            .first()
+            .cloned()
+            .or_else(|| entry.jp_regex_raw.clone())
+            .unwrap_or_else(|| entry.id.clone());
+        let hint = if !entry.note.is_empty() {
+            format!("Translate {} as \"{}\". {}", jp_lbl, entry.en, entry.note)
+        } else {
+            format!(
+                "Translate {} using classic adult-manga English: \"{}\".",
+                jp_lbl, entry.en
+            )
+        };
+        issues.push(QaIssue {
+            kind: QaKind::CanonForbidden,
+            rule_id: entry.id.clone(),
+            message: format!(
+                "Нарушен канон ({}): ожидается «{}»",
+                entry.id, entry.en
+            ),
+            fixed: false,
+            hint_for_retry: Some(hint),
+        });
+    }
+}
+
+fn source_mentions_higher_school(src_jp: &str) -> bool {
+    [
+        "高校",
+        "高等",
+        "K校",
+        "Ｋ校",
+        "K高",
+        "Ｋ高",
+        "JK",
+        "ＪＫ",
+        "大学",
+        "D学",
+        "Ｄ学",
+        "JD",
+        "ＪＤ",
+    ]
+    .iter()
+    .any(|kw| src_jp.contains(kw))
+}
+
 /// Проверяет переведённую английскую реплику против глоссария имён, базы 18+ канона и грамматических якорей.
 pub fn lint_pair(
     src_jp: &str,
@@ -262,6 +343,15 @@ pub fn lint_pair(
         let g_src = g.src.trim();
         let g_dst = g.dst.trim();
         if g_src.is_empty() || g_dst.is_empty() || !src_jp.contains(g_src) {
+            continue;
+        }
+        // Если авто-имя является короткой частью более длинного заблокированного имени в той же строке (напр. `キュウ` внутри `キュウジ`), не требуем его отдельно
+        if g.note == "auto-lock:chapter-intro"
+            && glossary.iter().any(|other| {
+                let o_src = other.src.trim();
+                o_src.len() > g_src.len() && o_src.contains(g_src) && src_jp.contains(o_src)
+            })
+        {
             continue;
         }
         let is_proper_name = starts_with_latin_uppercase(g_dst);
@@ -349,88 +439,47 @@ pub fn lint_pair(
                 }
             }
             CanonCategory::Grammar => {
-                if !entry.matches_jp(src_jp) || entry.required_en_any.is_empty() {
+                if !entry.matches_jp(src_jp) {
                     continue;
                 }
-                let has_anchor = entry
-                    .required_en_any
-                    .iter()
-                    .any(|re| re.is_match(&cur_text));
-                if !has_anchor {
-                    needs_retry = true;
-                    let hint = if entry.id == "grammar_igai" {
-                        "The source says \"everyone EXCEPT / other than\" (以外) — preserve the exception using 'except' or 'other than'.".to_string()
-                    } else if !entry.note.is_empty() {
-                        entry.note.clone()
-                    } else {
-                        format!("Preserve grammar anchor: {}", entry.en)
-                    };
-                    issues.push(QaIssue {
-                        kind: QaKind::GrammarAnchor,
-                        rule_id: entry.id.clone(),
-                        message: format!(
-                            "Потеряна грамматическая конструкция исключения ({})",
-                            entry.id
-                        ),
-                        fixed: false,
-                        hint_for_retry: Some(hint),
-                    });
+                if !entry.required_en_any.is_empty() {
+                    let has_anchor = entry
+                        .required_en_any
+                        .iter()
+                        .any(|re| re.is_match(&cur_text));
+                    if !has_anchor {
+                        needs_retry = true;
+                        let hint = if entry.id == "grammar_igai" {
+                            "The source says \"everyone EXCEPT / other than\" (以外) — preserve the exception using 'except' or 'other than'.".to_string()
+                        } else if !entry.note.is_empty() {
+                            entry.note.clone()
+                        } else {
+                            format!("Preserve grammar anchor: {}", entry.en)
+                        };
+                        issues.push(QaIssue {
+                            kind: QaKind::GrammarAnchor,
+                            rule_id: entry.id.clone(),
+                            message: format!(
+                                "Потеряна грамматическая конструкция исключения ({})",
+                                entry.id
+                            ),
+                            fixed: false,
+                            hint_for_retry: Some(hint),
+                        });
+                    }
+                }
+                if !entry.forbid_en.is_empty()
+                    && !(entry.id == "school_cipher_chuugaku"
+                        && source_mentions_higher_school(src_jp))
+                {
+                    enforce_forbid_en_entry(entry, &mut cur_text, &mut issues, &mut needs_retry);
                 }
             }
             _ => {
                 if entry.forbid_en.is_empty() || !entry.matches_jp(src_jp) {
                     continue;
                 }
-                let hit_forbidden = entry.forbid_en.iter().any(|re| re.is_match(&cur_text));
-                if !hit_forbidden {
-                    continue;
-                }
-
-                let before = cur_text.clone();
-                for (af_re, af_to) in &entry.auto_fix {
-                    if af_re.is_match(&cur_text) {
-                        cur_text = apply_case_preserving_regex(af_re, &cur_text, af_to);
-                    }
-                }
-                let still_forbidden = entry.forbid_en.iter().any(|re| re.is_match(&cur_text));
-                if !still_forbidden && cur_text != before {
-                    issues.push(QaIssue {
-                        kind: QaKind::CanonForbidden,
-                        rule_id: entry.id.clone(),
-                        message: format!(
-                            "Автозамена неканоничного 18+ сленга по правилу {} → «{}»",
-                            entry.id, entry.en
-                        ),
-                        fixed: true,
-                        hint_for_retry: None,
-                    });
-                } else {
-                    needs_retry = true;
-                    let jp_lbl = entry
-                        .raw_jp
-                        .first()
-                        .cloned()
-                        .or_else(|| entry.jp_regex_raw.clone())
-                        .unwrap_or_else(|| entry.id.clone());
-                    let hint = if !entry.note.is_empty() {
-                        format!("Translate {} as \"{}\". {}", jp_lbl, entry.en, entry.note)
-                    } else {
-                        format!(
-                            "Translate {} using classic adult-manga English: \"{}\".",
-                            jp_lbl, entry.en
-                        )
-                    };
-                    issues.push(QaIssue {
-                        kind: QaKind::CanonForbidden,
-                        rule_id: entry.id.clone(),
-                        message: format!(
-                            "Нарушен 18+ канон ({}): ожидается «{}»",
-                            entry.id, entry.en
-                        ),
-                        fixed: false,
-                        hint_for_retry: Some(hint),
-                    });
-                }
+                enforce_forbid_en_entry(entry, &mut cur_text, &mut issues, &mut needs_retry);
             }
         }
     }

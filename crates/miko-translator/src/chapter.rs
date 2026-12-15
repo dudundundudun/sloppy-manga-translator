@@ -1,7 +1,7 @@
 use crate::canon::{is_explicit_nsfw_line, match_canon, CanonDb};
 use crate::names::{
-    extract_katakana_name_candidates, infer_fandom_series_from_candidates, match_fandom_series,
-    resolve_name_lock, FandomDb,
+    extract_chapter_character_profiles, extract_katakana_name_candidates,
+    infer_fandom_series_from_candidates, match_fandom_series, resolve_name_lock, FandomDb,
 };
 use miko_core::{GlossaryEntry, TextBlock};
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,8 @@ pub struct ChapterAnalysis {
     pub series_hint: Option<String>,
     pub matched_fandom_id: Option<String>,
     pub name_lock: Vec<GlossaryEntry>,
+    #[serde(default)]
+    pub character_profiles: Vec<String>,
     pub canon_hit_ids: Vec<String>,
     pub nsfw_line_ratio: f32,
     pub nsfw_explicit_lines: usize,
@@ -68,6 +70,17 @@ impl ChapterAnalysis {
             }
         }
 
+        let (intro_locks, character_profiles) = extract_chapter_character_profiles(&lines, &[]);
+        if !intro_locks.is_empty() {
+            let mut existing_srcs: HashSet<String> =
+                name_lock.iter().map(|g| g.src.clone()).collect();
+            for entry in intro_locks {
+                if existing_srcs.insert(entry.src.clone()) {
+                    name_lock.push(entry);
+                }
+            }
+        }
+
         let hits = match_canon(canon, &lines);
         let canon_hit_ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
 
@@ -100,6 +113,7 @@ impl ChapterAnalysis {
                 .map(str::to_string),
             matched_fandom_id: matched_series.map(|s| s.id.clone()),
             name_lock,
+            character_profiles,
             canon_hit_ids,
             nsfw_line_ratio,
             nsfw_explicit_lines,
@@ -122,7 +136,11 @@ impl ChapterAnalysis {
             .take(10)
             .collect();
 
-        if self.series_hint.is_none() && char_names.is_empty() && !is_heavy_nsfw {
+        if self.series_hint.is_none()
+            && char_names.is_empty()
+            && self.character_profiles.is_empty()
+            && !is_heavy_nsfw
+        {
             return String::new();
         }
 
@@ -146,6 +164,13 @@ impl ChapterAnalysis {
         }
         parts.push(head);
 
+        if !self.character_profiles.is_empty() {
+            parts.push(format!(
+                "Characters: {}.",
+                self.character_profiles.join(", ")
+            ));
+        }
+
         if !char_names.is_empty() {
             let pairs: Vec<String> = char_names
                 .iter()
@@ -162,5 +187,63 @@ impl ChapterAnalysis {
             truncated.push('…');
             truncated
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{builtin_canon_en, builtin_fandom_db};
+
+    #[test]
+    fn chapter_analysis_builds_local_character_passport_for_original_manga() {
+        let blocks = vec![
+            TextBlock {
+                original_text: "ボクは堀田キュウジ C学Ⅱ年".to_string(),
+                ..Default::default()
+            },
+            TextBlock {
+                original_text: "小村ハナ(14) 同い年のいとこ".to_string(),
+                ..Default::default()
+            },
+            TextBlock {
+                original_text: "小村ユキエ(38) 叔母".to_string(),
+                ..Default::default()
+            },
+            TextBlock {
+                original_text: "サンスケさんありがとう".to_string(),
+                ..Default::default()
+            },
+            TextBlock {
+                original_text: "サンスケさんは優しいな".to_string(),
+                ..Default::default()
+            },
+        ];
+
+        let analysis = ChapterAnalysis::build(
+            &blocks,
+            None,
+            builtin_canon_en(),
+            builtin_fandom_db(),
+        );
+        assert!(analysis
+            .character_profiles
+            .iter()
+            .any(|p| p == "ハナ=Hana (14)"));
+        assert!(analysis
+            .character_profiles
+            .iter()
+            .any(|p| p == "ユキエ=Yukie (38)"));
+        assert!(analysis.name_lock.iter().any(|g| g.src == "サンスケ" && g.dst == "Sansuke"));
+        assert!(analysis
+            .name_lock
+            .iter()
+            .all(|g| g.note.starts_with("auto-lock")));
+
+        let brief = analysis.chapter_brief(600);
+        assert!(brief.contains("Characters:"));
+        assert!(brief.contains("ハナ=Hana (14)"));
+        assert!(brief.contains("Locked names:"));
+        assert!(brief.chars().count() <= 600);
     }
 }

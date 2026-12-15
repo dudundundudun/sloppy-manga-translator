@@ -7,6 +7,7 @@
 )
 
 $ErrorActionPreference = "Stop"
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $SrcExe = Join-Path $Root "target\release\miko-studio-rs.exe"
 if (-not $OutputDir) { $OutputDir = Join-Path $Root "dist" }
@@ -126,11 +127,16 @@ function New-PortablePackage([bool]$Full) {
     $expected = @(Get-PackageHashes $stage)
     [IO.File]::WriteAllLines((Join-Path $stage 'SHA256SUMS.txt'), [string[]]$expected, [Text.UTF8Encoding]::new($false))
     $zip = Join-Path $Work $archive
-    & tar.exe -a -cf $zip -C $Work $name
-    if ($LASTEXITCODE -ne 0) { throw "Ошибка упаковки $archive" }
+    $utf8Zip = [System.Text.UTF8Encoding]::new($false)
+    [System.IO.Compression.ZipFile]::CreateFromDirectory(
+        $stage,
+        $zip,
+        [System.IO.Compression.CompressionLevel]::Optimal,
+        $true,
+        $utf8Zip
+    )
     $empty = (New-Item -ItemType Directory -Path (Join-Path $Work "test-$name")).FullName
-    & tar.exe -xf $zip -C $empty
-    if ($LASTEXITCODE -ne 0) { throw "Ошибка распаковки $archive" }
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $empty, $utf8Zip)
     $unpacked = Join-Path $empty $name
     $actual = @(Get-PackageHashes $unpacked)
     $manifest = Get-Content -LiteralPath (Join-Path $unpacked 'SHA256SUMS.txt') -Encoding UTF8

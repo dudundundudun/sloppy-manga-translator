@@ -1,5 +1,6 @@
 use crate::canon::{builtin_canon_en, CanonCategory};
 use miko_core::GlossaryEntry;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -411,4 +412,276 @@ pub fn resolve_name_lock(
     }
 
     out
+}
+
+const NON_NAME_HONORIFIC_STEMS: &[&str] = &[
+    "オニイ",
+    "オネエ",
+    "オジ",
+    "オバ",
+    "オジイ",
+    "オバア",
+    "オトウ",
+    "オカア",
+    "パパ",
+    "ママ",
+    "センセイ",
+    "センパイ",
+    "テンチョウ",
+    "シャチョウ",
+    "オキャク",
+    "オキヤク",
+    "オク",
+    "カア",
+    "トウ",
+    "アニ",
+    "アネ",
+    "イモウト",
+    "オトウト",
+    "ダレ",
+    "ミナ",
+    "ミナサン",
+    "アンタ",
+    "アナタ",
+    "オマエ",
+    "キミ",
+    "ボク",
+    "オレ",
+    "ワタシ",
+    "オオヤ",
+    "ダンナ",
+    "シュジン",
+    "ヨメ",
+    "オトコ",
+    "オンナ",
+    "コドモ",
+    "カノジョ",
+    "カレシ",
+    "ヒト",
+];
+
+fn age_card_name_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?:[\u{4E00}-\u{9FFF}々]{1,4}\s*)?([ァ-ヶー]{2,7})\s*[（(](\d{1,2})[)）]")
+            .expect("valid age card regex")
+    })
+}
+
+fn self_intro_name_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?:ボク|僕|俺|オレ|私|あたし|ワタシ)は\s*(?:[\u{4E00}-\u{9FFF}々]{1,4}\s*)?([ァ-ヶー]{2,7})")
+            .expect("valid self intro regex")
+    })
+}
+
+fn honorific_stem_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"([ァ-ヶー]{2,7})(?:さん|くん|君|ちゃん|様|さま|叔母さん|叔父さん|姉さん|兄さん|叔母|叔父)")
+            .expect("valid honorific stem regex")
+    })
+}
+
+fn format_katakana_name_romaji(kata: &str) -> String {
+    let raw = crate::prompts::kana_to_romaji(kata);
+    let cleaned = raw
+        .replace("kyuu", "kyu")
+        .replace("ryuu", "ryu")
+        .replace("shuu", "shu")
+        .replace("chuu", "chu")
+        .replace("juu", "ju");
+    cleaned
+        .split_whitespace()
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chs = w.chars();
+            match chs.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chs.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_valid_auto_name_stem(stem: &str, stoplist: &HashSet<String>) -> bool {
+    let trimmed = stem.trim_matches('・').trim_start_matches('ー');
+    let char_len = trimmed.chars().count();
+    if !(2..=7).contains(&char_len) {
+        return false;
+    }
+    let body_count = trimmed
+        .chars()
+        .filter(|&c| !matches!(c, 'ー' | '・' | 'ッ'))
+        .count();
+    if body_count < 2 || !trimmed.chars().all(is_katakana_name_char) {
+        return false;
+    }
+    if stoplist.contains(trimmed) || NON_NAME_HONORIFIC_STEMS.contains(&trimmed) {
+        return false;
+    }
+    if is_likely_katakana_sfx(trimmed) {
+        return false;
+    }
+    let romaji = format_katakana_name_romaji(trimmed);
+    let ascii_letters = romaji.chars().filter(char::is_ascii_alphabetic).count();
+    ascii_letters >= 2 && romaji.chars().all(|c| c.is_ascii_alphabetic() || c == ' ')
+}
+
+/// Извлекает «паспорт героев главы» для авторской манги без обращения к LLM:
+/// карточки знакомства `Имя(возраст)`, самопредставления `ボクは…Имя` и частые обращения с суффиксами (`≥ 2` раз).
+/// Все автозаписи помечаются `auto-lock:chapter-intro` и остаются строго локальными (отсекаются в `cloud_prompts`).
+pub fn extract_chapter_character_profiles(
+    lines: &[String],
+    user_glossary: &[GlossaryEntry],
+) -> (Vec<GlossaryEntry>, Vec<String>) {
+    let stoplist = build_katakana_stoplist();
+    let user_srcs: HashSet<&str> = user_glossary.iter().map(|g| g.src.trim()).collect();
+
+    let mut entries: Vec<GlossaryEntry> = Vec::new();
+    let mut profiles: Vec<String> = Vec::new();
+    let mut seen_src: HashSet<String> = HashSet::new();
+    let mut profiled_src: HashSet<String> = HashSet::new();
+
+    let mut add_entry = |src: &str, age: Option<u8>| {
+        let clean = src.trim_matches('・').trim_start_matches('ー');
+        if !is_valid_auto_name_stem(clean, stoplist) || user_srcs.contains(clean) {
+            return;
+        }
+        let dst = format_katakana_name_romaji(clean);
+        if seen_src.insert(clean.to_string()) && entries.len() < 12 {
+            entries.push(GlossaryEntry {
+                src: clean.to_string(),
+                dst: dst.clone(),
+                note: "auto-lock:chapter-intro".to_string(),
+            });
+        }
+        if let Some(a) = age {
+            if profiled_src.insert(clean.to_string()) && profiles.len() < 8 {
+                profiles.push(format!("{clean}={dst} ({a})"));
+            }
+        } else if !profiled_src.contains(clean) && profiles.len() < 8 {
+            profiled_src.insert(clean.to_string());
+            profiles.push(format!("{clean}={dst}"));
+        }
+    };
+
+    // 1. Карточки знакомства с возрастом (`小村ハナ(14)`, `小村ユキエ(38)`)
+    for line in lines {
+        for caps in age_card_name_regex().captures_iter(line) {
+            let Some(stem) = caps.get(1).map(|m| m.as_str()) else {
+                continue;
+            };
+            let Ok(age) = caps.get(2).map(|m| m.as_str()).unwrap_or("").parse::<u8>() else {
+                continue;
+            };
+            if (6..=95).contains(&age) {
+                add_entry(stem, Some(age));
+            }
+        }
+    }
+
+    // 2. Самопредставления (`ボクは堀田キュウジ`)
+    for line in lines {
+        for caps in self_intro_name_regex().captures_iter(line) {
+            if let Some(stem) = caps.get(1).map(|m| m.as_str()) {
+                add_entry(stem, None);
+            }
+        }
+    }
+
+    // 3. Повторяющиеся обращения с именными суффиксами (`サンスケさん`, `キュウくん` >= 2 раз)
+    let mut hon_counts: HashMap<String, usize> = HashMap::new();
+    for line in lines {
+        for caps in honorific_stem_regex().captures_iter(line) {
+            if let Some(m) = caps.get(1) {
+                let clean = m.as_str().trim_matches('・').trim_start_matches('ー');
+                if is_valid_auto_name_stem(clean, stoplist) && !user_srcs.contains(clean) {
+                    *hon_counts.entry(clean.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    let mut ranked: Vec<(String, usize)> = hon_counts
+        .into_iter()
+        .filter(|(_, c)| *c >= 2)
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for (stem, _) in ranked {
+        if entries.len() >= 12 {
+            break;
+        }
+        if seen_src.insert(stem.clone()) {
+            let dst = format_katakana_name_romaji(&stem);
+            entries.push(GlossaryEntry {
+                src: stem,
+                dst,
+                note: "auto-lock:chapter-intro".to_string(),
+            });
+        }
+    }
+
+    (entries, profiles)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_chapter_character_profiles_locks_cards_intros_and_honorifics_with_stoplist() {
+        let lines = vec![
+            "ボクは堀田キュウジ C学Ⅱ年".to_string(),
+            "小村ハナ(14) 同い年のいとこ".to_string(),
+            "小村ユキエ(38) 叔母".to_string(),
+            "サンスケさん、おはよう".to_string(),
+            "サンスケさんはどこ？".to_string(),
+            "キュウくん、こっち！".to_string(),
+            "キュウくん待って".to_string(),
+            // Anti-examples that must be rejected
+            "お客さん、いらっしゃい".to_string(),
+            "お客さん、こちらへ".to_string(),
+            "おじさんありがとう".to_string(),
+            "おじさんどこ？".to_string(),
+            "エッチ(18)な本".to_string(),
+            "パパさん大好き".to_string(),
+            "パパさんお帰り".to_string(),
+            "ドキドキさん".to_string(),
+            "ドキドキさん".to_string(),
+        ];
+
+        let (entries, profiles) = extract_chapter_character_profiles(&lines, &[]);
+        let map: HashMap<&str, &str> = entries
+            .iter()
+            .map(|e| (e.src.as_str(), e.dst.as_str()))
+            .collect();
+
+        assert_eq!(map.get("ハナ"), Some(&"Hana"));
+        assert_eq!(map.get("ユキエ"), Some(&"Yukie"));
+        assert_eq!(map.get("キュウジ"), Some(&"Kyuji"));
+        assert_eq!(map.get("サンスケ"), Some(&"Sansuke"));
+        assert_eq!(map.get("キュウ"), Some(&"Kyu"));
+        assert!(entries.iter().all(|e| e.note == "auto-lock:chapter-intro"));
+
+        assert!(!map.contains_key("エッチ"));
+        assert!(!map.contains_key("パパ"));
+        assert!(!map.contains_key("ドキドキ"));
+        assert!(!map.contains_key("お客"));
+        assert!(!map.contains_key("おじ"));
+
+        assert!(profiles.iter().any(|p| p == "ハナ=Hana (14)"));
+        assert!(profiles.iter().any(|p| p == "ユキエ=Yukie (38)"));
+        assert!(profiles.iter().any(|p| p == "キュウジ=Kyuji"));
+
+        // User glossary always wins
+        let user = vec![GlossaryEntry {
+            src: "キュウジ".to_string(),
+            dst: "Kyuji-Custom".to_string(),
+            note: String::new(),
+        }];
+        let (entries_u, _) = extract_chapter_character_profiles(&lines, &user);
+        assert!(!entries_u.iter().any(|e| e.src == "キュウジ"));
+    }
 }

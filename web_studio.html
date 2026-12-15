@@ -5860,14 +5860,18 @@
                     <select id="sel-recommended-pull" onchange="onRecommendedPullSelectChange()">
                       <option value="hf.co/mradermacher/gemma-4-31b-it-heretic-ara-i1-GGUF:i1-Q6_K">Gemma 4 31B Heretic ARA (Q6_K, ~25.3 ГБ) — Топ качество JA→EN/RU</option>
                       <option value="hf.co/prithivMLmods/gemma-4-26B-A4B-Heretic-Stable-GGUF:Q8_0">Gemma 4 26B-A4B Heretic Stable (Q8_0, ~26.9 ГБ) — Точный MoE</option>
-                      <option value="hf.co/mradermacher/gemma-4-26B-A4B-it-heretic-ara-i1-GGUF:i1-Q6_K">Gemma 4 26B-A4B Heretic ARA (Q6_K, ~22.6 ГБ) — Золотая середина 18+</option>
+                      <option value="hf.co/HauhauCS/Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced:Q6_K_P">Gemma 4 26B-A4B HauhauCS Balanced (Q6_K_P, ~22.8 ГБ) — Хит, мягкий 18+</option>
+                      <option value="hf.co/mradermacher/gemma-4-26B-A4B-it-heretic-ara-v2-i1-GGUF:i1-Q6_K">Gemma 4 26B-A4B Heretic ARA v2 (Q6_K, ~22.6 ГБ) — 0/100 отказов</option>
+                      <option value="hf.co/mradermacher/gemma-4-26B-A4B-it-heretic-ara-i1-GGUF:i1-Q6_K">Gemma 4 26B-A4B Heretic ARA v1 (Q6_K, ~22.6 ГБ) — Минимум искажений</option>
+                      <option value="hf.co/mradermacher/Qwen4-35B-A3B-ja-clean-Uncensored-Heretic-i1-GGUF:i1-IQ4_XS">Qwen 4 35B-A3B ja-clean Heretic (i1-IQ4_XS, 31.5 ГБ / ~19.5 ГБ в RAM) — 18+ JA</option>
+                      <option value="hf.co/OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF:UD-Q4_K_XL">Qwen 4 35B-A3B Heretic v3 (UD-Q4_K_XL, 36.2 ГБ / ~24.7 ГБ в RAM) — 2 тома</option>
                       <option value="qwen4:35b-a3b">Qwen4-35B-A3B · Ollama · Q4_K_M · ~37 ГБ</option>
                       <option value="hf.co/mradermacher/shisa-v2.1-unphi4-14b-GGUF:Q6_K">Shisa V2.1 14B Phi-4 (Q6_K, ~12.1 ГБ) — Помещается в 16 ГБ VRAM</option>
                     </select>
                   </div>
                   <div class="field-box">
                     <label for="sel-pull-backend">Движок для запуска:</label>
-                    <select id="sel-pull-backend">
+                    <select id="sel-pull-backend" onchange="onRecommendedPullSelectChange()">
                       <option value="llamacpp">llama.cpp (быстрее)</option>
                       <option value="ollama">Ollama (универсальный)</option>
                     </select>
@@ -5877,15 +5881,25 @@
                   <div><b style="color:var(--sakura);">Gemma 4 31B Heretic ARA (Q6_K)</b> · <span style="color:var(--mint); font-weight:600;">JA / KO / ZH → EN / RU</span> · <span style="color:var(--amber);">~25.3 ГБ</span></div>
                   <div style="margin-top:3px; color:var(--text-secondary);">Эталон художественного перевода 2026 года без цензуры.</div>
                 </div>
+                <div id="pull-aux-options-wrap" style="display:flex; flex-direction:column; gap:5px; font-size:12.5px; background:rgba(0,0,0,0.16); border:1px solid var(--border-subtle); border-radius:9px; padding:8px 11px;">
+                  <label id="pull-mmproj-wrap" style="display:flex; align-items:center; gap:7px; cursor:pointer;">
+                    <input type="checkbox" id="chk-pull-mmproj" checked style="accent-color:var(--mint);" />
+                    <span id="lbl-pull-mmproj">Скачать модуль зрения (<code>mmproj</code>) для визуальной вычитки страниц</span>
+                  </label>
+                  <label id="pull-mtp-wrap" style="display:none; align-items:center; gap:7px; cursor:pointer; color:var(--text-secondary);">
+                    <input type="checkbox" id="chk-pull-mtp" style="accent-color:var(--amber);" />
+                    <span id="lbl-pull-mtp">Скачать модуль ускорения <code>MTP</code> (для 100% GPU / ≥24 ГБ VRAM; на 16 ГБ при CPU-оффлоаде MoE не ускоряет)</span>
+                  </label>
+                </div>
                 <details class="adv-disclosure">
                   <summary>
                     <span>Шпаргалка: какую модель выбрать под ваш компьютер</span>
                     <svg class="ui-ico ui-ico-sm adv-chev" viewBox="0 0 24 24" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
                   </summary>
                   <div style="display:flex; flex-direction:column; gap:6px; font-size:12.5px; line-height:1.45;">
-                    <div>• <b style="color:var(--sakura);">Gemma 4 31B Heretic ARA</b> — максимум естественного русского и английского слога (лучше закрыть тяжёлые вкладки браузера для Q6_K).</div>
-                    <div>• <b style="color:#c084fc;">Gemma 4 26B-A4B Heretic</b> — оптимальный баланс скорости и 0–2% отказов 18+, быстрее всего в <code>llama.cpp</code>.</div>
-                    <div>• <b style="color:#38bdf8;">Qwen4-35B-A3B</b> — требуется Ollama 0.40.21 или новее. Загрузка около 37 ГБ. При 16 ГБ видеопамяти часть модели займёт оперативную память.</div>
+                    <div>• <b style="color:var(--sakura);">Gemma 4 31B Heretic ARA</b> — максимум художественного слога (лучше закрыть тяжёлые вкладки браузера для Q6_K).</div>
+                    <div>• <b style="color:#c084fc;">Gemma 4 26B-A4B (HauhauCS Balanced / ARA v2 / Heretic-Stable Q8_0)</b> — оптимальный баланс скорости, зрения <code>mmproj</code> и 0% отказов 18+ в <code>llama.cpp</code>.</div>
+                    <div>• <b style="color:#38bdf8;">Qwen 4 35B-A3B Uncensored (ja-clean / Heretic v3)</b> — запускайте через <code>llama.cpp</code>: ~11.5 ГБ таблицы слов читаются с SSD, поэтому в памяти остаётся всего ~19.5–24.7 ГБ (для официальной сборки в Ollama нужно ≥0.40.21 и ~37 ГБ ОЗУ).</div>
                     <div>• <b style="color:var(--mint);">Shisa V2.1 14B (Q6_K)</b> — целиком помещается в 16 ГБ видеопамяти (4–7 сек/стр.).</div>
                   </div>
                 </details>
@@ -5910,14 +5924,16 @@
 
               <div class="section-box" data-search-tab="tab-models" data-search-keywords="hugging face hf скачать gguf репозиторий url импорт ollama токен">
                 <div class="section-title">Загрузка любой GGUF-модели с Hugging Face</div>
-                <div class="section-desc">Прямая загрузка в программу (поддерживает многотомные GGUF и автоматически экономит видеопамять, не скачивая лишний <code>mmproj</code>).</div>
+                <div class="section-desc">Прямая загрузка в программу с проверкой SHA-256 (поддерживает многотомные GGUF и автоподбор модуля зрения <code>mmproj</code> и ускорителя <code>MTP</code> в один клик).</div>
 
                 <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
                   <span style="font-size:12px; color:var(--text-muted);">Быстрый выбор:</span>
-                  <button type="button" class="romaji-copy-btn" onclick="quickInspectHfRepo('mradermacher/gemma-4-31b-it-heretic-ara-i1-GGUF')">Gemma 4 31B</button>
-                  <button type="button" class="romaji-copy-btn" onclick="quickInspectHfRepo('mradermacher/gemma-4-26B-A4B-it-heretic-ara-i1-GGUF')">Gemma 4 26B ARA</button>
+                  <button type="button" class="romaji-copy-btn" onclick="quickInspectHfRepo('HauhauCS/Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced')">Gemma 4 26B HauhauCS</button>
+                  <button type="button" class="romaji-copy-btn" onclick="quickInspectHfRepo('mradermacher/gemma-4-26B-A4B-it-heretic-ara-v2-i1-GGUF')">Gemma 4 26B ARA v2</button>
                   <button type="button" class="romaji-copy-btn" onclick="quickInspectHfRepo('prithivMLmods/gemma-4-26B-A4B-Heretic-Stable-GGUF')">Gemma 4 26B Q8</button>
-                  <button type="button" class="romaji-copy-btn" onclick="quickInspectHfRepo('unsloth/Qwen4-35B-A3B-GGUF')">Qwen4-35B-A3B</button>
+                  <button type="button" class="romaji-copy-btn" onclick="quickInspectHfRepo('mradermacher/Qwen4-35B-A3B-ja-clean-Uncensored-Heretic-i1-GGUF')">Qwen4 ja-clean 18+</button>
+                  <button type="button" class="romaji-copy-btn" onclick="quickInspectHfRepo('OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF')">Qwen4 Heretic v3</button>
+                  <button type="button" class="romaji-copy-btn" onclick="quickInspectHfRepo('mradermacher/gemma-4-31b-it-heretic-ara-i1-GGUF')">Gemma 4 31B</button>
                   <button type="button" class="romaji-copy-btn" onclick="quickInspectHfRepo('mradermacher/shisa-v2.1-unphi4-14b-GGUF')">Shisa V2.1 14B</button>
                 </div>
 
@@ -5951,6 +5967,14 @@
                     <label id="hf-del-after-wrap" style="display:none; align-items:center; gap:7px; cursor:pointer;">
                       <input type="checkbox" id="chk-hf-del-after-import" checked style="accent-color:var(--sakura);" />
                       <span>Удалить временный GGUF после импорта</span>
+                    </label>
+                    <label id="hf-aux-mmproj-wrap" style="display:none; align-items:center; gap:7px; cursor:pointer;">
+                      <input type="checkbox" id="chk-hf-download-mmproj" checked style="accent-color:var(--mint);" />
+                      <span id="lbl-hf-download-mmproj">Скачать модуль зрения (<code>mmproj</code>)</span>
+                    </label>
+                    <label id="hf-aux-mtp-wrap" style="display:none; align-items:center; gap:7px; cursor:pointer; color:var(--text-secondary);">
+                      <input type="checkbox" id="chk-hf-download-mtp" style="accent-color:var(--amber);" />
+                      <span id="lbl-hf-download-mtp">Скачать ускоритель <code>MTP</code> (для 100% GPU)</span>
                     </label>
                   </div>
                 </div>
@@ -9493,7 +9517,14 @@ Style & Localization Guidelines:
         short_name: "Gemma 4 31B Heretic (Q6_K)",
         langs: "JA / KO / ZH ➔ EN / RU (18+ без цензуры)",
         size_gb: "25.3 ГБ",
-        is_vlm: false,
+        is_vlm: true,
+        is_moe: false,
+        ollama_only: false,
+        hf_repo: "mradermacher/gemma-4-31b-it-heretic-ara-i1-GGUF",
+        mmproj_repo: "mradermacher/gemma-4-31b-it-heretic-ara-GGUF",
+        mmproj_filename: "gemma-4-31b-it-heretic-ara.mmproj-Q8_0.gguf",
+        mtp_repo: "",
+        mtp_filename: "",
         fit_tier: "heavy_ram",
         description: "Эталон художественного перевода конца 2026 года (KL 0.012, 5/100 отказов). Максимально живые диалоги, сленг, игра слов и сохранение характеров 18+. В Q6_K желательно закрыть лишние вкладки браузера."
       },
@@ -9501,32 +9532,119 @@ Style & Localization Guidelines:
         short_name: "Gemma 4 26B-A4B Heretic (Q8_0)",
         langs: "JA / KO / ZH ➔ EN / RU (18+, 0/500 отказов)",
         size_gb: "26.9 ГБ",
-        is_vlm: false,
+        is_vlm: true,
+        is_moe: true,
+        ollama_only: false,
+        hf_repo: "prithivMLmods/gemma-4-26B-A4B-Heretic-Stable-GGUF",
+        mmproj_repo: "prithivMLmods/gemma-4-26B-A4B-Heretic-Stable-GGUF",
+        mmproj_filename: "gemma-4-26B-A4B-Heretic-Stable.mmproj-q8_0.gguf",
+        mtp_repo: "HauhauCS/Gemma4-26B-A4B-QAT-Uncensored-HauhauCS-Balanced-MTP",
+        mtp_filename: "mtp-gemma-4-26B-A4B-it.gguf",
         fit_tier: "heavy_ram",
-        description: "Максимальная 8-битная точность MoE-архитектуры Gemma 4 (3.8B активных на токен, 0/500 отказов). Идеально раскрывается на турбо-движке llama.cpp."
+        description: "Максимальная 8-битная точность MoE-архитектуры Gemma 4 (3.8B активных на токен, 0/500 отказов). Идеально раскрывается на турбо-движке llama.cpp с родным модулем зрения mmproj."
+      },
+      "hf.co/HauhauCS/Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced:Q6_K_P": {
+        short_name: "Gemma 4 26B-A4B HauhauCS (Q6_K_P)",
+        langs: "JA / KO / ZH ➔ EN / RU (18+, 0/465 отказов)",
+        size_gb: "22.8 ГБ",
+        is_vlm: true,
+        is_moe: true,
+        ollama_only: false,
+        hf_repo: "HauhauCS/Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced",
+        mmproj_repo: "HauhauCS/Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced",
+        mmproj_filename: "mmproj-Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced-f16.gguf",
+        mtp_repo: "HauhauCS/Gemma4-26B-A4B-QAT-Uncensored-HauhauCS-Balanced-MTP",
+        mtp_filename: "mtp-gemma-4-26B-A4B-it.gguf",
+        fit_tier: "comfort_ram",
+        description: "Самая популярная мягкая сборка Gemma 4 26B-A4B: сбалансированное снятие цензуры (0/465 отказов) с сохранением интонаций и родным mmproj в llama.cpp."
+      },
+      "hf.co/mradermacher/gemma-4-26B-A4B-it-heretic-ara-v2-i1-GGUF:i1-Q6_K": {
+        short_name: "Gemma 4 26B-A4B ARA v2 (Q6_K)",
+        langs: "JA / KO / ZH ➔ EN / RU (18+, KL 0.080, 0/100 отказов)",
+        size_gb: "22.6 ГБ",
+        is_vlm: true,
+        is_moe: true,
+        ollama_only: false,
+        hf_repo: "mradermacher/gemma-4-26B-A4B-it-heretic-ara-v2-i1-GGUF",
+        mmproj_repo: "mradermacher/gemma-4-26B-A4B-it-heretic-ara-v2-GGUF",
+        mmproj_filename: "gemma-4-26B-A4B-it-heretic-ara-v2.mmproj-Q8_0.gguf",
+        mtp_repo: "HauhauCS/Gemma4-26B-A4B-QAT-Uncensored-HauhauCS-Balanced-MTP",
+        mtp_filename: "mtp-gemma-4-26B-A4B-it.gguf",
+        fit_tier: "comfort_ram",
+        description: "Обновлённая хирургическая сборка ARA v2: ранние языковые слои 0–10 не затронуты, 0/100 отказов и восстановленная башня зрения. Комфортно влезает в память с браузером."
       },
       "hf.co/mradermacher/gemma-4-26B-A4B-it-heretic-ara-i1-GGUF:i1-Q6_K": {
-        short_name: "Gemma 4 26B-A4B Heretic (Q6_K)",
+        short_name: "Gemma 4 26B-A4B ARA v1 (Q6_K)",
         langs: "JA / KO / ZH ➔ EN / RU (18+, KL 0.049, 2/100 отказов)",
         size_gb: "22.6 ГБ",
-        is_vlm: false,
+        is_vlm: true,
+        is_moe: true,
+        ollama_only: false,
+        hf_repo: "mradermacher/gemma-4-26B-A4B-it-heretic-ara-i1-GGUF",
+        mmproj_repo: "mradermacher/gemma-4-26B-A4B-it-heretic-ara-GGUF",
+        mmproj_filename: "gemma-4-26B-A4B-it-heretic-ara.mmproj-Q8_0.gguf",
+        mtp_repo: "HauhauCS/Gemma4-26B-A4B-QAT-Uncensored-HauhauCS-Balanced-MTP",
+        mtp_filename: "mtp-gemma-4-26B-A4B-it.gguf",
         fit_tier: "comfort_ram",
-        description: "Лучший повседневный баланс качества, свободы на 18+ и скорости: по уровню перевода вплотную к 31B, свободно влезает с браузером и ускоряется ~1.7× в llama.cpp."
+        description: "Самое деликатное снятие цензуры ARA v1 (KL 0.049): максимально бережно сохраняет интонации и вежливость оригинала Google, свободно работает с открытым браузером в llama.cpp."
+      },
+      "hf.co/mradermacher/Qwen4-35B-A3B-ja-clean-Uncensored-Heretic-i1-GGUF:i1-IQ4_XS": {
+        short_name: "Qwen4 35B-A3B ja-clean Heretic",
+        langs: "JA / ZH / KO ➔ EN / RU (18+, KL 0.041 JA, 1/208 отказов)",
+        size_gb: "31.5 ГБ (~19.5 ГБ в RAM)",
+        is_vlm: true,
+        is_moe: true,
+        ollama_only: false,
+        hf_repo: "mradermacher/Qwen4-35B-A3B-ja-clean-Uncensored-Heretic-i1-GGUF",
+        mmproj_repo: "mradermacher/Qwen4-35B-A3B-ja-clean-Uncensored-Heretic-GGUF",
+        mmproj_filename: "Qwen4-35B-A3B-ja-clean-Uncensored-Heretic.mmproj-Q8_0.gguf",
+        mtp_repo: "",
+        mtp_filename: "",
+        fit_tier: "comfort_ram",
+        description: "Очищенная под японский язык Qwen 4 MoE (3B активных) с хирургическим Heretic v3 (0 затронутых экспертов, 1/208 отказов). В llama.cpp таблица слов ~11.5 ГБ читается с SSD — в памяти всего ~19.5 ГБ!"
+      },
+      "hf.co/OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF:UD-Q4_K_XL": {
+        short_name: "Qwen4 35B-A3B Heretic v3",
+        langs: "JA / ZH / KO ➔ EN / RU (18+, 2/208 отказов, MTP)",
+        size_gb: "36.2 ГБ (~24.7 ГБ в RAM)",
+        is_vlm: true,
+        is_moe: true,
+        ollama_only: false,
+        hf_repo: "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF",
+        mmproj_repo: "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF",
+        mmproj_filename: "mmproj-Qwen4-35B-A3B-BF16.gguf",
+        mtp_repo: "",
+        mtp_filename: "",
+        fit_tier: "comfort_ram",
+        description: "Оригинальная Unsloth Dynamic сборка Heretic v3 со встроенным обновлением MTP (07.12.2026) и родным mmproj. В llama.cpp второй том (~11.5 ГБ n-gram) читается с SSD и не забивает 32 ГБ ОЗУ."
       },
       "qwen4:35b-a3b": {
-        short_name: "Qwen4-35B-A3B",
-        langs: "Мультиязычный перевод",
+        short_name: "Qwen4-35B-A3B (Ollama)",
+        langs: "Мультиязычный перевод (официальная, с цензурой)",
         size_gb: "37 ГБ",
         is_vlm: true,
         is_moe: true,
+        ollama_only: true,
+        hf_repo: "",
+        mmproj_repo: "",
+        mmproj_filename: "",
+        mtp_repo: "",
+        mtp_filename: "",
         fit_tier: "over_limit",
-        description: "Мультимодальная MoE-модель. Требуется Ollama 0.40.21 или новее. На ПК с 16 ГБ видеопамяти и 32 ГБ ОЗУ возможна нехватка памяти."
+        description: "Официальная сборка в библиотеке Ollama (требуется Ollama 0.40.21+). Для 16 ГБ VRAM + 32 ГБ ОЗУ лучше использовать Uncensored-сборки Qwen 4 выше через llama.cpp."
       },
       "hf.co/mradermacher/gemma-4-31b-it-heretic-ara-i1-GGUF:i1-Q5_K_M": {
         short_name: "Gemma 4 31B Heretic (Q5_K_M)",
         langs: "JA / KO / ZH ➔ EN / RU (18+ без цензуры)",
         size_gb: "21.8 ГБ",
-        is_vlm: false,
+        is_vlm: true,
+        is_moe: false,
+        ollama_only: false,
+        hf_repo: "mradermacher/gemma-4-31b-it-heretic-ara-i1-GGUF",
+        mmproj_repo: "mradermacher/gemma-4-31b-it-heretic-ara-GGUF",
+        mmproj_filename: "gemma-4-31b-it-heretic-ara.mmproj-Q8_0.gguf",
+        mtp_repo: "",
+        mtp_filename: "",
         fit_tier: "comfort_ram",
         description: "Флагманская Gemma 4 31B в imatrix Q5_K_M — сохраняет художественный слог старшей модели и комфортно помещается в память при открытом браузере."
       },
@@ -9535,6 +9653,13 @@ Style & Localization Guidelines:
         langs: "JA ➔ EN / RU (мгновенная, мягкая 18+)",
         size_gb: "12.1 ГБ",
         is_vlm: false,
+        is_moe: false,
+        ollama_only: false,
+        hf_repo: "mradermacher/shisa-v2.1-unphi4-14b-GGUF",
+        mmproj_repo: "",
+        mmproj_filename: "",
+        mtp_repo: "",
+        mtp_filename: "",
         fit_tier: "vram",
         description: "Целиком помещается в 16 ГБ видеопамяти RTX 5070 Ti (4–7 с/стр). Без Heretic-абляции (на экстремальном 18+ возможны редкие отказы), идеальна для быстрых прогонов."
       },
@@ -9543,6 +9668,13 @@ Style & Localization Guidelines:
         langs: "JA / KO / ZH ➔ EN / RU (18+ не проверено)",
         size_gb: "25.1 ГБ",
         is_vlm: false,
+        is_moe: true,
+        ollama_only: false,
+        hf_repo: "Xylolabs/Hy-MT3-30B-A3B-GGUF",
+        mmproj_repo: "",
+        mmproj_filename: "",
+        mtp_repo: "",
+        mtp_filename: "",
         fit_tier: "heavy_ram",
         description: "Новейший MoE-переводчик от Tencent для локализации игр с нативным JSON. Подходит как второе мнение для обычной и умеренной манги."
       },
@@ -9551,6 +9683,13 @@ Style & Localization Guidelines:
         langs: "Vision OCR: JA / KO / ZH / EN (только Ollama)",
         size_gb: "1.9 ГБ",
         is_vlm: true,
+        is_moe: false,
+        ollama_only: true,
+        hf_repo: "",
+        mmproj_repo: "",
+        mmproj_filename: "",
+        mtp_repo: "",
+        mtp_filename: "",
         fit_tier: "vram",
         description: "Компактная модель зрения для снайперского чтения рукописных звуковых эффектов (SFX) и цветных обложек (работает через Ollama)."
       },
@@ -9567,6 +9706,11 @@ Style & Localization Guidelines:
       return "";
     }
 
+    function isRecommendedModelOllamaOnly(meta) {
+      if (!meta) return false;
+      return Boolean(meta.ollama_only) || (!meta.hf_repo && Boolean(meta.is_vlm));
+    }
+
     function onRecommendedPullSelectChange() {
       const sel = document.getElementById("sel-recommended-pull");
       const box = document.getElementById("recommended-model-desc-box");
@@ -9575,22 +9719,42 @@ Style & Localization Guidelines:
       const meta = recommendedModelsCatalog[tag] || FALLBACK_RECOMMENDED_MODELS_META[tag];
       if (!meta) return;
       const backendSel = document.getElementById("sel-pull-backend");
+      const ollamaOnly = isRecommendedModelOllamaOnly(meta);
       if (backendSel) {
         const llamaOpt = Array.from(backendSel.options).find(o => o.value === "llamacpp");
-        if (meta.is_vlm) {
+        if (ollamaOnly) {
           if (llamaOpt) llamaOpt.disabled = true;
           backendSel.value = "ollama";
         } else {
           if (llamaOpt) llamaOpt.disabled = false;
         }
       }
+      const selectedBackend = backendSel ? backendSel.value : (ollamaOnly ? "ollama" : "llamacpp");
+      const hasMmproj = selectedBackend === "llamacpp" && Boolean(meta.mmproj_filename);
+      const hasMtp = selectedBackend === "llamacpp" && Boolean(meta.mtp_filename);
+      const auxWrap = document.getElementById("pull-aux-options-wrap");
+      const mmWrap = document.getElementById("pull-mmproj-wrap");
+      const mtpWrap = document.getElementById("pull-mtp-wrap");
+      const mmLbl = document.getElementById("lbl-pull-mmproj");
+      const mtpLbl = document.getElementById("lbl-pull-mtp");
+      if (auxWrap) auxWrap.style.display = (hasMmproj || hasMtp) ? "flex" : "none";
+      if (mmWrap) mmWrap.style.display = hasMmproj ? "flex" : "none";
+      if (mtpWrap) mtpWrap.style.display = hasMtp ? "flex" : "none";
+      if (mmLbl && hasMmproj) {
+        mmLbl.innerHTML = `Скачать модуль зрения <code>mmproj</code> (<code>${escapeHtml(meta.mmproj_filename)}</code>) — визуальная вычитка страниц`;
+      }
+      if (mtpLbl && hasMtp) {
+        mtpLbl.innerHTML = `Скачать ускоритель <code>MTP</code> (<code>${escapeHtml(meta.mtp_filename)}</code>) — только для 100% GPU (≥24 ГБ VRAM; на 16 ГБ с CPU-оффлоадом MoE замедляет на ~25%)`;
+      }
+      const isQwen4OllamaWarn = selectedBackend === "ollama" && !ollamaOnly && String(tag).toLowerCase().includes("qwen4");
       const fitStr = formatFitTierLabel(meta.fit_tier || "");
       box.innerHTML =
         `<div><b style="color:var(--sakura);">${escapeHtml(meta.short_name || meta.title || tag)}</b> · ` +
         `<span style="color:var(--mint); font-weight:700;">${escapeHtml(meta.langs || "JA/KO/ZH ➔ RU/EN")}</span> · ` +
         `<span style="color:var(--amber);">~${escapeHtml(meta.size_gb || "")}</span>` +
         `${fitStr ? ` · <span style="font-size:11.2px; color:#cbd5e1;">${escapeHtml(fitStr)}</span>` : ""}</div>` +
-        `<div style="margin-top:3px; color:var(--text-secondary);">${escapeHtml(meta.description || "")}</div>`;
+        `<div style="margin-top:3px; color:var(--text-secondary);">${escapeHtml(meta.description || "")}</div>` +
+        `${isQwen4OllamaWarn ? `<div style="margin-top:4px; font-size:12px; color:#fbbf24;">⚠️ В Ollama для Qwen 4 требуется ~37 ГБ ОЗУ и версия ≥0.40.21. Для ПК с 32 ГБ ОЗУ выберите движок <b>llama.cpp</b>.</div>` : ""}`;
     }
 
     function startPullPolling(btnToEnable = null) {
@@ -9676,7 +9840,9 @@ Style & Localization Guidelines:
       const tag = document.getElementById("sel-recommended-pull").value;
       const meta = recommendedModelsCatalog[tag] || FALLBACK_RECOMMENDED_MODELS_META[tag];
       let backend = document.getElementById("sel-pull-backend")?.value || "llamacpp";
-      if (meta && meta.is_vlm) backend = "ollama";
+      if (isRecommendedModelOllamaOnly(meta)) backend = "ollama";
+      const downloadMmproj = backend === "llamacpp" && Boolean(meta?.mmproj_filename) && Boolean(document.getElementById("chk-pull-mmproj")?.checked ?? true);
+      const downloadMtp = backend === "llamacpp" && Boolean(meta?.mtp_filename) && Boolean(document.getElementById("chk-pull-mtp")?.checked);
       const btn = document.getElementById("btn-pull-model");
       if (btn) btn.disabled = true;
       document.getElementById("pull-progress-wrap").style.display = "flex";
@@ -9696,7 +9862,13 @@ Style & Localization Guidelines:
         const startRes = await fetch("/pull_model", {
           method: "POST",
           headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({ model: tag, set_as_default: !isPureOcr, backend })
+          body: JSON.stringify({
+            model: tag,
+            set_as_default: !isPureOcr,
+            backend,
+            download_mmproj: downloadMmproj,
+            download_mtp: downloadMtp
+          })
         });
         if (!startRes.ok) {
           let errMsg = `HTTP ${startRes.status}`;
@@ -9783,12 +9955,34 @@ Style & Localization Guidelines:
       }
     }
 
+    function syncHfAuxOptionsUi() {
+      const val = document.getElementById("sel-hf-target-backend")?.value || "llamacpp";
+      const data = window._lastHfInspectData;
+      const recMm = val !== "ollama" && data && data.recommended_mmproj ? data.recommended_mmproj : null;
+      const recMtp = val !== "ollama" && data && data.recommended_mtp ? data.recommended_mtp : null;
+      const mmWrap = document.getElementById("hf-aux-mmproj-wrap");
+      const mtpWrap = document.getElementById("hf-aux-mtp-wrap");
+      const mmLbl = document.getElementById("lbl-hf-download-mmproj");
+      const mtpLbl = document.getElementById("lbl-hf-download-mtp");
+      if (mmWrap) mmWrap.style.display = recMm ? "flex" : "none";
+      if (mtpWrap) mtpWrap.style.display = recMtp ? "flex" : "none";
+      if (mmLbl && recMm) {
+        const sz = Number(recMm.size_gb) > 0 ? `, ${Number(recMm.size_gb).toFixed(2)} ГБ` : "";
+        mmLbl.innerHTML = `Скачать <code>mmproj</code> (<code>${escapeHtml(recMm.rfilename || "")}</code>${sz}) — зрение для вычитки`;
+      }
+      if (mtpLbl && recMtp) {
+        const sz = Number(recMtp.size_gb) > 0 ? `, ${Number(recMtp.size_gb).toFixed(2)} ГБ` : "";
+        mtpLbl.innerHTML = `Скачать <code>MTP</code> (<code>${escapeHtml(recMtp.rfilename || "")}</code>${sz}) — для 100% GPU (на 16 ГБ при CPU-оффлоаде MoE не ускоряет)`;
+      }
+    }
+
     function onHfTargetBackendChange() {
       const val = document.getElementById("sel-hf-target-backend")?.value || "llamacpp";
       const tagWrap = document.getElementById("hf-ollama-tag-wrap");
       const delWrap = document.getElementById("hf-del-after-wrap");
       if (tagWrap) tagWrap.style.display = val === "ollama" ? "flex" : "none";
       if (delWrap) delWrap.style.display = val === "ollama" ? "flex" : "none";
+      syncHfAuxOptionsUi();
     }
 
     function quickInspectHfRepo(repoSlug) {
@@ -9840,16 +10034,19 @@ Style & Localization Guidelines:
           return;
         }
         window._lastHfInspectData = data;
+        syncHfAuxOptionsUi();
         const groups = Array.isArray(data.gguf_groups) ? data.gguf_groups : [];
-        const auxMm = Array.isArray(data.auxiliary_mmproj) ? data.auxiliary_mmproj.length : 0;
+        const recMm = data.recommended_mmproj || null;
         const prof = data.recommended_profile || {};
         if (stBox) {
           stBox.style.background = "rgba(52,211,153,0.1)";
           stBox.style.color = "var(--mint)";
+          const mmBadge = recMm
+            ? ` · <span style="color:#a7f3d0;">👁 Найден модуль зрения <code>${escapeHtml(recMm.rfilename || "mmproj")}</code> (отмечен к загрузке)</span>`
+            : "";
           stBox.innerHTML =
             `✅ Репозиторий <b>${escapeHtml(data.repo || repoOrUrl)}</b> · Семейство: <b>${escapeHtml(data.family || "generic")}</b>` +
-            ` · Найдено сборок GGUF: <b>${groups.length}</b>` +
-            `${auxMm > 0 ? ` · <span style="color:#cbd5e1;">Скрыто ${auxMm} файл(ов) mmproj (экономит ~2 ГБ VRAM, в проекте используется отдельный OCR)</span>` : ""}`;
+            ` · Найдено сборок GGUF: <b>${groups.length}</b>${mmBadge}`;
         }
         const mfHtml = data.modelfile_preview
           ? `<details class="settings-accordion" style="margin-bottom:4px;">` +
@@ -9914,6 +10111,10 @@ Style & Localization Guidelines:
       const delAfter = Boolean(document.getElementById("chk-hf-del-after-import")?.checked);
       const numCtx = parseInt(document.getElementById("sel-local-num-ctx")?.value || "4096", 10) || 4096;
       const tokOverride = (document.getElementById("inp-hf-token")?.value || "").trim();
+      const recMm = backend !== "ollama" ? (inspectData.recommended_mmproj || null) : null;
+      const recMtp = backend !== "ollama" ? (inspectData.recommended_mtp || null) : null;
+      const dlMmproj = Boolean(recMm) && Boolean(document.getElementById("chk-hf-download-mmproj")?.checked);
+      const dlMtp = Boolean(recMtp) && Boolean(document.getElementById("chk-hf-download-mtp")?.checked);
 
       const progressWrap = document.getElementById("pull-progress-wrap");
       if (progressWrap) {
@@ -9936,6 +10137,10 @@ Style & Localization Guidelines:
           set_as_default: setDef,
           set_as_fallback: setFb,
           num_ctx: numCtx,
+          download_mmproj: dlMmproj,
+          ...(dlMmproj && recMm ? { mmproj_repo: recMm.repo || inspectData.repo, mmproj_file: recMm.rfilename } : {}),
+          download_mtp: dlMtp,
+          ...(dlMtp && recMtp ? { mtp_repo: recMtp.repo || inspectData.repo, mtp_file: recMtp.rfilename } : {}),
           ...(tokOverride ? { hf_token: tokOverride } : {})
         })
       });
@@ -9969,8 +10174,12 @@ Style & Localization Guidelines:
       } else if (st.running) {
         box.style.background = "rgba(52, 211, 153, 0.12)";
         box.style.borderColor = "rgba(52, 211, 153, 0.35)";
+        const extraFlags = [
+          st.projector_active ? "👁 mmproj" : "",
+          st.mtp_active ? "⚡ MTP" : ""
+        ].filter(Boolean).join(", ");
         txtEl.innerHTML =
-          `⚡ <b>llama-server активен</b> (порт ${Number(st.port) || 0}, ctx=${Number(st.num_ctx) || 4096}, MoE CPU=${Number(st.n_cpu_moe) || 0}): ` +
+          `⚡ <b>llama-server активен</b> (порт ${Number(st.port) || 0}, ctx=${Number(st.num_ctx) || 4096}, MoE CPU=${Number(st.n_cpu_moe) || 0}${extraFlags ? `, ${extraFlags}` : ""}): ` +
           `<span style="color:var(--mint);">${escapeHtml(st.active_model || "")}</span>`;
         if (instBtn) instBtn.style.display = "none";
         if (unloadBtn) unloadBtn.style.display = "inline-flex";
@@ -10382,6 +10591,12 @@ Style & Localization Guidelines:
               size_gb: rm.size_gb || "",
               is_vlm: Boolean(rm.is_vlm),
               is_moe: Boolean(rm.is_moe),
+              ollama_only: Boolean(rm.ollama_only),
+              hf_repo: rm.hf_repo || "",
+              mmproj_repo: rm.mmproj_repo || "",
+              mmproj_filename: rm.mmproj_filename || "",
+              mtp_repo: rm.mtp_repo || "",
+              mtp_filename: rm.mtp_filename || "",
               fit_tier: rm.fit_tier || "",
               description: rm.description || ""
             };

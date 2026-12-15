@@ -504,3 +504,153 @@ async fn resume_then_prefetch_keeps_both_sides_of_local_dialogue_private() {
     drop(state);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn chapter_passport_school_ciphers_and_qa_hints_work_end_to_end_without_cloud_leak() {
+    use miko_core::TextBlock;
+    use miko_server::folder_job::*;
+    let seen_cloud = Calls::default();
+    let seen_local = Calls::default();
+    let cloud_log = seen_cloud.clone();
+    let cloud_router = Router::new().fallback(move |uri: Uri, _h: HeaderMap, body: Bytes| {
+        let log = cloud_log.clone();
+        async move {
+            log.lock().unwrap().push((uri.path().into(), String::new(), body.clone()));
+            let payload = json!({
+                "0": "So you're Yukie-chan's nephew, huh?",
+                "1": "Yes, she's my maternal aunt who'll be looking after me.",
+                "2": "I'm Kyuji Hotta, a 2nd-year high schooler.",
+                "3": "Hana Komura (14), a cousin the same age.",
+                "4": "Thank you, Sansuke-san.",
+                "5": "Sansuke-san is so kind."
+            })
+            .to_string();
+            Json(json!({"choices":[{"message":{"content":payload}}]})).into_response()
+        }
+    });
+    let cloud_sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cloud = format!("http://{}", cloud_sock.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(cloud_sock, cloud_router).await.unwrap() });
+
+    let local_log = seen_local.clone();
+    let local_router = Router::new().fallback(move |uri: Uri, _h: HeaderMap, body: Bytes| {
+        let log = local_log.clone();
+        async move {
+            if uri.path().ends_with("/api/tags") {
+                return Json(json!({"models":[{"name":"local-test"}]})).into_response();
+            }
+            log.lock().unwrap().push((uri.path().into(), String::new(), body.clone()));
+            Json(json!({"message":{"content":"{\"0\":\"Local explicit line.\"}"}})).into_response()
+        }
+    });
+    let local_sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = format!("http://{}", local_sock.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(local_sock, local_router).await.unwrap() });
+
+    let root = temp_root();
+    let src = root.join("source");
+    let out = root.join("source_EN");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir(&out).unwrap();
+    let mut state = AppState::init_in_memory(root.clone()).unwrap();
+    Arc::get_mut(&mut state).unwrap().translator = Arc::new(RustTranslator::with_base_dir(
+        Some(local),
+        Some(root.clone()),
+    ));
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.unsloth_url = cloud;
+        cfg.local_fallback_model_multilang = "ollama::local-test".into();
+        cfg.batch_pages = 4;
+        cfg.chapter_prepass = true;
+        cfg.name_lock = true;
+        cfg.preflight_nsfw_split = true;
+        cfg.adult_canon_en = true;
+    }
+    let block = |id, text: &str| TextBlock {
+        id,
+        original_text: text.into(),
+        bbox: [8, 8, 142, 142],
+        ..Default::default()
+    };
+    let pages = [
+        vec![
+            block(1, "あんちゃんはユキエちゃんの甥っ子なんだってな"),
+            block(2, "はい、これからお世話になる母方の叔母なんです"),
+            block(3, "ボクは堀田キュウジ C学Ⅱ年"),
+            block(4, "小村ハナ(14) 同い年のいとこ"),
+        ],
+        vec![
+            block(1, "サンスケさんありがとう"),
+            block(2, "サンスケさんは優しいな"),
+            block(3, "ちんちん PRIVATE_NSFW_PASSPORT"),
+        ],
+    ];
+    let mut manifest = json!({"pages":{}});
+    for (i, blocks) in pages.iter().enumerate() {
+        let name = format!("{i}.png");
+        image::RgbImage::from_pixel(160, 160, image::Rgb([255, 255, 255]))
+            .save(src.join(&name))
+            .unwrap();
+        manifest["pages"][&name] = json!({"blocks":blocks});
+    }
+    fs::write(manifest_path(&out), serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let opts = BatchFolderOptions {
+        ocr: Default::default(),
+        images: collect_folder_images(&src),
+        source_dir: src,
+        output_dir: out.clone(),
+        target_lang: "en".into(),
+        model_override: None,
+        detect_free_text: false,
+        text_filter_mode: "dialogue_only".into(),
+        skip_existing: true,
+        force_retranslate: false,
+        uppercase: false,
+        min_font_size: 12,
+        max_font_size: 28,
+        mock_text: None,
+    };
+    let result = process_chapter_folder_sync(state.clone(), opts)
+        .await
+        .unwrap();
+    assert_eq!(result.status, "completed");
+
+    let captured = |log: &Calls| {
+        log.lock()
+            .unwrap()
+            .iter()
+            .map(|(_, _, b)| String::from_utf8(b.to_vec()).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let cloud_bodies = captured(&seen_cloud);
+    let local_bodies = captured(&seen_local);
+    assert!(!cloud_bodies.is_empty(), "neutral lines should reach cloud");
+    assert!(!local_bodies.is_empty(), "nsfw line should reach local");
+
+    // Cloud gets Q&A continuity hint and school-cipher canon on neutral lines,
+    // NEVER gets auto-lock chapter passport or private NSFW lines.
+    assert!(cloud_bodies
+        .iter()
+        .any(|b| b.contains("DIALOGUE CONTINUITY HINTS:") && b.contains("C学 / C校 / JC (中学)")));
+    assert!(cloud_bodies.iter().all(|b| !b.contains("PRIVATE_NSFW_PASSPORT")
+        && !b.contains("auto-lock:chapter-intro")
+        && !b.contains("Characters:")));
+
+    // Local model receives the full chapter passport with age cards and locked names.
+    assert!(local_bodies
+        .iter()
+        .any(|b| b.contains("PRIVATE_NSFW_PASSPORT")
+            && b.contains("Characters:")
+            && b.contains("ハナ=Hana (14)")));
+
+    // QA auto-fix rewrote erroneous "high schooler" to "middle schooler" for C学Ⅱ年!
+    let saved_manifest = load_manifest(&out);
+    assert_eq!(
+        saved_manifest["pages"]["0.png"]["blocks"][2]["translated_text"],
+        "I'm Kyuji Hotta, a 2nd-year middle schooler."
+    );
+
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}

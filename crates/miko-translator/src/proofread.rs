@@ -5,7 +5,21 @@ use crate::{
     RustTranslator, TranslateBatchRequest, TranslatorError,
 };
 use miko_core::TextBlock;
+use regex::Regex;
 use serde_json::{json, Value};
+use std::sync::OnceLock;
+
+fn suspicious_ocr_cipher_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?:^|[^A-Za-z])(?:[CcKkDdSsＣｃＫｋＤｄＳｓ][学校中生高]|[CcKkDdSsＣｃＫｋＤｄＳｓ][1-4１-４Ⅰ-ⅥI]{1,3}年|[IⅠ-Ⅵ]{2,}年)")
+            .expect("valid suspicious OCR cipher regex")
+    })
+}
+
+fn has_suspicious_ocr_cipher_or_numeral(src: &str) -> bool {
+    suspicious_ocr_cipher_regex().is_match(src)
+}
 
 fn strip_think_blocks(raw: &str) -> String {
     let mut rest = raw;
@@ -190,6 +204,7 @@ impl RustTranslator {
         let mut turns = Vec::new();
         let mut items = Vec::new();
         let mut keys = Vec::new();
+        let mut verify_on_image_keys = Vec::new();
         for (i, b) in blocks.iter().enumerate() {
             if b.is_deleted
                 || b.original_text.trim().is_empty()
@@ -201,6 +216,9 @@ impl RustTranslator {
             let edit = editable.get(i) == Some(&true);
             if edit {
                 keys.push(key.clone());
+                if has_suspicious_ocr_cipher_or_numeral(&b.original_text) {
+                    verify_on_image_keys.push(key.clone());
+                }
             }
             turns.push(json!({"id":key, "source":b.original_text, "draft":b.translated_text, "editable":edit}));
             items.push((key, b.original_text.clone(), None));
@@ -226,7 +244,9 @@ impl RustTranslator {
             lost negations, wrong speakers, confused 2nd- vs 3rd-person pronouns (`you` vs `he/she`), \
             self-introductions mistaken for direct address, short kana words mistaken for proper names, \
             flattened politeness or sarcastic register contrasts, invented or inaccurate slang, \
-            inconsistent names or pronouns, and unnatural dialogue. Preserve politeness, register, \
+            inconsistent names or pronouns, and unnatural dialogue. Cross-check school years against stated ages \
+            and 同い年 (same age) on the page (ages 12-15 = middle school, 15-18 = high school; C学/JC = middle school, \
+            K校/JK = high school, D学/JD = college). Preserve politeness, register, \
             intensity, punctuation, and intentional ambiguity without summarizing or cutting nuance. Do not merge lines or \
             add details. Skip correct lines and all read-only lines. Return {} if no changes are needed.");
         if jpeg.is_some() {
@@ -235,10 +255,16 @@ impl RustTranslator {
                 (for example, if the bubble clearly prints `C学Ⅱ年` while OCR says `CIII年`, fix the translation to match the printed text). \
                 Do not translate extra lettering outside the listed turns.");
         }
-        let user = format!(
+        let mut user = format!(
             "Review these turns. Return changed IDs only as a JSON object.\n{}",
             Value::Array(turns)
         );
+        if jpeg.is_some() && !verify_on_image_keys.is_empty() {
+            user.push_str(&format!(
+                "\nVerify printed numerals/school characters on the image for turns: [{}]",
+                verify_on_image_keys.join(", ")
+            ));
+        }
         let (provider, model) = strip_model_prefix(&req.model);
         let raw = match provider {
             Some("llamacpp") => {
@@ -352,5 +378,58 @@ mod tests {
         assert!(apply_edits(&req, &mut p5, &keys, r#"{"foo":"bar"}"#).is_err());
         assert!(apply_edits(&req, &mut p5, &keys, r#"{"99":"Oops"}"#).is_err());
         assert_eq!(p5[1].translated_text, "Chika!");
+    }
+
+    #[test]
+    fn suspicious_ocr_cipher_and_school_qa_linter_work_as_expected() {
+        assert!(has_suspicious_ocr_cipher_or_numeral("ボクは堀田キュウジ C学Ⅱ年"));
+        assert!(has_suspicious_ocr_cipher_or_numeral("ボクは堀田キュウジ CIII年"));
+        assert!(has_suspicious_ocr_cipher_or_numeral("K校3年"));
+        assert!(!has_suspicious_ocr_cipher_or_numeral("C棟"));
+        assert!(!has_suspicious_ocr_cipher_or_numeral("B2F"));
+        assert!(!has_suspicious_ocr_cipher_or_numeral("CLASS II"));
+
+        let canon = builtin_canon_en();
+        assert!(!crate::is_explicit_nsfw_line(canon, "ボクは堀田キュウジ C学Ⅱ年"));
+        let hits = crate::match_canon(
+            canon,
+            &[
+                "ボクは堀田キュウジ C学Ⅱ年".to_string(),
+                "CIII年".to_string(),
+                "K校3年".to_string(),
+                "D学1年".to_string(),
+                "S学5年".to_string(),
+            ],
+        );
+        let ids: Vec<&str> = hits.iter().map(|e| e.id.as_str()).collect();
+        assert!(ids.contains(&"school_cipher_chuugaku"));
+        assert!(ids.contains(&"school_cipher_koukou"));
+        assert!(ids.contains(&"school_cipher_daigaku"));
+        assert!(ids.contains(&"school_cipher_shougaku"));
+
+        let anti_hits = crate::match_canon(
+            canon,
+            &["C棟".to_string(), "B2F".to_string(), "CLASS II".to_string()],
+        );
+        assert!(anti_hits.is_empty());
+
+        let qa = lint_pair(
+            "ボクは堀田キュウジ C学2年",
+            "I'm Kyuji Hotta, a 2nd-year high schooler.",
+            &[],
+            canon,
+        );
+        assert_eq!(qa.text, "I'm Kyuji Hotta, a 2nd-year middle schooler.");
+        assert!(!qa.needs_retry);
+
+        // Guard: when 高校 explicitly appears alongside C学, do not rewrite high school
+        let mixed = lint_pair(
+            "C学から高校へ進学した",
+            "Advanced from middle school to high school.",
+            &[],
+            canon,
+        );
+        assert_eq!(mixed.text, "Advanced from middle school to high school.");
+        assert!(!mixed.needs_retry);
     }
 }

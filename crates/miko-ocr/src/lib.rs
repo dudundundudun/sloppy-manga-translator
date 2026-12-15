@@ -16,8 +16,8 @@ pub use detectors::{
 pub use filter::{
     classify_filter_reason, is_dialogue_whitelist, is_drawn_sfx_text, is_drawn_sfx_with_shape,
     is_hallucinated_ocr_text, is_likely_sfx_text, is_punct_only, is_pure_sigh_text,
-    is_screentone_dialogue_text, sanitize_nar_stutter, should_skip_sfx_block, FilterReason,
-    OcrBackendInfo,
+    is_screentone_dialogue_text, normalize_school_roman_numerals, sanitize_nar_stutter,
+    should_skip_sfx_block, FilterReason, OcrBackendInfo,
 };
 pub use nar::{NarError, NarRecognizer, NarVocabulary};
 pub use pipeline::{

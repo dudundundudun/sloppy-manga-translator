@@ -1,5 +1,5 @@
 {
-  "version": "2026.11.28-1",
+  "version": "2026.12.15-1",
   "entries": [
     {
       "id": "grammar_igai",
@@ -972,6 +972,70 @@
       "auto_fix": [],
       "note": "",
       "priority": 45
+    },
+    {
+      "id": "school_cipher_chuugaku",
+      "category": "grammar",
+      "jp": [],
+      "expand_kana": false,
+      "jp_regex": "(?:^|[^A-Za-z])(?:[CcＣｃ](?:学(?:生|校)?|校|中)|[JjＪｊ][CcＣｃ]|[CcＣｃ][1-3１-３ⅠⅡⅢI]{1,3}年)",
+      "en": "middle school / junior high (age 12-15)",
+      "en_alts": ["middle schooler", "junior high school", "junior high"],
+      "forbid_en": [
+        "(?i)\\bhigh\\s*schooler\\b",
+        "(?i)\\bhigh\\s*school\\b",
+        "(?i)\\bcollege\\b",
+        "(?i)\\buniversity\\b"
+      ],
+      "required_en_any": [],
+      "auto_fix": [
+        { "from": "(?i)\\bhigh\\s*schooler\\b", "to": "middle schooler" },
+        { "from": "(?i)\\bhigh\\s*school\\b", "to": "middle school" }
+      ],
+      "note": "Japanese adult manga censors 中学 (Chuugaku, middle school, ages 12-15) as C学/C校/JC (or OCR-merged CII年/CIII年). Never age up to high school or college unless 高校/K校/大学 explicitly appears.",
+      "priority": 97
+    },
+    {
+      "id": "school_cipher_koukou",
+      "category": "grammar",
+      "jp": [],
+      "expand_kana": false,
+      "jp_regex": "(?:^|[^A-Za-z])(?:[KkＫｋ](?:校|高|生)|[JjＪｊ][KkＫｋ])",
+      "en": "high school (age 15-18)",
+      "en_alts": ["high schooler"],
+      "forbid_en": [],
+      "required_en_any": [],
+      "auto_fix": [],
+      "note": "K校/K高/JK is Japanese shorthand/censorship for 高校 (Koukou, high school, ages 15-18).",
+      "priority": 95
+    },
+    {
+      "id": "school_cipher_daigaku",
+      "category": "grammar",
+      "jp": [],
+      "expand_kana": false,
+      "jp_regex": "(?:^|[^A-Za-z])(?:[DdＤｄ](?:学(?:生)?|校)|[JjＪｊ][DdＤｄ])",
+      "en": "college / university (age 18+)",
+      "en_alts": ["college student", "university student"],
+      "forbid_en": [],
+      "required_en_any": [],
+      "auto_fix": [],
+      "note": "D学/JD is Japanese shorthand/censorship for 大学 (Daigaku, college/university).",
+      "priority": 95
+    },
+    {
+      "id": "school_cipher_shougaku",
+      "category": "grammar",
+      "jp": [],
+      "expand_kana": false,
+      "jp_regex": "(?:^|[^A-Za-z])(?:[SsＳｓ](?:学(?:生|校)?|校)|[JjＪｊ][SsＳｓ])",
+      "en": "elementary school",
+      "en_alts": ["grade school"],
+      "forbid_en": [],
+      "required_en_any": [],
+      "auto_fix": [],
+      "note": "S学/JS is Japanese shorthand/censorship for 小学 (Shougaku, elementary school).",
+      "priority": 95
     },
     {
       "id": "grammar_dake_shika",

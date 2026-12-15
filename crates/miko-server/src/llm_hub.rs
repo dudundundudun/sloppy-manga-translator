@@ -3,10 +3,11 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use miko_translator::{
-    assess_hardware_fit, build_ollama_modelfile, extract_gguf_quant, find_recommended_model,
-    infer_model_family, inference_profile_for_model, is_auxiliary_mmproj, is_auxiliary_mtp,
-    parse_hf_repo_input, parse_split_gguf_part, recommended_n_cpu_moe, suggest_ollama_tag_for_hf,
-    validate_hf_gguf_filename, validate_ollama_tag, ModelFamily,
+    assess_hardware_fit_for_model, build_ollama_modelfile, extract_gguf_quant,
+    find_recommended_model, infer_model_family, inference_profile_for_model, is_auxiliary_mmproj,
+    is_auxiliary_mtp, is_auxiliary_non_model, parse_hf_repo_input, parse_split_gguf_part,
+    recommended_n_cpu_moe, suggest_ollama_tag_for_hf, validate_hf_gguf_filename,
+    validate_ollama_tag, ModelFamily,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -76,6 +77,25 @@ pub struct HfDownloadPayload {
     pub set_as_fallback: Option<bool>,
     pub num_ctx: Option<u32>,
     pub hf_token: Option<String>,
+    #[serde(default)]
+    pub download_mmproj: Option<bool>,
+    #[serde(default)]
+    pub download_mtp: Option<bool>,
+    #[serde(default)]
+    pub mmproj_repo: Option<String>,
+    #[serde(default)]
+    pub mmproj_file: Option<String>,
+    #[serde(default)]
+    pub mtp_repo: Option<String>,
+    #[serde(default)]
+    pub mtp_file: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct AuxiliaryDownloadSpec {
+    repo: String,
+    rfilename: String,
+    label: &'static str,
 }
 
 #[derive(Debug, Deserialize)]
@@ -241,6 +261,7 @@ fn group_hf_siblings(
 
         if is_auxiliary_mmproj(leaf) {
             aux_mmproj.push(json!({
+                "repo": repo,
                 "rfilename": s.rfilename,
                 "size_gb": gb,
             }));
@@ -248,9 +269,13 @@ fn group_hf_siblings(
         }
         if is_auxiliary_mtp(leaf) {
             aux_mtp.push(json!({
+                "repo": repo,
                 "rfilename": s.rfilename,
                 "size_gb": gb,
             }));
+            continue;
+        }
+        if is_auxiliary_non_model(leaf) {
             continue;
         }
 
@@ -302,10 +327,10 @@ fn group_hf_siblings(
         let files: Vec<String> = acc.parts.iter().map(|(_, m)| m.rfilename.clone()).collect();
         let sha256s: Vec<Option<String>> = acc.parts.iter().map(|(_, m)| m.sha256.clone()).collect();
         let first_file = files.first().cloned().unwrap_or_default();
-        let fit = assess_hardware_fit(total_size_bytes, &acc.quant);
-        let prof = inference_profile_for_model(&format!("{repo}/{first_file}"), None);
-        let n_cpu_moe =
-            recommended_n_cpu_moe(&format!("{repo}/{first_file}"), total_size_bytes, 0);
+        let model_hint = format!("{repo}/{first_file}");
+        let fit = assess_hardware_fit_for_model(&model_hint, total_size_bytes, &acc.quant, true);
+        let prof = inference_profile_for_model(&model_hint, None);
+        let n_cpu_moe = recommended_n_cpu_moe(&model_hint, total_size_bytes, 0);
         let tag = suggest_ollama_tag_for_hf(repo, &first_file, &acc.quant);
         out.push(HfInspectFileGroup {
             id: first_file,
@@ -345,6 +370,55 @@ fn group_hf_siblings(
     (out, aux_mmproj, aux_mtp)
 }
 
+fn companion_static_gguf_repo(repo: &str) -> Option<String> {
+    let trimmed = repo.trim();
+    if trimmed.len() > 8 && trimmed[trimmed.len() - 8..].eq_ignore_ascii_case("-i1-gguf") {
+        let prefix = &trimmed[..trimmed.len() - 8];
+        return Some(format!("{prefix}-GGUF"));
+    }
+    None
+}
+
+fn pick_recommended_mmproj(items: &[Value]) -> Option<Value> {
+    items
+        .iter()
+        .max_by_key(|item| {
+            let name = item
+                .get("rfilename")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let q = if name.contains("q8_0") {
+                3u8
+            } else if name.contains("bf16") {
+                2
+            } else if name.contains("f16") {
+                1
+            } else {
+                0
+            };
+            (q, std::cmp::Reverse(name))
+        })
+        .cloned()
+}
+
+fn pick_recommended_mtp(repo: &str, aux_mtp: &[Value]) -> Option<Value> {
+    if let Some(first) = aux_mtp.first() {
+        return Some(first.clone());
+    }
+    let norm = repo.to_ascii_lowercase().replace('_', "-");
+    if norm.contains("26b-a4b")
+        && (norm.contains("gemma-4") || norm.contains("gemma4") || norm.contains("g4-"))
+    {
+        return Some(json!({
+            "repo": "HauhauCS/Gemma4-26B-A4B-QAT-Uncensored-HauhauCS-Balanced-MTP",
+            "rfilename": "mtp-gemma-4-26B-A4B-it.gguf",
+            "size_gb": 0.24,
+        }));
+    }
+    None
+}
+
 pub async fn post_hf_inspect(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<HfInspectPayload>,
@@ -373,7 +447,18 @@ pub async fn post_hf_inspect(
             .into_response();
     }
 
-    let (groups, aux_mmproj, aux_mtp) = group_hf_siblings(&repo, &siblings, hint.as_deref());
+    let (groups, mut aux_mmproj, aux_mtp) = group_hf_siblings(&repo, &siblings, hint.as_deref());
+    if aux_mmproj.is_empty() {
+        if let Some(companion) = companion_static_gguf_repo(&repo) {
+            if let Ok(comp_sibs) = fetch_hf_repo_siblings(&client, &companion, tok.as_deref()).await
+            {
+                let (_, comp_mm, _) = group_hf_siblings(&companion, &comp_sibs, None);
+                aux_mmproj.extend(comp_mm);
+            }
+        }
+    }
+    let recommended_mmproj = pick_recommended_mmproj(&aux_mmproj);
+    let recommended_mtp = pick_recommended_mtp(&repo, &aux_mtp);
     let local_num_ctx = state
         .config
         .read()
@@ -398,6 +483,8 @@ pub async fn post_hf_inspect(
         "gguf_groups": groups,
         "auxiliary_mmproj": aux_mmproj,
         "auxiliary_mtp": aux_mtp,
+        "recommended_mmproj": recommended_mmproj,
+        "recommended_mtp": recommended_mtp,
     }))
     .into_response()
 }
@@ -1058,6 +1145,58 @@ pub async fn post_hf_download(
     let set_fb = payload.set_as_fallback.unwrap_or(false);
     let del_after = payload.delete_gguf_after_ollama_import.unwrap_or(true);
     let num_ctx_ov = payload.num_ctx;
+    let mut aux_specs = Vec::new();
+    if backend != "ollama" {
+        if payload.download_mmproj.unwrap_or(false) {
+            if let Some(mm_file) = payload
+                .mmproj_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let mm_repo = payload
+                    .mmproj_repo
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&repo);
+                if let (Ok((clean_mm_repo, _)), Ok(clean_mm_file)) =
+                    (parse_hf_repo_input(mm_repo), validate_hf_gguf_filename(mm_file))
+                {
+                    aux_specs.push(AuxiliaryDownloadSpec {
+                        repo: clean_mm_repo,
+                        rfilename: clean_mm_file,
+                        label: "mmproj",
+                    });
+                }
+            }
+        }
+        if payload.download_mtp.unwrap_or(false) {
+            if let Some(mtp_file) = payload
+                .mtp_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let mtp_repo = payload
+                    .mtp_repo
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&repo);
+                if let (Ok((clean_mtp_repo, _)), Ok(clean_mtp_file)) = (
+                    parse_hf_repo_input(mtp_repo),
+                    validate_hf_gguf_filename(mtp_file),
+                ) {
+                    aux_specs.push(AuxiliaryDownloadSpec {
+                        repo: clean_mtp_repo,
+                        rfilename: clean_mtp_file,
+                        label: "mtp",
+                    });
+                }
+            }
+        }
+    }
     let repo_resp = repo.clone();
     let backend_resp = backend.clone();
 
@@ -1074,15 +1213,21 @@ pub async fn post_hf_download(
             set_fb,
             num_ctx_ov,
             hf_token.as_deref(),
+            &aux_specs,
         )
         .await;
         match res {
-            Ok(final_id) => {
+            Ok((final_id, aux_note)) => {
                 if let Ok(mut st) = bg_state.ollama_pull_state.write() {
                     st.status = "completed".to_string();
                     st.model = final_id.clone();
                     st.progress_pct = 100;
-                    st.message = format!("Модель {final_id} готова к работе!");
+                    st.message = match aux_note {
+                        Some(note) if !note.is_empty() => {
+                            format!("Модель {final_id} готова к работе! ({note})")
+                        }
+                        _ => format!("Модель {final_id} готова к работе!"),
+                    };
                     st.error = None;
                 }
             }
@@ -1113,6 +1258,181 @@ pub async fn post_hf_download(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn download_single_auxiliary_gguf(
+    state: &Arc<AppState>,
+    api_client: &reqwest::Client,
+    dl_client: &reqwest::Client,
+    spec: &AuxiliaryDownloadSpec,
+    target_dir: &Path,
+    hf_token: Option<&str>,
+    target_backend: &str,
+) -> Result<String, String> {
+    let valid_rf = validate_hf_gguf_filename(&spec.rfilename)?;
+    let leaf = Path::new(&valid_rf)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .ok_or_else(|| format!("Некорректное имя файла: '{valid_rf}'"))?;
+
+    let siblings = fetch_hf_repo_siblings(api_client, &spec.repo, hf_token).await?;
+    let meta = siblings
+        .iter()
+        .find(|s| s.rfilename.eq_ignore_ascii_case(&valid_rf))
+        .ok_or_else(|| format!("Файл '{valid_rf}' не найден в репозитории '{}'", spec.repo))?;
+    let exp_sha = meta.sha256.as_deref();
+    let exp_sz = meta.size_bytes;
+
+    fs::create_dir_all(target_dir).map_err(|e| e.to_string())?;
+    let final_path = target_dir.join(leaf);
+    if final_path.is_file()
+        && (exp_sz > 0 || exp_sha.is_some())
+        && validate_gguf(&final_path, exp_sz).is_ok()
+    {
+        let cached_ok = if let Some(sha) = exp_sha {
+            let fp = final_path.clone();
+            tokio::task::spawn_blocking(move || bootstrap::compute_file_sha256(&fp))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(sha))
+        } else {
+            true
+        };
+        if cached_ok {
+            return Ok(leaf.to_string());
+        }
+    }
+
+    let partials = state
+        .base_dir
+        .join("models/.partial")
+        .join(sanitize_repo_subdir(&spec.repo));
+    fs::create_dir_all(&partials).map_err(|e| e.to_string())?;
+    let part_path = partials.join(format!("{leaf}.part"));
+    let mut existing_len = part_path.metadata().map(|m| m.len()).unwrap_or(0);
+    if exp_sz > 0 && existing_len > exp_sz {
+        let _ = fs::remove_file(&part_path);
+        existing_len = 0;
+    }
+    updates::check_space(&partials, exp_sz.saturating_sub(existing_len))?;
+
+    let encoded_path = valid_rf
+        .split('/')
+        .map(urlencoding_segment)
+        .collect::<Vec<_>>()
+        .join("/");
+    let dl_url = format!(
+        "https://huggingface.co/{}/resolve/main/{encoded_path}",
+        spec.repo
+    );
+    let mut req = dl_client
+        .get(&dl_url)
+        .header("User-Agent", "MikoMangaStudio-Rust/7.0");
+    if let Some(tok) = hf_token.filter(|s| !s.trim().is_empty()) {
+        req = req.bearer_auth(tok.trim());
+    }
+    if existing_len > 0 {
+        req = req.header("Range", format!("bytes={existing_len}-"));
+    }
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Ошибка сети при скачивании {} ({leaf}): {e}", spec.label))?;
+    if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+        let _ = fs::remove_file(&part_path);
+        existing_len = 0;
+        let mut retry_req = dl_client
+            .get(&dl_url)
+            .header("User-Agent", "MikoMangaStudio-Rust/7.0");
+        if let Some(tok) = hf_token.filter(|s| !s.trim().is_empty()) {
+            retry_req = retry_req.bearer_auth(tok.trim());
+        }
+        resp = retry_req
+            .send()
+            .await
+            .map_err(|e| format!("Ошибка повторного запроса {leaf}: {e}"))?;
+    }
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Hugging Face вернул HTTP {} для {} ({leaf})",
+            resp.status(),
+            spec.label
+        ));
+    }
+    let is_partial = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+    if !is_partial {
+        existing_len = 0;
+    }
+    let file_total = resp
+        .content_length()
+        .map(|cl| cl + existing_len)
+        .unwrap_or(exp_sz);
+    if file_total == 0 || (exp_sz > 0 && file_total != exp_sz) {
+        return Err(format!("Неверный размер загрузки {leaf}"));
+    }
+
+    let mut out_f = if is_partial && existing_len > 0 {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&part_path)
+            .map_err(|e| e.to_string())?
+    } else {
+        File::create(&part_path).map_err(|e| e.to_string())?
+    };
+    let mut file_done = existing_len;
+    let mut last_tick = Instant::now();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Обрыв загрузки {leaf}: {e}"))?
+    {
+        if state.hf_cancel_flag.load(Ordering::Relaxed) {
+            let _ = out_f.flush();
+            return Err("CANCELLED".to_string());
+        }
+        out_f.write_all(&chunk).map_err(|e| e.to_string())?;
+        file_done += chunk.len() as u64;
+        if last_tick.elapsed() >= Duration::from_millis(250) {
+            last_tick = Instant::now();
+            if let Ok(mut st) = state.ollama_pull_state.write() {
+                st.target_backend = target_backend.to_string();
+                st.progress_pct = 99;
+                st.message = format!(
+                    "Скачивание модуля {} ({leaf}): {:.0} / {:.0} МБ...",
+                    spec.label,
+                    file_done as f64 / (1024.0 * 1024.0),
+                    file_total as f64 / (1024.0 * 1024.0)
+                );
+            }
+        }
+    }
+    out_f.flush().map_err(|e| e.to_string())?;
+    drop(out_f);
+
+    if let Some(sha) = exp_sha {
+        let p_clone = part_path.clone();
+        let actual = tokio::task::spawn_blocking(move || bootstrap::compute_file_sha256(&p_clone))
+            .await
+            .map_err(|e| format!("Ошибка потока SHA-256: {e}"))??;
+        if !actual.eq_ignore_ascii_case(sha) {
+            let _ = fs::remove_file(&part_path);
+            return Err(format!("SHA-256 не совпал для {leaf}"));
+        }
+    }
+    if let Err(err) = validate_gguf(&part_path, file_total) {
+        let _ = fs::remove_file(&part_path);
+        return Err(err);
+    }
+
+    let stage = updates::Stage::new(&state.base_dir.join("models"))?;
+    let staged = stage.0.join(leaf);
+    fs::rename(&part_path, &staged).map_err(|e| e.to_string())?;
+    updates::Update::publish(&[(staged, final_path)])?.commit();
+    Ok(leaf.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn execute_hf_download_pipeline(
     state: &Arc<AppState>,
     repo: &str,
@@ -1124,7 +1444,8 @@ async fn execute_hf_download_pipeline(
     set_as_fallback: bool,
     num_ctx_override: Option<u32>,
     hf_token: Option<&str>,
-) -> Result<String, String> {
+    aux_specs: &[AuxiliaryDownloadSpec],
+) -> Result<(String, Option<String>), String> {
     if target_backend == "ollama"
         && (infer_model_family(repo) == ModelFamily::Qwen4
             || files.iter().any(|f| infer_model_family(f) == ModelFamily::Qwen4)
@@ -1233,6 +1554,12 @@ async fn execute_hf_download_pipeline(
         format!("llamacpp::{primary_rel}")
     };
 
+    let aux_target_dir = local_paths
+        .first()
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| state.base_dir.join("models").join("gguf"));
+
     if target_backend == "ollama" && delete_gguf_after_import {
         // New candidates disappear with the stage. Remove only verified cache hits on explicit request.
         if publish.is_empty() {
@@ -1261,7 +1588,49 @@ async fn execute_hf_download_pipeline(
         }
     }
 
-    Ok(final_model_id)
+    drop(lease);
+    let mut aux_ok_labels: Vec<String> = Vec::new();
+    let mut aux_warn_notes: Vec<String> = Vec::new();
+    if target_backend != "ollama" && !aux_specs.is_empty() {
+        for spec in aux_specs {
+            if state.hf_cancel_flag.load(Ordering::Relaxed) {
+                aux_warn_notes.push(format!("{} пропущен (отменено)", spec.label));
+                break;
+            }
+            match download_single_auxiliary_gguf(
+                state,
+                &api_client,
+                &dl_client,
+                spec,
+                &aux_target_dir,
+                hf_token,
+                target_backend,
+            )
+            .await
+            {
+                Ok(_) => aux_ok_labels.push(spec.label.to_string()),
+                Err(e) => {
+                    tracing::warn!(
+                        aux = spec.label,
+                        repo = %spec.repo,
+                        file = %spec.rfilename,
+                        "Не удалось скачать дополнительный модуль (основная модель сохранена): {e}"
+                    );
+                    aux_warn_notes.push(format!("{}: {e}", spec.label));
+                }
+            }
+        }
+    }
+    let mut note_parts = Vec::new();
+    if !aux_ok_labels.is_empty() {
+        note_parts.push(format!("+ {}", aux_ok_labels.join(" + ")));
+    }
+    if !aux_warn_notes.is_empty() {
+        note_parts.push(format!("доп. модуль не скачан: {}", aux_warn_notes.join("; ")));
+    }
+    let aux_note = (!note_parts.is_empty()).then(|| note_parts.join(" · "));
+
+    Ok((final_model_id, aux_note))
 }
 
 pub async fn post_hf_cancel(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -1445,6 +1814,31 @@ pub async fn post_smart_pull_model(
     let set_def = payload.set_as_default.unwrap_or(true);
     let set_fb = payload.set_as_fallback.unwrap_or(false);
     let del_after = payload.delete_gguf_after_ollama_import.unwrap_or(true);
+    let mut curated_aux_specs = Vec::new();
+    if backend == "llamacpp" {
+        if let Some(rec) = rec_opt {
+            if payload.download_mmproj.unwrap_or(true)
+                && !rec.mmproj_repo.is_empty()
+                && !rec.mmproj_filename.is_empty()
+            {
+                curated_aux_specs.push(AuxiliaryDownloadSpec {
+                    repo: rec.mmproj_repo.to_string(),
+                    rfilename: rec.mmproj_filename.to_string(),
+                    label: "mmproj",
+                });
+            }
+            if payload.download_mtp.unwrap_or(false)
+                && !rec.mtp_repo.is_empty()
+                && !rec.mtp_filename.is_empty()
+            {
+                curated_aux_specs.push(AuxiliaryDownloadSpec {
+                    repo: rec.mtp_repo.to_string(),
+                    rfilename: rec.mtp_filename.to_string(),
+                    label: "mtp",
+                });
+            }
+        }
+    }
 
     if let Some((repo, def_file, quant_hint, custom_tag)) = hf_target {
         let Ok(download_slot) = state.download_slot.clone().try_lock_owned() else {
@@ -1505,18 +1899,24 @@ pub async fn post_smart_pull_model(
                         set_fb,
                         None,
                         hf_tok.as_deref(),
+                        &curated_aux_specs,
                     )
                     .await
                 }
                 Err(e) => Err(e),
             };
             match res {
-                Ok(final_id) => {
+                Ok((final_id, aux_note)) => {
                     if let Ok(mut st) = bg_state.ollama_pull_state.write() {
                         st.status = "completed".to_string();
                         st.model = final_id.clone();
                         st.progress_pct = 100;
-                        st.message = format!("Модель {final_id} готова!");
+                        st.message = match aux_note {
+                            Some(note) if !note.is_empty() => {
+                                format!("Модель {final_id} готова! ({note})")
+                            }
+                            _ => format!("Модель {final_id} готова!"),
+                        };
                         st.error = None;
                     }
                 }
@@ -2387,5 +2787,75 @@ mod tests {
             err.contains("llama-b99999-bin-win-weird.tar.zst"),
             "err should include asset preview: {err}"
         );
+    }
+
+    #[test]
+    fn test_hf_grouping_qwen4_fit_companion_repo_and_aux_recommendations() {
+        assert_eq!(
+            companion_static_gguf_repo("mradermacher/gemma-4-26B-A4B-it-heretic-ara-v2-i1-GGUF"),
+            Some("mradermacher/gemma-4-26B-A4B-it-heretic-ara-v2-GGUF".to_string())
+        );
+        assert_eq!(
+            companion_static_gguf_repo("HauhauCS/Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced"),
+            None
+        );
+
+        let siblings = vec![
+            HfSiblingMeta {
+                rfilename: "Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-Q4_K_XL-00001-of-00002.gguf".into(),
+                size_bytes: 24_720_000_000,
+                sha256: None,
+            },
+            HfSiblingMeta {
+                rfilename: "Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-Q4_K_XL-00002-of-00002.gguf".into(),
+                size_bytes: 11_520_000_000,
+                sha256: None,
+            },
+            HfSiblingMeta {
+                rfilename: "mmproj-Qwen4-35B-A3B-BF16.gguf".into(),
+                size_bytes: 902_000_000,
+                sha256: None,
+            },
+            HfSiblingMeta {
+                rfilename: "Qwen4-35B-A3B.imatrix.gguf".into(),
+                size_bytes: 15_000_000,
+                sha256: None,
+            },
+        ];
+        let (groups, aux_mm, aux_mtp) = group_hf_siblings(
+            "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF",
+            &siblings,
+            Some("UD-Q4_K_XL"),
+        );
+        assert_eq!(groups.len(), 1, "imatrix must be filtered out: {groups:?}");
+        assert_eq!(groups[0].shard_count, 2);
+        assert_eq!(groups[0].quant, "UD-Q4_K_XL");
+        assert_eq!(groups[0].fit_tier, "comfort_ram");
+        assert!(groups[0].fit_note.contains("SSD"));
+        assert_eq!(aux_mm.len(), 1);
+        assert_eq!(
+            aux_mm[0]["repo"].as_str(),
+            Some("OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF")
+        );
+        assert!(aux_mtp.is_empty());
+
+        let best_mm = pick_recommended_mmproj(&[
+            json!({ "repo": "a/b", "rfilename": "mmproj-f16.gguf", "size_gb": 1.1 }),
+            json!({ "repo": "a/b", "rfilename": "mmproj-Q8_0.gguf", "size_gb": 0.77 }),
+            json!({ "repo": "a/b", "rfilename": "mmproj-BF16.gguf", "size_gb": 0.9 }),
+        ])
+        .expect("best mmproj");
+        assert_eq!(best_mm["rfilename"].as_str(), Some("mmproj-Q8_0.gguf"));
+
+        let gemma_mtp = pick_recommended_mtp(
+            "HauhauCS/Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced",
+            &[],
+        )
+        .expect("companion Gemma4 26B-A4B MTP");
+        assert_eq!(
+            gemma_mtp["rfilename"].as_str(),
+            Some("mtp-gemma-4-26B-A4B-it.gguf")
+        );
+        assert!(pick_recommended_mtp("mradermacher/gemma-4-31b-it-heretic-ara-i1-GGUF", &[]).is_none());
     }
 }

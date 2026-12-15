@@ -618,12 +618,60 @@ fn is_expressive_scream_char(c: char) -> bool {
     )
 }
 
+#[inline]
+fn is_japanese_script_char(c: char) -> bool {
+    is_hiragana_char(c) || is_katakana_char(c) || is_kanji_char(c)
+}
+
+#[inline]
+fn roman_unicode_to_digit(c: char) -> Option<char> {
+    match c {
+        'Ⅰ' => Some('1'),
+        'Ⅱ' => Some('2'),
+        'Ⅲ' => Some('3'),
+        'Ⅳ' => Some('4'),
+        'Ⅴ' => Some('5'),
+        'Ⅵ' => Some('6'),
+        _ => None,
+    }
+}
+
+/// Нормализует полноширинные римские цифры `Ⅰ..Ⅵ` перед японскими счётчиками класса/года (`年`, `組`, `章`, `巻`)
+/// (например, `C学Ⅱ年` -> `C学2年`), не затрагивая чисто англоязычные вывески (`CLASS II`).
+pub fn normalize_school_roman_numerals(text: &str) -> String {
+    if !text.chars().any(is_japanese_script_char) {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut changed = false;
+    let mut out = String::with_capacity(text.len());
+    for i in 0..chars.len() {
+        if let Some(d) = roman_unicode_to_digit(chars[i]) {
+            let next_is_counter = chars
+                .get(i + 1)
+                .is_some_and(|&nc| matches!(nc, '年' | '組' | '章' | '巻'));
+            if next_is_counter {
+                out.push(d);
+                changed = true;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+    }
+    if changed {
+        out
+    } else {
+        text.to_string()
+    }
+}
+
 /// Схлопывает аномальное парное заикание и вырожденные хвосты `manga-ocr-nar-small`
 /// на переполненных длинных горизонтальных строках (например, `'今今ははチチュームを5着描きまたたが'` -> `'今はチチュームを5着描きたが'`,
 /// `'これれら着着て'` -> `'これら着て'`, `'24444422ahhhhh0000000...ののののの'` -> без мусорных серий),
 /// сохраняя нетронутыми обычные реплики и эмоциональные возгласы (`'おおおおぉ!!'`, `'ああ…'`).
 pub fn sanitize_nar_stutter(text: &str) -> String {
-    let trimmed = text.trim();
+    let normalized = normalize_school_roman_numerals(text.trim());
+    let trimmed = normalized.as_str();
     let chars: Vec<char> = trimmed.chars().collect();
     if chars.len() < 10 {
         return trimmed.to_string();
@@ -695,4 +743,26 @@ pub fn sanitize_nar_stutter(text: &str) -> String {
         }
     }
     out.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_school_roman_numerals_handles_short_and_long_jp_only() {
+        assert_eq!(normalize_school_roman_numerals("C学Ⅱ年"), "C学2年");
+        assert_eq!(sanitize_nar_stutter("C学Ⅱ年"), "C学2年");
+        assert_eq!(
+            sanitize_nar_stutter("ボクは堀田キュウジ C学Ⅱ年"),
+            "ボクは堀田キュウジ C学2年"
+        );
+        assert_eq!(normalize_school_roman_numerals("中学Ⅲ年"), "中学3年");
+        assert_eq!(normalize_school_roman_numerals("第Ⅳ章"), "第4章");
+        // Pure English / non-school strings remain untouched
+        assert_eq!(normalize_school_roman_numerals("CLASS II"), "CLASS II");
+        assert_eq!(normalize_school_roman_numerals("PART III"), "PART III");
+        assert_eq!(normalize_school_roman_numerals("C棟"), "C棟");
+        assert_eq!(normalize_school_roman_numerals("B2F"), "B2F");
+    }
 }

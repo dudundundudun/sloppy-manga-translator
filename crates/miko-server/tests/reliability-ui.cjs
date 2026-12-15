@@ -529,7 +529,14 @@ async function testFolderRecovery() {
 async function testModelCatalogAndQwen4() {
   const recSelect = excerpt('<select id="sel-recommended-pull"', "</select>");
   assert(recSelect.includes('value="qwen4:35b-a3b"'), "qwen4:35b-a3b missing from #sel-recommended-pull");
+  assert(recSelect.includes('HauhauCS/Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced:Q6_K_P'), "HauhauCS Balanced missing from #sel-recommended-pull");
+  assert(recSelect.includes('gemma-4-26B-A4B-it-heretic-ara-v2-i1-GGUF:i1-Q6_K'), "ARA v2 missing from #sel-recommended-pull");
+  assert(recSelect.includes('Qwen4-35B-A3B-ja-clean-Uncensored-Heretic-i1-GGUF:i1-IQ4_XS'), "Qwen4 ja-clean missing from #sel-recommended-pull");
+  assert(recSelect.includes('OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF:UD-Q4_K_XL'), "Qwen4 Heretic v3 missing from #sel-recommended-pull");
   assert(!/qwen[23]/i.test(recSelect), "retired Qwen2/Qwen3 found in #sel-recommended-pull");
+  const auxMarkup = excerpt('<div id="pull-aux-options-wrap"', '</div>');
+  assert(/id="chk-pull-mmproj"[^>]*checked/.test(auxMarkup), "mmproj checkbox should be checked by default");
+  assert(!/id="chk-pull-mtp"[^>]*checked/.test(auxMarkup), "mtp checkbox should default to unchecked on 16GB CPU-MoE");
   const fbSelect = excerpt('<select id="stack-sel-fallback"', "</select>");
   assert(!/qwen[23]/i.test(fbSelect), "retired Qwen2/Qwen3 found in #stack-sel-fallback");
 
@@ -538,6 +545,11 @@ async function testModelCatalogAndQwen4() {
   const pullSel = { value: "qwen4:35b-a3b" };
   const backendSel = { value: "llamacpp", options: [llamaOpt, ollamaOpt] };
   const descBox = { innerHTML: "" };
+  const auxWrap = { style: { display: "" } };
+  const mmWrap = { style: { display: "" } };
+  const mtpWrap = { style: { display: "" } };
+  const mmLbl = { innerHTML: "" };
+  const mtpLbl = { innerHTML: "" };
   const catCtx = {
     window: {},
     escapeHtml: s => String(s),
@@ -545,7 +557,12 @@ async function testModelCatalogAndQwen4() {
       getElementById: id => ({
         "sel-recommended-pull": pullSel,
         "sel-pull-backend": backendSel,
-        "recommended-model-desc-box": descBox
+        "recommended-model-desc-box": descBox,
+        "pull-aux-options-wrap": auxWrap,
+        "pull-mmproj-wrap": mmWrap,
+        "pull-mtp-wrap": mtpWrap,
+        "lbl-pull-mmproj": mmLbl,
+        "lbl-pull-mtp": mtpLbl
       })[id] || null
     }
   };
@@ -558,8 +575,36 @@ async function testModelCatalogAndQwen4() {
   cat.onRecommendedPullSelectChange();
   assert.equal(llamaOpt.disabled, true);
   assert.equal(backendSel.value, "ollama");
+  assert.equal(auxWrap.style.display, "none");
   assert.match(descBox.innerHTML, /0\.40\.21/);
   assert.match(descBox.innerHTML, /37 ГБ/);
+
+  // HF Qwen4 Uncensored is VLM yet supports llama.cpp + companion mmproj
+  pullSel.value = "hf.co/mradermacher/Qwen4-35B-A3B-ja-clean-Uncensored-Heretic-i1-GGUF:i1-IQ4_XS";
+  backendSel.value = "llamacpp";
+  cat.onRecommendedPullSelectChange();
+  assert.equal(llamaOpt.disabled, false);
+  assert.equal(backendSel.value, "llamacpp");
+  assert.equal(auxWrap.style.display, "flex");
+  assert.equal(mmWrap.style.display, "flex");
+  assert.equal(mtpWrap.style.display, "none");
+  assert.match(mmLbl.innerHTML, /Qwen4-35B-A3B-ja-clean-Uncensored-Heretic\.mmproj-Q8_0\.gguf/);
+
+  // Switching HF Qwen4 to Ollama hides llama.cpp aux checkboxes and warns about ~37 GB RAM
+  backendSel.value = "ollama";
+  cat.onRecommendedPullSelectChange();
+  assert.equal(auxWrap.style.display, "none");
+  assert.match(descBox.innerHTML, /37 ГБ/);
+
+  // HauhauCS Balanced exposes both mmproj and optional MTP in llama.cpp
+  pullSel.value = "hf.co/HauhauCS/Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced:Q6_K_P";
+  backendSel.value = "llamacpp";
+  cat.onRecommendedPullSelectChange();
+  assert.equal(llamaOpt.disabled, false);
+  assert.equal(mmWrap.style.display, "flex");
+  assert.equal(mtpWrap.style.display, "flex");
+  assert.match(mmLbl.innerHTML, /mmproj-Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced-f16\.gguf/);
+  assert.match(mtpLbl.innerHTML, /mtp-gemma-4-26B-A4B-it\.gguf/);
 
   // Switching to local_only must ignore deleted Qwen models cached in localStorage.
   const selModel = {

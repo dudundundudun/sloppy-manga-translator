@@ -1,6 +1,7 @@
 use crate::local_models::{
-    assess_hardware_fit, extract_gguf_quant, inference_profile_for_model, is_auxiliary_mmproj,
-    is_auxiliary_mtp, parse_split_gguf_part, recommended_n_cpu_moe,
+    assess_hardware_fit_for_model, extract_gguf_quant, inference_profile_for_model,
+    is_auxiliary_mmproj, is_auxiliary_mtp, is_auxiliary_non_model, parse_split_gguf_part,
+    recommended_n_cpu_moe,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -46,6 +47,7 @@ pub struct LocalGgufEntry {
 pub struct LlamaCppStatus {
     pub device: DeviceStatus,
     pub projector_active: bool,
+    pub mtp_active: bool,
     pub installed: bool,
     pub binary_path: Option<String>,
     pub running: bool,
@@ -61,6 +63,7 @@ struct RunningLlamaProcess {
     _job: Option<win_job::WinJobHandle>,
     model_path: PathBuf,
     projector: Option<PathBuf>,
+    mtp_drafter: Option<PathBuf>,
     rel_model_name: String,
     port: u16,
     num_ctx: u32,
@@ -463,7 +466,7 @@ impl LlamaCppManager {
                 .and_then(|s| s.to_str())
                 .unwrap_or(&rel)
                 .to_string();
-            if is_auxiliary_mmproj(&leaf) || is_auxiliary_mtp(&leaf) {
+            if is_auxiliary_mmproj(&leaf) || is_auxiliary_mtp(&leaf) || is_auxiliary_non_model(&leaf) {
                 continue;
             }
             if let Some((stem, part, _total)) = parse_split_gguf_part(&leaf) {
@@ -511,7 +514,7 @@ impl LlamaCppManager {
                     g.shards.into_iter().map(|(_, r)| r).collect();
                 let quant = extract_gguf_quant(&g.primary_leaf);
                 let prof = inference_profile_for_model(&g.primary_rel, None);
-                let fit = assess_hardware_fit(g.total_bytes, &quant);
+                let fit = assess_hardware_fit_for_model(&g.primary_rel, g.total_bytes, &quant, true);
                 let n_moe = recommended_n_cpu_moe(&g.primary_rel, g.total_bytes, 0);
                 let size_gb =
                     ((g.total_bytes as f64) / (1024.0 * 1024.0 * 1024.0) * 100.0).round() / 100.0;
@@ -611,6 +614,7 @@ impl LlamaCppManager {
                 binary_path: bin.map(|p| p.to_string_lossy().to_string()),
                 device: self.device_status(),
                 projector_active: proc_info.projector.is_some(),
+                mtp_active: proc_info.mtp_drafter.is_some(),
                 running: true,
                 active_model: Some(proc_info.rel_model_name.clone()),
                 port: Some(proc_info.port),
@@ -623,6 +627,7 @@ impl LlamaCppManager {
                 binary_path: bin.map(|p| p.to_string_lossy().to_string()),
                 device: self.device_status(),
                 projector_active: false,
+                mtp_active: false,
                 running: false,
                 active_model: None,
                 port: None,
@@ -656,38 +661,23 @@ impl LlamaCppManager {
             .is_some_and(|p| p.projector.is_some())
     }
 
-    fn projector_candidates(leaf_lower: &str) -> &'static [&'static str] {
-        if leaf_lower.starts_with("gemma-4-31b-it-") || leaf_lower.starts_with("gemma-4-31b-it.") {
-            &[
-                "mmproj-gemma-4-31B-it-Q8_0.gguf",
-                "mmproj-gemma-4-31B-it-BF16.gguf",
-                "mmproj-gemma-4-31B-it-F16.gguf",
-            ]
-        } else if leaf_lower.starts_with("gemma-4-26b-a4b-")
-            || leaf_lower.starts_with("gemma-4-26b-a4b.")
-        {
-            if leaf_lower.contains("heretic-stable") {
-                &[
-                    "gemma-4-26B-A4B-Heretic-Stable.mmproj-q8_0.gguf",
-                    "mmproj-gemma-4-26B-A4B-it-Q8_0.gguf",
-                    "gemma-4-26B-A4B-Heretic-Stable.mmproj-bf16.gguf",
-                    "gemma-4-26B-A4B-Heretic-Stable.mmproj-f16.gguf",
-                    "mmproj-gemma-4-26B-A4B-it-BF16.gguf",
-                    "mmproj-gemma-4-26B-A4B-it-F16.gguf",
-                ]
-            } else {
-                &[
-                    "mmproj-gemma-4-26B-A4B-it-Q8_0.gguf",
-                    "gemma-4-26B-A4B-Heretic-Stable.mmproj-q8_0.gguf",
-                    "mmproj-gemma-4-26B-A4B-it-BF16.gguf",
-                    "mmproj-gemma-4-26B-A4B-it-F16.gguf",
-                    "gemma-4-26B-A4B-Heretic-Stable.mmproj-bf16.gguf",
-                    "gemma-4-26B-A4B-Heretic-Stable.mmproj-f16.gguf",
-                ]
+    fn candidate_gguf_dirs(&self, model: &Path) -> Vec<(bool, PathBuf)> {
+        let mut dirs = Vec::new();
+        let Some(gguf_root) = self.gguf_dir() else {
+            return dirs;
+        };
+        let canon_root = fs::canonicalize(&gguf_root).unwrap_or(gguf_root);
+        if let Some(parent) = model.parent() {
+            if let Ok(canon_parent) = fs::canonicalize(parent) {
+                if canon_parent.starts_with(&canon_root) && canon_parent != canon_root {
+                    dirs.push((true, canon_parent));
+                }
             }
-        } else {
-            &[]
         }
+        if canon_root.is_dir() {
+            dirs.push((false, canon_root));
+        }
+        dirs
     }
 
     // Never guess from an unrelated mmproj in a shared models directory.
@@ -695,30 +685,114 @@ impl LlamaCppManager {
         if !vision {
             return None;
         }
-        let leaf = model.file_name()?.to_str()?.to_ascii_lowercase();
-        let candidates = Self::projector_candidates(&leaf);
-        if candidates.is_empty() {
+        let leaf_lower = model.file_name()?.to_str()?.to_ascii_lowercase();
+        let subfamily = classify_vision_subfamily(&leaf_lower)?;
+        let model_variant = detect_model_variant_tag(&leaf_lower);
+        let gguf_root = self.gguf_dir().and_then(|d| fs::canonicalize(d).ok())?;
+
+        let mut matches: Vec<((bool, u8, u8, String), PathBuf)> = Vec::new();
+        for (same_dir, dir) in self.candidate_gguf_dirs(model) {
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Some(cand_leaf) = p.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let cand_low = cand_leaf.to_ascii_lowercase();
+                if !is_auxiliary_mmproj(&cand_low) {
+                    continue;
+                }
+                if classify_vision_subfamily(&cand_low) != Some(subfamily) {
+                    continue;
+                }
+                let Ok(rel) = p.strip_prefix(&gguf_root) else {
+                    continue;
+                };
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                let Ok((resolved, _, _)) = self.resolve_gguf_path(&rel_str) else {
+                    continue;
+                };
+                let cand_variant = detect_model_variant_tag(&cand_low);
+                let variant_score = match (model_variant, cand_variant) {
+                    (Some(mv), Some(cv)) if mv == cv => 2,
+                    (_, None) => 1,
+                    _ => 0,
+                };
+                let quant_score = if cand_low.contains("q8_0") {
+                    3
+                } else if cand_low.contains("bf16") {
+                    2
+                } else if cand_low.contains("f16") {
+                    1
+                } else {
+                    0
+                };
+                matches.push(((same_dir, variant_score, quant_score, cand_low), resolved));
+            }
+        }
+        matches.sort_by(|a, b| {
+            b.0 .0
+                .cmp(&a.0 .0)
+                .then_with(|| b.0 .1.cmp(&a.0 .1))
+                .then_with(|| b.0 .2.cmp(&a.0 .2))
+                .then_with(|| a.0 .3.cmp(&b.0 .3))
+        });
+        matches.into_iter().next().map(|(_, path)| path)
+    }
+
+    /// Подбирает совместимый по подсемейству файл ускорителя `MTP` (`-md ... --spec-type draft-mtp`).
+    /// По замерам на RTX 5070 Ti 16 ГБ при CPU-оффлоаде MoE (`eff_moe > 0`) `draft-mtp` замедляет
+    /// генерацию на 24–29% из-за верификации 4 токенов на CPU-экспертах, поэтому автоматически
+    /// включается только когда MoE-слои не вынесены в ОЗУ (`eff_moe == 0`).
+    fn mtp_drafter_for(&self, model: &Path, is_moe: bool, eff_moe: u32) -> Option<PathBuf> {
+        if is_moe && eff_moe > 0 {
             return None;
         }
-        let gguf_root = self.gguf_dir().and_then(|d| fs::canonicalize(d).ok());
-        let rel_dir = model.parent().and_then(|parent| {
-            let root = gguf_root.as_ref()?;
-            let canon_parent = fs::canonicalize(parent).ok()?;
-            let rel = canon_parent.strip_prefix(root).ok()?;
-            let s = rel.to_string_lossy().replace('\\', "/");
-            (!s.is_empty()).then_some(s)
-        });
-        for cand in candidates {
-            if let Some(ref dir) = rel_dir {
-                if let Ok((path, _, _)) = self.resolve_gguf_path(&format!("{dir}/{cand}")) {
-                    return Some(path);
+        let leaf_lower = model.file_name()?.to_str()?.to_ascii_lowercase();
+        let subfamily = classify_vision_subfamily(&leaf_lower)?;
+        if !matches!(
+            subfamily,
+            VisionSubfamily::Gemma4_26BA4B | VisionSubfamily::Qwen4_35BA3B
+        ) {
+            return None;
+        }
+        let gguf_root = self.gguf_dir().and_then(|d| fs::canonicalize(d).ok())?;
+        let mut matches: Vec<((bool, String), PathBuf)> = Vec::new();
+        for (same_dir, dir) in self.candidate_gguf_dirs(model) {
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Some(cand_leaf) = p.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let cand_low = cand_leaf.to_ascii_lowercase();
+                if !is_auxiliary_mtp(&cand_low) {
+                    continue;
+                }
+                if classify_vision_subfamily(&cand_low) != Some(subfamily) {
+                    continue;
+                }
+                let Ok(rel) = p.strip_prefix(&gguf_root) else {
+                    continue;
+                };
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if let Ok((resolved, _, _)) = self.resolve_gguf_path(&rel_str) {
+                    matches.push(((same_dir, cand_low), resolved));
                 }
             }
-            if let Ok((path, _, _)) = self.resolve_gguf_path(cand) {
-                return Some(path);
-            }
         }
-        None
+        matches.sort_by(|a, b| b.0 .0.cmp(&a.0 .0).then_with(|| a.0 .1.cmp(&b.0 .1)));
+        matches.into_iter().next().map(|(_, path)| path)
     }
 
     /// Starts or reuses a local server with the requested model and runtime options.
@@ -816,6 +890,7 @@ impl LlamaCppManager {
             n_cpu_moe_override,
             projector.is_some(),
         );
+        let mut mtp_drafter = self.mtp_drafter_for(&model_path, prof.is_moe, eff_moe);
         self.touch_activity();
 
         let mut guard = self.running.lock().await;
@@ -830,6 +905,7 @@ impl LlamaCppManager {
             if still_alive
                 && existing.model_path == model_path
                 && (!vision || existing.projector == projector)
+                && existing.mtp_drafter == mtp_drafter
                 && existing.num_ctx == eff_ctx
                 && moe_compatible
             {
@@ -900,6 +976,9 @@ impl LlamaCppManager {
             if let Some(ref path) = projector {
                 cmd.arg("--mmproj").arg(path);
             }
+            if let Some(ref mtp) = mtp_drafter {
+                cmd.arg("-md").arg(mtp).arg("--spec-type").arg("draft-mtp");
+            }
             cmd.stdin(Stdio::null());
             if caps.use_log_file {
                 // Основной лог пишется самим llama-server через --log-file (с немедленной записью),
@@ -948,6 +1027,7 @@ impl LlamaCppManager {
                 _job: child_job,
                 model_path: model_path.clone(),
                 projector: projector.clone(),
+                mtp_drafter: mtp_drafter.clone(),
                 rel_model_name: rel_name.clone(),
                 port,
                 num_ctx: eff_ctx,
@@ -1023,6 +1103,13 @@ impl LlamaCppManager {
                             break;
                         }
                     }
+                    if attempt < 5 && mtp_drafter.take().is_some() {
+                        tracing::warn!(
+                            "Не удалось запустить llama-server с ускорителем MTP (draft-mtp), повторный запуск без -md"
+                        );
+                        retry_with_adjusted_caps = true;
+                        break;
+                    }
                     if attempt < 5
                         && projector.is_some()
                         && prof.is_moe
@@ -1086,6 +1173,48 @@ impl LlamaCppManager {
     async fn ping_health(&self, base_url: &str) -> bool {
         let url = format!("{base_url}/health");
         matches!(self.http.get(&url).send().await, Ok(resp) if resp.status().is_success())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VisionSubfamily {
+    Gemma4_31B,
+    Gemma4_26BA4B,
+    Qwen4_35BA3B,
+}
+
+fn classify_vision_subfamily(leaf_lower: &str) -> Option<VisionSubfamily> {
+    let norm = leaf_lower.replace('_', "-");
+    if (norm.contains("gemma-4-31b") || norm.contains("gemma4-31b")) && !norm.contains("26b") {
+        return Some(VisionSubfamily::Gemma4_31B);
+    }
+    if norm.contains("26b-a4b")
+        && (norm.contains("gemma-4") || norm.contains("gemma4") || norm.contains("g4-"))
+    {
+        return Some(VisionSubfamily::Gemma4_26BA4B);
+    }
+    if norm.contains("35b-a3b") && (norm.contains("qwen4") || norm.contains("qwen-4")) {
+        return Some(VisionSubfamily::Qwen4_35BA3B);
+    }
+    None
+}
+
+fn detect_model_variant_tag(leaf_lower: &str) -> Option<&'static str> {
+    let norm = leaf_lower.replace('_', "-");
+    if norm.contains("heretic-stable") {
+        Some("heretic-stable")
+    } else if norm.contains("hauhaucs") {
+        Some("hauhaucs")
+    } else if norm.contains("ara-v2") {
+        Some("ara-v2")
+    } else if norm.contains("heretic-ara") {
+        Some("ara-v1")
+    } else if norm.contains("ja-clean") {
+        Some("ja-clean")
+    } else if norm.contains("heretic-v3") {
+        Some("heretic-v3")
+    } else {
+        None
     }
 }
 
@@ -1383,6 +1512,117 @@ mod tests {
         assert_eq!(effective_n_cpu_moe_for_launch(true, 20, 0, true), 21);
         assert_eq!(effective_n_cpu_moe_for_launch(true, 20, 18, true), 20);
         assert_eq!(effective_n_cpu_moe_for_launch(false, 0, 0, true), 0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_subfamily_projector_and_mtp_isolation_for_hauhaucs_ara_v2_and_qwen4() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("miko_llamacpp_subfam_{nonce}"));
+        let root = tmp.join("models").join("gguf");
+        let qwen_sub = root.join("OS-Software_Qwen4");
+        fs::create_dir_all(&qwen_sub).unwrap();
+
+        for name in [
+            "mmproj-gemma-4-31B-it-Q8_0.gguf",
+            "gemma-4-26B-A4B-Heretic-Stable.mmproj-q8_0.gguf",
+            "mmproj-Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced-f16.gguf",
+            "gemma-4-26B-A4B-it-heretic-ara-v2.mmproj-Q8_0.gguf",
+            "gemma-4-26B-A4B-it-heretic-ara.mmproj-Q8_0.gguf",
+            "Qwen4-35B-A3B-ja-clean-Uncensored-Heretic.mmproj-Q8_0.gguf",
+            "mtp-gemma-4-26B-A4B-it.gguf",
+            "model-mtp.gguf",
+            "Qwen4-35B-A3B.imatrix.gguf",
+        ] {
+            fs::write(root.join(name), [0u8; 64]).unwrap();
+        }
+        fs::write(qwen_sub.join("mmproj-Qwen4-35B-A3B-BF16.gguf"), [0u8; 64]).unwrap();
+        let qwen_v3_shard = qwen_sub.join("Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-Q4_K_XL-00001-of-00002.gguf");
+        fs::write(&qwen_v3_shard, [0u8; 64]).unwrap();
+
+        let mgr = LlamaCppManager::new(Some(tmp.clone()));
+
+        // HauhauCS-Balanced (Gemma4 without hyphen) picks its own f16 projector over Heretic-Stable q8_0
+        let hauhau_mm = mgr
+            .projector_for(
+                Path::new("Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced-Q6_K_P.gguf"),
+                true,
+            )
+            .expect("HauhauCS projector");
+        assert_eq!(
+            hauhau_mm.file_name().and_then(|s| s.to_str()),
+            Some("mmproj-Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced-f16.gguf")
+        );
+
+        // ARA v2 picks ARA v2 projector over ARA v1
+        let ara_v2_mm = mgr
+            .projector_for(
+                Path::new("gemma-4-26B-A4B-it-heretic-ara-v2.i1-Q6_K.gguf"),
+                true,
+            )
+            .expect("ARA v2 projector");
+        assert_eq!(
+            ara_v2_mm.file_name().and_then(|s| s.to_str()),
+            Some("gemma-4-26B-A4B-it-heretic-ara-v2.mmproj-Q8_0.gguf")
+        );
+
+        // G4-MeroMero-26B-A4B resolves a 26B-A4B projector, never 31B or Qwen4
+        let mero_mm = mgr
+            .projector_for(Path::new("G4-MeroMero-26B-A4B-Q6_K.gguf"), true)
+            .expect("MeroMero 26B-A4B projector");
+        let mero_name = mero_mm.file_name().and_then(|s| s.to_str()).unwrap();
+        assert!(mero_name.to_ascii_lowercase().contains("26b-a4b"));
+
+        // Qwen4 ja-clean picks its own Qwen4 Q8_0 projector, never Gemma4
+        let qwen_ja_mm = mgr
+            .projector_for(
+                Path::new("Qwen4-35B-A3B-ja-clean-Uncensored-Heretic.i1-IQ4_XS.gguf"),
+                true,
+            )
+            .expect("Qwen4 ja-clean projector");
+        assert_eq!(
+            qwen_ja_mm.file_name().and_then(|s| s.to_str()),
+            Some("Qwen4-35B-A3B-ja-clean-Uncensored-Heretic.mmproj-Q8_0.gguf")
+        );
+
+        // Split Qwen4 Heretic v3 in subdirectory prefers its same-dir mmproj
+        let qwen_v3_mm = mgr
+            .projector_for(&qwen_v3_shard, true)
+            .expect("Qwen4 v3 same-dir projector");
+        assert_eq!(
+            qwen_v3_mm.file_name().and_then(|s| s.to_str()),
+            Some("mmproj-Qwen4-35B-A3B-BF16.gguf")
+        );
+
+        // MTP drafter: disabled when CPU MoE offload > 0, enabled when eff_moe == 0, isolated by subfamily
+        let hauhau_model = Path::new("Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced-Q6_K_P.gguf");
+        assert!(
+            mgr.mtp_drafter_for(hauhau_model, true, 16).is_none(),
+            "MTP must stay off when MoE layers are offloaded to CPU"
+        );
+        let mtp_gpu = mgr
+            .mtp_drafter_for(hauhau_model, true, 0)
+            .expect("MTP must resolve when model runs 100% on GPU");
+        assert_eq!(
+            mtp_gpu.file_name().and_then(|s| s.to_str()),
+            Some("mtp-gemma-4-26B-A4B-it.gguf")
+        );
+        assert!(
+            mgr.mtp_drafter_for(
+                Path::new("Qwen4-35B-A3B-ja-clean-Uncensored-Heretic.i1-IQ4_XS.gguf"),
+                true,
+                0
+            )
+            .is_none(),
+            "Qwen4 must never pick Gemma4 MTP or generic model-mtp.gguf"
+        );
+
+        // Auxiliary files (including .imatrix.gguf) must not appear in local models list
+        assert!(mgr.list_local_gguf_models().is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }

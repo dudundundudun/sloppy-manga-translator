@@ -18,6 +18,7 @@ pub const DEFAULT_SYSTEM_STYLE_PROMPT: &str = "You are an expert manga/webtoon l
 Style & Localization Guidelines:\n\
 - Translate every line faithfully and naturally as manga dialogue without summarizing, omitting nuances, or adding invented details; only shorten when an explicit tight-bubble character limit is given.\n\
 - Never drop proper names or relationships that appear in the original line (e.g., if `ユキエちゃんの甥っ子` appears, keep `Yukie`'s name in the translation).\n\
+- Preserve Japanese age tags and school levels accurately (e.g., C学/JC = middle school ages 12-15, K校/JK = high school ages 15-18, D学/JD = college); cross-check school years against stated ages and same-age markers (同い年) on the page without arbitrarily aging characters up.\n\
 - Resolve Japanese pronouns, direct address, and self-introductions carefully from context: face-to-face address terms like `あんちゃん`, `おじさん`, `お姉さん` often mean 2nd-person `you`, and `[Name]よ` / `[Name]だ` is often a self-introduction (`I'm [Name]`), not addressing someone else.\n\
 - Never turn short kana words or clipped adjectives (e.g., `ちか` = `too close`, `こわ` = `scary`) into invented proper names; interpret them in scene context.\n\
 - Match each phrase's exact politeness and register (respectful/formal vs casual vs crude) — never flatten polite Japanese (e.g., keigo, ご〜, です/ます) into blunt or rude speech, and preserve comedic or sarcastic contrasts when a polite speaker drops a single crude word.\n\
@@ -216,7 +217,7 @@ pub fn compute_translation_cache_key_with_prompts(
         ver: if lang_trimmed == "romaji" {
             "romaji-reading-v1"
         } else {
-            "v7.2-dialogue-4"
+            "v7.3-dialogue-5"
         },
     };
     let bytes = serde_json::to_vec(&payload).unwrap_or_default();
@@ -523,6 +524,119 @@ pub fn build_translation_prompts(
     )
 }
 
+/// Выявляет соседние пары «вопрос-обращение → ответ от 1-го лица» в пределах текущей пачки,
+/// чтобы переводчик и вычитка не путали прямое обращение во 2-м лице (`you`) с 3-м лицом (`he/she`),
+/// не срабатывая на сценах с третьим лицом.
+pub fn detect_direct_address_qa_hints(items: &[(String, String, Option<usize>)]) -> Vec<String> {
+    const VOCATIVES: &[&str] = &[
+        "あんちゃん",
+        "お兄ちゃん",
+        "お兄さん",
+        "お姉ちゃん",
+        "お姉さん",
+        "お嬢ちゃん",
+        "お嬢さん",
+        "坊主",
+        "坊や",
+        "キミ",
+        "君",
+    ];
+    const QUESTION_CUES: &[&str] = &[
+        "？",
+        "?",
+        "んだってな",
+        "だってな",
+        "なんだって",
+        "かい",
+        "なのか",
+        "なの",
+        "かね",
+        "かな",
+        "ですか",
+        "ますか",
+    ];
+    const RESPONSE_STARTS: &[&str] = &[
+        "はい",
+        "うん",
+        "ええ",
+        "ああ",
+        "いや",
+        "そう",
+        "いえ",
+        "いいえ",
+        "まあ",
+    ];
+    const FIRST_PERSON_CUES: &[&str] = &[
+        "僕",
+        "ボク",
+        "俺",
+        "オレ",
+        "私",
+        "あたし",
+        "ワタシ",
+        "お世話になる",
+    ];
+    const THIRD_PERSON_GUARDS: &[&str] = &[
+        "あの子",
+        "この子",
+        "彼",
+        "彼女",
+        "あいつ",
+        "こいつ",
+        "引き取った",
+        "弟の子",
+        "兄の子",
+        "姉の子",
+        "妹の子",
+    ];
+
+    let mut hints = Vec::new();
+    for pair in items.windows(2) {
+        let (k1, s1_raw, _) = &pair[0];
+        let (k2, s2_raw, _) = &pair[1];
+        let s1 = s1_raw.trim();
+        let s2 = s2_raw.trim();
+        if s1.is_empty() || s2.is_empty() {
+            continue;
+        }
+        if !VOCATIVES.iter().any(|v| s1.contains(v))
+            || !QUESTION_CUES.iter().any(|q| s1.contains(q))
+        {
+            continue;
+        }
+        let s2_lead = s2.trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '「' | '『' | '（' | '(' | '…' | '・' | '‥' | '.' | '、' | ',')
+        });
+        if !RESPONSE_STARTS.iter().any(|r| s2_lead.starts_with(r)) {
+            continue;
+        }
+        if THIRD_PERSON_GUARDS.iter().any(|g| s2.contains(g)) {
+            continue;
+        }
+        let s1_nephew_niece = s1.contains("甥っ子") || s1.contains("姪っ子");
+        if s1_nephew_niece && (s2.contains("甥っ子") || s2.contains("姪っ子")) {
+            continue;
+        }
+        let has_first_person = FIRST_PERSON_CUES.iter().any(|fp| s2.contains(fp));
+        let has_reciprocal_aunt_uncle = s1_nephew_niece
+            && ["叔母", "伯母", "叔父", "伯父", "おば", "おじ"]
+                .iter()
+                .any(|rel| s2.contains(rel));
+        let has_reciprocal_parent = (s1.contains("息子") || s1.contains("娘"))
+            && ["母", "父", "親"].iter().any(|rel| s2.contains(rel));
+        if !(has_first_person || has_reciprocal_aunt_uncle || has_reciprocal_parent) {
+            continue;
+        }
+        hints.push(format!(
+            "Turns {k1}→{k2}: turn {k2} answers in 1st person as the person addressed in turn {k1}, so treat the vocative in turn {k1} as direct 2nd-person 'you' (not 3rd-person 'he/she')."
+        ));
+        if hints.len() >= 4 {
+            break;
+        }
+    }
+    hints
+}
+
 /// Формирует system + user промпты с пользовательским System Prompt, 18+ преамбулой, заметками к главе,
 /// каноничным 18+ словарём (`ADULT MANGA CANON`), `CHAPTER BRIEF`, `UPCOMING LINES` и защищённым плоским JSON-контрактом.
 pub fn build_translation_prompts_with_config(
@@ -626,6 +740,14 @@ pub fn build_translation_prompts_with_config(
             if !trimmed.is_empty() {
                 body.push_str(&format!("- {trimmed}\n"));
             }
+        }
+    }
+
+    let dialogue_hints = detect_direct_address_qa_hints(items);
+    if !dialogue_hints.is_empty() {
+        body.push_str("\nDIALOGUE CONTINUITY HINTS:\n");
+        for h in &dialogue_hints {
+            body.push_str(&format!("- {h}\n"));
         }
     }
 
@@ -1143,6 +1265,62 @@ mod tests {
         assert!(sys.contains("short kana words"));
         assert!(sys.contains("never flatten polite Japanese"));
         assert!(sys.contains("sarcastic contrasts"));
+        assert!(sys.contains("C学/JC = middle school"));
         assert!(!sys.contains("punchy, natural, and concise"));
+    }
+
+    #[test]
+    fn direct_address_qa_hints_detect_two_person_and_ignore_three_person_scenes() {
+        let two_person = vec![
+            (
+                "0".to_string(),
+                "あんちゃんはユキエちゃんの甥っ子なんだってな".to_string(),
+                None,
+            ),
+            (
+                "1".to_string(),
+                "はい、これからお世話になる母方の叔母なんです".to_string(),
+                None,
+            ),
+        ];
+        let hints = detect_direct_address_qa_hints(&two_person);
+        assert_eq!(hints.len(), 1);
+        assert!(hints[0].contains("Turns 0→1"));
+        assert!(hints[0].contains("2nd-person 'you'"));
+
+        let (sys, _) = build_translation_prompts_with_config(
+            "en",
+            &two_person,
+            &[],
+            &[],
+            &PromptConfig::default(),
+        );
+        assert!(sys.contains("DIALOGUE CONTINUITY HINTS:"));
+        assert!(sys.contains("Turns 0→1"));
+
+        // Three-person counter-examples must NOT emit false 2nd-person hints
+        let three_person_a = vec![
+            (
+                "0".to_string(),
+                "あの子はユキエちゃんの甥っ子なんだってな".to_string(),
+                None,
+            ),
+            (
+                "1".to_string(),
+                "ええ、私が引き取った甥っ子なの".to_string(),
+                None,
+            ),
+        ];
+        assert!(detect_direct_address_qa_hints(&three_person_a).is_empty());
+
+        let three_person_b = vec![
+            ("0".to_string(), "あんちゃんは甥っ子かい？".to_string(), None),
+            (
+                "1".to_string(),
+                "いや、あいつは弟の子だよ".to_string(),
+                None,
+            ),
+        ];
+        assert!(detect_direct_address_qa_hints(&three_person_b).is_empty());
     }
 }

@@ -452,6 +452,10 @@ impl CanonEntry {
             "desc_ero_person" => "エロ坊主 / エロ親父 (エロ + person)".to_string(),
             "grammar_igai" => "〜以外 / 〜以外は".to_string(),
             "grammar_dake_shika" => "〜だけ / 〜しか".to_string(),
+            "school_cipher_chuugaku" => "C学 / C校 / JC (中学)".to_string(),
+            "school_cipher_koukou" => "K校 / K高 / JK (高校)".to_string(),
+            "school_cipher_daigaku" => "D学 / D校 / JD (大学)".to_string(),
+            "school_cipher_shougaku" => "S学 / S校 / JS (小学)".to_string(),
             _ => self.jp_regex_raw.clone().unwrap_or_else(|| self.id.clone()),
         }
     }

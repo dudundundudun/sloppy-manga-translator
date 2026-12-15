@@ -60,6 +60,11 @@ pub struct RecommendedLocalModel {
     pub role: &'static str,
     pub is_moe: bool,
     pub is_vlm: bool,
+    pub ollama_only: bool,
+    pub mmproj_repo: &'static str,
+    pub mmproj_filename: &'static str,
+    pub mtp_repo: &'static str,
+    pub mtp_filename: &'static str,
     pub description: &'static str,
 }
 
@@ -89,7 +94,12 @@ pub const RECOMMENDED_LOCAL_MODELS: &[RecommendedLocalModel] = &[
         fit_tier: "heavy_ram",
         role: "translation",
         is_moe: false,
-        is_vlm: false,
+        is_vlm: true,
+        ollama_only: false,
+        mmproj_repo: "mradermacher/gemma-4-31b-it-heretic-ara-GGUF",
+        mmproj_filename: "gemma-4-31b-it-heretic-ara.mmproj-Q8_0.gguf",
+        mtp_repo: "",
+        mtp_filename: "",
         description: "Эталон художественного перевода конца 2026 года (KL 0.012, 5/100 отказов). Максимально живые диалоги, сленг, игра слов и сохранение характеров 18+. В Q6_K желательно закрыть лишние вкладки браузера.",
     },
     RecommendedLocalModel {
@@ -97,18 +107,69 @@ pub const RECOMMENDED_LOCAL_MODELS: &[RecommendedLocalModel] = &[
         ollama_tag: "hf.co/prithivMLmods/gemma-4-26B-A4B-Heretic-Stable-GGUF:Q8_0",
         local_tag: "gemma4-26b-a4b-heretic:Q8_0",
         hf_repo: "prithivMLmods/gemma-4-26B-A4B-Heretic-Stable-GGUF",
-        hf_filename: "gemma-4-26B-A4B-Heretic-Stable-Q8_0.gguf",
+        hf_filename: "gemma-4-26B-A4B-Heretic-Stable.Q8_0.gguf",
         hf_quant: "Q8_0",
         title: "💎 Gemma 4 26B-A4B Heretic Stable (Q8_0, ~26.9 ГБ) — MoE почти без потерь",
         short_name: "Gemma 4 26B-A4B Heretic (Q8_0)",
         size_gb: "26.9 ГБ",
-        size_bytes_approx: 28_883_000_000,
+        size_bytes_approx: 26_860_000_000,
         langs: "JA / KO / ZH ➔ EN / RU (18+, 0/500 отказов)",
         fit_tier: "heavy_ram",
         role: "translation",
         is_moe: true,
-        is_vlm: false,
-        description: "Максимальная 8-битная точность MoE-архитектуры Gemma 4 (3.8B активных на токен, 0/500 отказов). Идеально раскрывается на турбо-движке llama.cpp.",
+        is_vlm: true,
+        ollama_only: false,
+        mmproj_repo: "prithivMLmods/gemma-4-26B-A4B-Heretic-Stable-GGUF",
+        mmproj_filename: "gemma-4-26B-A4B-Heretic-Stable.mmproj-q8_0.gguf",
+        mtp_repo: "HauhauCS/Gemma4-26B-A4B-QAT-Uncensored-HauhauCS-Balanced-MTP",
+        mtp_filename: "mtp-gemma-4-26B-A4B-it.gguf",
+        description: "Максимальная 8-битная точность MoE-архитектуры Gemma 4 (3.8B активных на токен, 0/500 отказов). Идеально раскрывается на турбо-движке llama.cpp с родным модулем зрения mmproj.",
+    },
+    RecommendedLocalModel {
+        id: "ollama::gemma4-26b-a4b-hauhaucs-balanced:Q6_K_P",
+        ollama_tag: "hf.co/HauhauCS/Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced:Q6_K_P",
+        local_tag: "gemma4-26b-a4b-hauhaucs-balanced:Q6_K_P",
+        hf_repo: "HauhauCS/Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced",
+        hf_filename: "Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced-Q6_K_P.gguf",
+        hf_quant: "Q6_K_P",
+        title: "⚡ Gemma 4 26B-A4B HauhauCS Balanced (Q6_K_P, ~22.8 ГБ) — Хит, мягкий 18+ и MTP",
+        short_name: "Gemma 4 26B-A4B HauhauCS (Q6_K_P)",
+        size_gb: "22.8 ГБ",
+        size_bytes_approx: 22_760_000_000,
+        langs: "JA / KO / ZH ➔ EN / RU (18+, 0/465 отказов)",
+        fit_tier: "comfort_ram",
+        role: "translation",
+        is_moe: true,
+        is_vlm: true,
+        ollama_only: false,
+        mmproj_repo: "HauhauCS/Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced",
+        mmproj_filename: "mmproj-Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced-f16.gguf",
+        mtp_repo: "HauhauCS/Gemma4-26B-A4B-QAT-Uncensored-HauhauCS-Balanced-MTP",
+        mtp_filename: "mtp-gemma-4-26B-A4B-it.gguf",
+        description: "Самая популярная мягкая сборка Gemma 4 26B-A4B: сбалансированное снятие цензуры (0/465 отказов) с сохранением интонаций и совместимым ускорителем MTP (240 МБ) в llama.cpp.",
+    },
+    RecommendedLocalModel {
+        id: "ollama::gemma4-26b-a4b-heretic-ara-v2:Q6_K",
+        ollama_tag: "hf.co/mradermacher/gemma-4-26B-A4B-it-heretic-ara-v2-i1-GGUF:i1-Q6_K",
+        local_tag: "gemma4-26b-a4b-heretic-ara-v2:Q6_K",
+        hf_repo: "mradermacher/gemma-4-26B-A4B-it-heretic-ara-v2-i1-GGUF",
+        hf_filename: "gemma-4-26B-A4B-it-heretic-ara-v2.i1-Q6_K.gguf",
+        hf_quant: "i1-Q6_K",
+        title: "🎯 Gemma 4 26B-A4B Heretic ARA v2 (Q6_K, ~22.6 ГБ) — 0/100 отказов, чистая речь",
+        short_name: "Gemma 4 26B-A4B ARA v2 (Q6_K)",
+        size_gb: "22.6 ГБ",
+        size_bytes_approx: 22_640_000_000,
+        langs: "JA / KO / ZH ➔ EN / RU (18+, KL 0.080, 0/100 отказов)",
+        fit_tier: "comfort_ram",
+        role: "translation",
+        is_moe: true,
+        is_vlm: true,
+        ollama_only: false,
+        mmproj_repo: "mradermacher/gemma-4-26B-A4B-it-heretic-ara-v2-GGUF",
+        mmproj_filename: "gemma-4-26B-A4B-it-heretic-ara-v2.mmproj-Q8_0.gguf",
+        mtp_repo: "HauhauCS/Gemma4-26B-A4B-QAT-Uncensored-HauhauCS-Balanced-MTP",
+        mtp_filename: "mtp-gemma-4-26B-A4B-it.gguf",
+        description: "Обновлённая хирургическая сборка ARA v2: ранние языковые слои 0–10 не затронуты, 0/100 отказов и восстановленная башня зрения. Комфортно влезает в память с браузером.",
     },
     RecommendedLocalModel {
         id: "ollama::gemma4-26b-a4b-heretic-ara:Q6_K",
@@ -117,16 +178,67 @@ pub const RECOMMENDED_LOCAL_MODELS: &[RecommendedLocalModel] = &[
         hf_repo: "mradermacher/gemma-4-26B-A4B-it-heretic-ara-i1-GGUF",
         hf_filename: "gemma-4-26B-A4B-it-heretic-ara.i1-Q6_K.gguf",
         hf_quant: "i1-Q6_K",
-        title: "🥇 Gemma 4 26B-A4B Heretic ARA (Q6_K, ~22.6 ГБ) — Золотая середина 18+",
-        short_name: "Gemma 4 26B-A4B Heretic (Q6_K)",
+        title: "🥇 Gemma 4 26B-A4B Heretic ARA v1 (Q6_K, ~22.6 ГБ) — Минимум искажений (KL 0.049)",
+        short_name: "Gemma 4 26B-A4B ARA v1 (Q6_K)",
         size_gb: "22.6 ГБ",
-        size_bytes_approx: 24_266_000_000,
+        size_bytes_approx: 22_640_000_000,
         langs: "JA / KO / ZH ➔ EN / RU (18+, KL 0.049, 2/100 отказов)",
         fit_tier: "comfort_ram",
         role: "translation",
         is_moe: true,
-        is_vlm: false,
-        description: "Лучший повседневный баланс качества, свободы на 18+ и скорости: по уровню перевода вплотную к 31B, свободно влезает с браузером и ускоряется ~1.7× в llama.cpp.",
+        is_vlm: true,
+        ollama_only: false,
+        mmproj_repo: "mradermacher/gemma-4-26B-A4B-it-heretic-ara-GGUF",
+        mmproj_filename: "gemma-4-26B-A4B-it-heretic-ara.mmproj-Q8_0.gguf",
+        mtp_repo: "HauhauCS/Gemma4-26B-A4B-QAT-Uncensored-HauhauCS-Balanced-MTP",
+        mtp_filename: "mtp-gemma-4-26B-A4B-it.gguf",
+        description: "Самое деликатное снятие цензуры ARA v1 (KL 0.049): максимально бережно сохраняет интонации и вежливость оригинала Google, свободно работает с открытым браузером в llama.cpp.",
+    },
+    RecommendedLocalModel {
+        id: "ollama::qwen4-35b-a3b-ja-clean-heretic:i1-IQ4_XS",
+        ollama_tag: "hf.co/mradermacher/Qwen4-35B-A3B-ja-clean-Uncensored-Heretic-i1-GGUF:i1-IQ4_XS",
+        local_tag: "qwen4-35b-a3b-ja-clean-heretic:i1-IQ4_XS",
+        hf_repo: "mradermacher/Qwen4-35B-A3B-ja-clean-Uncensored-Heretic-i1-GGUF",
+        hf_filename: "Qwen4-35B-A3B-ja-clean-Uncensored-Heretic.i1-IQ4_XS.gguf",
+        hf_quant: "i1-IQ4_XS",
+        title: "🐉 Qwen 4 35B-A3B ja-clean Heretic (i1-IQ4_XS, 31.5 ГБ / ~19.5 ГБ в RAM) — 18+ JA",
+        short_name: "Qwen4 35B-A3B ja-clean Heretic",
+        size_gb: "31.5 ГБ (~19.5 ГБ в RAM)",
+        size_bytes_approx: 31_500_000_000,
+        langs: "JA / ZH / KO ➔ EN / RU (18+, KL 0.041 JA, 1/208 отказов)",
+        fit_tier: "comfort_ram",
+        role: "translation",
+        is_moe: true,
+        is_vlm: true,
+        ollama_only: false,
+        mmproj_repo: "mradermacher/Qwen4-35B-A3B-ja-clean-Uncensored-Heretic-GGUF",
+        mmproj_filename: "Qwen4-35B-A3B-ja-clean-Uncensored-Heretic.mmproj-Q8_0.gguf",
+        mtp_repo: "",
+        mtp_filename: "",
+        description: "Очищенная под японский язык Qwen 4 MoE (3B активных) с хирургическим Heretic v3 (0 затронутых экспертов, 1/208 отказов). В llama.cpp таблица слов ~11.5 ГБ читается с SSD — в памяти всего ~19.5 ГБ!",
+    },
+    RecommendedLocalModel {
+        id: "ollama::qwen4-35b-a3b-heretic-v3:UD-Q4_K_XL",
+        ollama_tag: "hf.co/OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF:UD-Q4_K_XL",
+        local_tag: "qwen4-35b-a3b-heretic-v3:UD-Q4_K_XL",
+        hf_repo: "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF",
+        hf_filename: "Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-Q4_K_XL-00001-of-00002.gguf",
+        hf_quant: "UD-Q4_K_XL",
+        title: "🔥 Qwen 4 35B-A3B Heretic v3 (UD-Q4_K_XL, 36.2 ГБ / ~24.7 ГБ в RAM) — 2 тома + MTP",
+        short_name: "Qwen4 35B-A3B Heretic v3",
+        size_gb: "36.2 ГБ (~24.7 ГБ в RAM)",
+        size_bytes_approx: 36_240_000_000,
+        langs: "JA / ZH / KO ➔ EN / RU (18+, 2/208 отказов, MTP)",
+        fit_tier: "comfort_ram",
+        role: "translation",
+        is_moe: true,
+        is_vlm: true,
+        ollama_only: false,
+        mmproj_repo: "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF",
+        mmproj_filename: "mmproj-Qwen4-35B-A3B-BF16.gguf",
+        mtp_repo: "",
+        mtp_filename: "",
+        description: "Оригинальная Unsloth Dynamic сборка Heretic v3 со встроенным обновлением MTP (07.12.2026) и родным mmproj. В llama.cpp второй том (~11.5 ГБ n-gram) читается с SSD и не забивает 32 ГБ ОЗУ.",
     },
     RecommendedLocalModel {
         id: "ollama::qwen4:35b-a3b",
@@ -136,15 +248,20 @@ pub const RECOMMENDED_LOCAL_MODELS: &[RecommendedLocalModel] = &[
         hf_filename: "",
         hf_quant: "Q4_K_M",
         title: "Qwen4-35B-A3B · Ollama · Q4_K_M · ~37 ГБ",
-        short_name: "Qwen4-35B-A3B",
+        short_name: "Qwen4-35B-A3B (Ollama)",
         size_gb: "37 ГБ",
         size_bytes_approx: 37_000_000_000,
-        langs: "Мультиязычный перевод",
+        langs: "Мультиязычный перевод (официальная, с цензурой)",
         fit_tier: "over_limit",
         role: "translation",
         is_moe: true,
         is_vlm: true,
-        description: "Мультимодальная MoE-модель. Требуется Ollama 0.40.21 или новее. На ПК с 16 ГБ видеопамяти и 32 ГБ ОЗУ возможна нехватка памяти.",
+        ollama_only: true,
+        mmproj_repo: "",
+        mmproj_filename: "",
+        mtp_repo: "",
+        mtp_filename: "",
+        description: "Официальная сборка в библиотеке Ollama (требуется Ollama 0.40.21+). Для 16 ГБ VRAM + 32 ГБ ОЗУ лучше использовать Uncensored-сборки Qwen 4 выше через llama.cpp.",
     },
     RecommendedLocalModel {
         id: "ollama::gemma4-31b-heretic-ara:Q5_K_M",
@@ -161,7 +278,12 @@ pub const RECOMMENDED_LOCAL_MODELS: &[RecommendedLocalModel] = &[
         fit_tier: "comfort_ram",
         role: "translation",
         is_moe: false,
-        is_vlm: false,
+        is_vlm: true,
+        ollama_only: false,
+        mmproj_repo: "mradermacher/gemma-4-31b-it-heretic-ara-GGUF",
+        mmproj_filename: "gemma-4-31b-it-heretic-ara.mmproj-Q8_0.gguf",
+        mtp_repo: "",
+        mtp_filename: "",
         description: "Флагманская Gemma 4 31B в imatrix Q5_K_M — сохраняет художественный слог старшей модели и комфортно помещается в память при открытом браузере.",
     },
     RecommendedLocalModel {
@@ -180,6 +302,11 @@ pub const RECOMMENDED_LOCAL_MODELS: &[RecommendedLocalModel] = &[
         role: "translation",
         is_moe: false,
         is_vlm: false,
+        ollama_only: false,
+        mmproj_repo: "",
+        mmproj_filename: "",
+        mtp_repo: "",
+        mtp_filename: "",
         description: "Целиком помещается в 16 ГБ видеопамяти RTX 5070 Ti (~56 tok/s). Без Heretic-абляции (на экстремальном 18+ возможны редкие отказы), но идеальна для быстрых прогонов.",
     },
     RecommendedLocalModel {
@@ -198,6 +325,11 @@ pub const RECOMMENDED_LOCAL_MODELS: &[RecommendedLocalModel] = &[
         role: "translation",
         is_moe: true,
         is_vlm: false,
+        ollama_only: false,
+        mmproj_repo: "",
+        mmproj_filename: "",
+        mtp_repo: "",
+        mtp_filename: "",
         description: "Новейший MoE-переводчик от Tencent для локализации игр с нативным JSON. Пока без Heretic-сборок — подходит как второе мнение для обычной и умеренной манги.",
     },
     RecommendedLocalModel {
@@ -216,6 +348,11 @@ pub const RECOMMENDED_LOCAL_MODELS: &[RecommendedLocalModel] = &[
         role: "vlm",
         is_moe: false,
         is_vlm: true,
+        ollama_only: true,
+        mmproj_repo: "",
+        mmproj_filename: "",
+        mtp_repo: "",
+        mtp_filename: "",
         description: "Компактная модель зрения только в Ollama для снайперского чтения рукописных звуковых эффектов (SFX) и цветных обложек.",
     },
 ];
@@ -314,6 +451,27 @@ pub fn inference_profile_for_model(
     }
 }
 
+/// Оценивает эффективный резидентный объём модели в памяти (VRAM + RAM) для `llama.cpp`.
+/// У `Qwen4` (`arch=qwen4exp`) таблица `per_layer_token_embd` (~11.5–21.8 ГБ) читается с SSD по `mmap`,
+/// не занимая оперативную память целиком.
+pub fn effective_resident_bytes_llamacpp(model_hint: &str, file_size_bytes: u64) -> u64 {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if infer_model_family(model_hint) == ModelFamily::Qwen4 && file_size_bytes > 18 * GIB {
+        let ngram_table_bytes = if file_size_bytes <= 40_000_000_000 {
+            11_520_000_000_u64
+        } else if file_size_bytes <= 46_000_000_000 {
+            15_360_000_000_u64
+        } else {
+            21_760_000_000_u64
+        };
+        file_size_bytes
+            .saturating_sub(ngram_table_bytes)
+            .max(file_size_bytes / 2)
+    } else {
+        file_size_bytes
+    }
+}
+
 /// Подбирает оптимальное значение `--n-cpu-moe` для 16 ГБ VRAM (или возвращает ручное значение).
 pub fn recommended_n_cpu_moe(model_hint: &str, file_size_bytes: u64, override_n: u32) -> u32 {
     if override_n > 0 {
@@ -323,7 +481,8 @@ pub fn recommended_n_cpu_moe(model_hint: &str, file_size_bytes: u64, override_n:
     if !prof.is_moe {
         return 0;
     }
-    let gb = (file_size_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+    let eff_bytes = effective_resident_bytes_llamacpp(model_hint, file_size_bytes);
+    let gb = (eff_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
     if gb <= 12.8 {
         0
     } else if gb <= 20.0 {
@@ -478,10 +637,32 @@ pub fn is_auxiliary_mmproj(filename: &str) -> bool {
     filename.to_ascii_lowercase().contains("mmproj")
 }
 
-/// Определяет является ли файл вспомогательным MTP draft-модулем (`-mtp.gguf`).
+/// Определяет является ли файл вспомогательным MTP draft-модулем (`mtp-*.gguf`, `*-mtp.gguf`).
 pub fn is_auxiliary_mtp(filename: &str) -> bool {
-    let low = filename.to_ascii_lowercase();
-    low.ends_with("-mtp.gguf") || low.contains(".mtp.") || low.contains("_mtp.gguf")
+    let leaf = Path::new(filename)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(filename)
+        .to_ascii_lowercase();
+    leaf.starts_with("mtp-")
+        || leaf.starts_with("mtp_")
+        || leaf.ends_with("-mtp.gguf")
+        || leaf.contains(".mtp.")
+        || leaf.contains("_mtp.gguf")
+}
+
+/// Определяет является ли `.gguf` вспомогательным не-модельным файлом (`imatrix`, `LoRA`).
+pub fn is_auxiliary_non_model(filename: &str) -> bool {
+    let leaf = Path::new(filename)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(filename)
+        .to_ascii_lowercase();
+    leaf.contains("imatrix")
+        || leaf.ends_with("-lora.gguf")
+        || leaf.ends_with("_lora.gguf")
+        || leaf.ends_with(".lora.gguf")
+        || leaf.ends_with("-denseonly.gguf")
 }
 
 /// Разбирает многотомный split-GGUF вида `model-00001-of-00002.gguf` -> `(base_stem, part_idx, total_parts)`.
@@ -534,6 +715,11 @@ pub fn extract_gguf_quant(filename: &str) -> String {
         "UD-Q6_K_XL",
         "UD-Q5_K_XL",
         "UD-Q5_K_S",
+        "UD-Q4_K_XL",
+        "UD-IQ4_XS",
+        "UD-Q3_K_XL",
+        "UD-Q2_K_XL",
+        "GSQ-RCO-IQ3_S",
         "Q8_K_P",
         "Q8_0",
         "Q6_K_P",
@@ -564,6 +750,33 @@ pub fn extract_gguf_quant(filename: &str) -> String {
         .next()
         .unwrap_or("GGUF")
         .to_string()
+}
+
+/// Оценивает посадку файла в память RTX 5070 Ti (16 ГБ VRAM) + 32 ГБ RAM с учётом семейства модели и движка.
+pub fn assess_hardware_fit_for_model(
+    model_hint: &str,
+    size_bytes: u64,
+    quant: &str,
+    for_llamacpp: bool,
+) -> HardwareFit {
+    let is_qwen4_ssd = for_llamacpp
+        && infer_model_family(model_hint) == ModelFamily::Qwen4
+        && size_bytes > 18 * 1024_u64.pow(3);
+    let eff_bytes = if is_qwen4_ssd {
+        effective_resident_bytes_llamacpp(model_hint, size_bytes)
+    } else {
+        size_bytes
+    };
+    let mut fit = assess_hardware_fit(eff_bytes, quant);
+    if is_qwen4_ssd {
+        fit.note = match fit.tier {
+            "vram" => "Активные веса помещаются в 16 ГБ VRAM; таблица n-gram (~11.5 ГБ) читается с SSD в llama.cpp",
+            "comfort_ram" => "В llama.cpp таблица n-gram (~11.5 ГБ) читается с SSD — в памяти ≤25 ГБ (для Ollama нужно ~37 ГБ ОЗУ)",
+            "heavy_ram" => "В llama.cpp таблица n-gram читается с SSD, но активный мозг >25 ГБ — закройте лишние вкладки",
+            _ => "Даже без SSD-таблицы n-gram активные веса превышают безопасный потолок 35 ГБ",
+        };
+    }
+    fit
 }
 
 /// Оценивает посадку файла в память RTX 5070 Ti (16 ГБ VRAM) + 32 ГБ RAM и порог ≥Q5.
@@ -691,18 +904,55 @@ mod tests {
         assert_eq!(parse_split_gguf_part("single-Q6_K.gguf"), None);
         assert!(is_auxiliary_mmproj("mmproj-model-f16.gguf"));
         assert!(is_auxiliary_mtp("RVN-Q6_K-multilingual-mtp.gguf"));
+        assert!(is_auxiliary_mtp("mtp-gemma-4-26B-A4B-it.gguf"));
+        assert!(is_auxiliary_mtp("mtp-Qwen4-35B-A3B-Heretic-Q4_K_M.gguf"));
         assert!(!is_auxiliary_mtp("RVN-Q6_K-multilingual.gguf"));
+        assert!(is_auxiliary_non_model("Qwen4-35B-A3B.imatrix.gguf"));
+        assert!(is_auxiliary_non_model("Qwen4-35B-A3B-Uncensored-LoRA.gguf"));
+        assert!(!is_auxiliary_non_model("Qwen4-35B-A3B-ja-clean-Uncensored-Heretic.i1-IQ4_XS.gguf"));
     }
 
     #[test]
-    fn qwen4_is_the_only_recommended_qwen_and_uses_ollama_library() {
-        let qwen = find_recommended_model("ollama::qwen4:35b-a3b").unwrap();
-        assert_eq!(qwen.role, "translation");
-        assert!(qwen.hf_repo.is_empty() && qwen.hf_filename.is_empty());
-        assert!(qwen.is_moe && qwen.is_vlm);
-        assert_eq!(qwen.fit_tier, assess_hardware_fit(qwen.size_bytes_approx, qwen.hf_quant).tier);
-        assert_eq!(RECOMMENDED_LOCAL_MODELS.iter().filter(|m| m.ollama_tag.to_ascii_lowercase().contains("qwen")).count(), 1);
-        for name in [qwen.id, qwen.ollama_tag, "unsloth/Qwen4-35B-A3B-GGUF"] {
+    fn curated_catalog_includes_qwen4_uncensored_and_soft_26b_a4b_without_retired_qwen() {
+        let qwen_ollama = find_recommended_model("ollama::qwen4:35b-a3b").unwrap();
+        assert_eq!(qwen_ollama.role, "translation");
+        assert!(qwen_ollama.hf_repo.is_empty() && qwen_ollama.hf_filename.is_empty());
+        assert!(qwen_ollama.is_moe && qwen_ollama.is_vlm && qwen_ollama.ollama_only);
+        assert_eq!(
+            qwen_ollama.fit_tier,
+            assess_hardware_fit(qwen_ollama.size_bytes_approx, qwen_ollama.hf_quant).tier
+        );
+
+        let qwen_ja = find_recommended_model("ollama::qwen4-35b-a3b-ja-clean-heretic:i1-IQ4_XS").unwrap();
+        assert!(!qwen_ja.ollama_only && qwen_ja.is_moe && qwen_ja.is_vlm);
+        assert_eq!(
+            qwen_ja.fit_tier,
+            assess_hardware_fit_for_model(qwen_ja.hf_filename, qwen_ja.size_bytes_approx, qwen_ja.hf_quant, true).tier
+        );
+        assert_eq!(qwen_ja.fit_tier, "comfort_ram");
+        assert_eq!(recommended_n_cpu_moe(qwen_ja.hf_filename, qwen_ja.size_bytes_approx, 0), 12);
+
+        let qwen_v3 = find_recommended_model("ollama::qwen4-35b-a3b-heretic-v3:UD-Q4_K_XL").unwrap();
+        assert!(!qwen_v3.ollama_only && qwen_v3.is_moe && qwen_v3.is_vlm);
+        assert_eq!(qwen_v3.fit_tier, "comfort_ram");
+        assert_eq!(recommended_n_cpu_moe(qwen_v3.hf_filename, qwen_v3.size_bytes_approx, 0), 16);
+
+        let heretic_q8 = find_recommended_model("ollama::gemma4-26b-a4b-heretic:Q8_0").unwrap();
+        assert_eq!(heretic_q8.hf_filename, "gemma-4-26B-A4B-Heretic-Stable.Q8_0.gguf");
+        assert!(!heretic_q8.ollama_only);
+
+        let hauhau = find_recommended_model("ollama::gemma4-26b-a4b-hauhaucs-balanced:Q6_K_P").unwrap();
+        assert!(!hauhau.ollama_only && !hauhau.mmproj_filename.is_empty() && !hauhau.mtp_filename.is_empty());
+
+        let ara_v2 = find_recommended_model("ollama::gemma4-26b-a4b-heretic-ara-v2:Q6_K").unwrap();
+        assert!(!ara_v2.ollama_only && !ara_v2.mmproj_filename.is_empty());
+
+        assert!(RECOMMENDED_LOCAL_MODELS
+            .iter()
+            .all(|m| !m.ollama_tag.to_ascii_lowercase().contains("qwen2")
+                && !m.ollama_tag.to_ascii_lowercase().contains("qwen3")));
+
+        for name in [qwen_ollama.id, qwen_ja.hf_repo, "unsloth/Qwen4-35B-A3B-GGUF"] {
             let profile = inference_profile_for_model(name, None);
             assert_eq!(profile.family, ModelFamily::Qwen4);
             assert!(profile.is_moe);

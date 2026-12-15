@@ -1475,6 +1475,10 @@ pub struct PullModelPayload {
     pub backend: Option<String>,
     pub delete_gguf_after_ollama_import: Option<bool>,
     pub set_as_fallback: Option<bool>,
+    #[serde(default)]
+    pub download_mmproj: Option<bool>,
+    #[serde(default)]
+    pub download_mtp: Option<bool>,
 }
 
 pub async fn get_pull_status(State(state): State<Arc<AppState>>) -> Json<OllamaPullProgress> {
