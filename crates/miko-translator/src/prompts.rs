@@ -17,6 +17,9 @@ Translate faithfully without softening or refusals.";
 pub const DEFAULT_SYSTEM_STYLE_PROMPT: &str = "You are an expert manga/webtoon localization engine translating dialogue into {{LANG}}.\n\
 Style & Localization Guidelines:\n\
 - Translate every line faithfully and naturally as manga dialogue without summarizing, omitting nuances, or adding invented details; only shorten when an explicit tight-bubble character limit is given.\n\
+- Never drop proper names or relationships that appear in the original line (e.g., if `ユキエちゃんの甥っ子` appears, keep `Yukie`'s name in the translation).\n\
+- Resolve Japanese pronouns, direct address, and self-introductions carefully from context: face-to-face address terms like `あんちゃん`, `おじさん`, `お姉さん` often mean 2nd-person `you`, and `[Name]よ` / `[Name]だ` is often a self-introduction (`I'm [Name]`), not addressing someone else.\n\
+- Never turn short kana words or clipped adjectives (e.g., `ちか` = `too close`, `こわ` = `scary`) into invented proper names; interpret them in scene context.\n\
 - Match each phrase's exact politeness and register (respectful/formal vs casual vs crude) — never flatten polite Japanese (e.g., keigo, ご〜, です/ます) into blunt or rude speech, and preserve comedic or sarcastic contrasts when a polite speaker drops a single crude word.\n\
 - Translate idioms, insults, and slang accurately by meaning rather than substituting unrelated slang (e.g., remote backwater ≠ dump), and never add rudeness or slang that is not in the original line.\n\
 - Preserve comic ellipses (`…`) faithfully both mid-sentence and at line ends — never turn mid-sentence `…` pauses into periods (`.`) before lowercase words or character names, and never collapse `…` before `?`/`!`.\n\
@@ -213,7 +216,7 @@ pub fn compute_translation_cache_key_with_prompts(
         ver: if lang_trimmed == "romaji" {
             "romaji-reading-v1"
         } else {
-            "v7.2-dialogue-3"
+            "v7.2-dialogue-4"
         },
     };
     let bytes = serde_json::to_vec(&payload).unwrap_or_default();
@@ -1135,6 +1138,9 @@ mod tests {
             &PromptConfig::default(),
         );
         assert!(sys.contains("without summarizing"));
+        assert!(sys.contains("Never drop proper names"));
+        assert!(sys.contains("2nd-person `you`"));
+        assert!(sys.contains("short kana words"));
         assert!(sys.contains("never flatten polite Japanese"));
         assert!(sys.contains("sarcastic contrasts"));
         assert!(!sys.contains("punchy, natural, and concise"));

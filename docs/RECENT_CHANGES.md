@@ -11,7 +11,14 @@
 
 ## Последние изменения
 
-### 2026-12-15 · uncommitted — Поддержка родного `mmproj` для Gemma 4 26B-A4B и точность регистра/вежливости в промптах
+### 2026-12-15 · uncommitted — Защита имён/местоимений/кана-слов, OCR-сверка по картинке и авто-вычитка при локальном фоллбэке
+
+- В `crates/miko-translator/src/prompts.rs` (`DEFAULT_SYSTEM_STYLE_PROMPT`, версия ключа кэша `v7.2-dialogue-4`) добавлены явные правила: не выбрасывать имена и родственные связи из оригинала, различать обращения во 2-м лице (`あんちゃん` → `you`) и самопредставления (`ハナよ` → `I'm Hana`), а также не превращать короткие кана-слова (`ちか` = `too close`) в выдуманные имена.
+- В `crates/miko-translator/src/proofread.rs` усилена инструкция вычитки: добавлена проверка потерянных имён, путаницы 2-го/3-го лица и самопредставлений, а при прикреплённой странице (`mmproj`) разрешено исправлять очевидные опечатки OCR в цифрах, классах и символах по реальному тексту на картинке.
+- В `crates/miko-server/src/{folder_job,studio}.rs` исправлено включение локальной вычитки после фоллбэка с облака на `llamacpp::` / `ollama::`: если исходная модель была облачной, но перевод фактически выполнила локальная модель в режиме «Максимум», вычитка с `mmproj` теперь запускается автоматически (без потери префикса `ollama::` при прямом локальном запуске).
+- Прошли `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (174/174, 4 opt-in), `node crates/miko-server/tests/reliability-ui.cjs`, сборка release + `--self-check` и живая проверка 1–2 страниц манги с `mmproj`.
+
+### 2026-12-15 · 19dfc88 — Поддержка родного `mmproj` для Gemma 4 26B-A4B и точность регистра/вежливости в промптах
 
 - В `crates/miko-translator/src/llamacpp.rs` расширен подбор проектора зрения (`projector_for` / `projector_candidates`): теперь поддерживаются и модели `gemma-4-26b-a4b-*` (с родными `gemma-4-26B-A4B-Heretic-Stable.mmproj-{q8_0,bf16,f16}.gguf` и `mmproj-gemma-4-26B-A4B-it-{Q8_0,BF16,F16}.gguf`) без перекрёстного подбора чужого `mmproj` (31B или безымянных `mmproj-model-*.gguf`). Добавлен запас видеопамяти `+1` слой CPU-оффлоада (`effective_n_cpu_moe_for_launch`) при активном `mmproj` на MoE-моделях, повторный запуск с `+2` слоями при нехватке VRAM и переиспользование уже поднятого vision-сервера для последующих текстовых пачек без лишних перезапусков.
 - В `crates/miko-translator/src/client.rs` выделена ошибка `TranslatorError::VisionUnavailable`, а в `crates/miko-server/src/folder_job.rs` переход вычитки на текстовый режим (`visual = false`) срабатывает только при недоступности vision/HTTP-сбое (`VisionUnavailable | ApiStatus`), а не из-за разового невалидного JSON-ответа на отдельной странице. Обновлены подсказка в `web_studio.html` и описание в `PROJECT_CONTEXT.md`.

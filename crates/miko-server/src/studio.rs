@@ -755,8 +755,7 @@ async fn run_full_rgb_pipeline(
     let translation_start = Instant::now();
     // 2. Перевод батча (async HTTP + SQLite кэш)
     let model = model_override.unwrap_or_else(|| cfg.selected_model.clone());
-    let review = crate::folder_job::local_review_enabled(&cfg, &model, &target_lang);
-    let visual = review && cfg.use_image_context && model.starts_with("llamacpp::");
+    let initial_review = crate::folder_job::local_review_enabled(&cfg, &model, &target_lang);
     let mut template = translation::for_page(
         &state,
         &cfg,
@@ -786,7 +785,14 @@ async fn run_full_rgb_pipeline(
             .map_err(|e| e.to_string())?;
         (res.blocks, res.active_model, res.detected_lang)
     };
-    if review && mock_text.is_none() {
+    let fallback_review = !initial_review
+        && crate::folder_job::local_review_enabled(&cfg, &actual_model, &target_lang);
+    let review = mock_text.is_none() && (initial_review || fallback_review);
+    if fallback_review {
+        template.model = actual_model.clone();
+    }
+    let visual = review && cfg.use_image_context && template.model.starts_with("llamacpp::");
+    if review {
         let full = cfg.ultra_proofread_mode == "full";
         let jpeg = if visual {
             crate::folder_job::page_thumbnail(&rgb)

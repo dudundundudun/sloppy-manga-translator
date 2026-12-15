@@ -1999,7 +1999,13 @@ async fn process_batches(
                 }
             }
 
-            if review_enabled {
+            let fallback_local_review = !review_enabled
+                && opts.mock_text.is_none()
+                && local_review_enabled(&cur_cfg, &active_model, &opts.target_lang);
+            if review_enabled || fallback_local_review {
+                if fallback_local_review {
+                    template.model = active_model.clone();
+                }
                 progress
                     .pending
                     .extend(to_translate_indices.iter().copied().filter(|&i| {
