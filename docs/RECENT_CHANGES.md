@@ -11,6 +11,12 @@
 
 ## Последние изменения
 
+### 2026-12-15 · perf(qwen4) — Завершение Задачи 10.1: 4-модельный стенд на RTX 5070 Ti и 20× ускорение `Qwen 4` (`recommended_n_cpu_moe`)
+
+- **Настройка MoE-оффлоада для 40-слойной `Qwen 4` (`crates/miko-translator/src/local_models.rs`):** на живом замере `Qwen4-35B-A3B-ja-clean-Uncensored-Heretic.i1-IQ4_XS.gguf + mmproj` (под `llama.cpp 1.1.1-dev b13335 CUDA 13.5`) выявлено, что прежний автоподбор `--n-cpu-moe 12 (+1)` переполнял 16 ГБ VRAM (`15 957 МиБ`, WDDM-перелив → `5,00 tok/s`, `335 с`). Добавлена отдельная шкала для 40-слойной `ModelFamily::Qwen4` (`20 / 24 / 28`), снизившая VRAM до `14,5–15,4 ГБ` и ускорившая `Qwen 4` до **87,11 tok/s** (до **102,8 tok/s** на одиночном тесте) и **50,4 с** за полные 5 страниц с визуальной вычиткой (`5/5` маркеров, `0` отказов).
+- **Сравнение 4 моделей (`docs/BENCHMARKS.md`, `docs/NEXT_STEPS.md`):** зафиксированы полные замеры для `Qwen 4 ja-clean` (`50,4 с`, `87,11 tok/s`, `5/5`), `Gemma 4 26B HauhauCS Balanced` (`112,8 с`, `48,42 tok/s`, `4/5`), `Gemma 4 26B Heretic-Stable Q8_0` (`121,4 с`, `29,17 tok/s`, `5/5`) и `Gemma 4 31B ARA Q6_K` (`289,9 с`, `3,17 tok/s`, `5/5`).
+- **Проверка:** `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (183/183, 4 opt-in), `node crates/miko-server/tests/reliability-ui.cjs` и пересборка `target/release/miko-studio-rs.exe`.
+
 ### 2026-12-15 · 1183af4 — Этап 10: стенд сравнения моделей (`10.1`), живые проверки (`10.2`), фикс CI-упаковки и зелёный GitHub Actions (`#49574329667`)
 
 - **Фикс CI (`tools/package_release.ps1`, Задача `10.2` #5):** по логам `gh run view 49541838549 --log-failed` выявлена причина всех падений `.github/workflows/windows.yml` на `windows-2022` — `tar.exe -a -cf` падал на кириллическом `ПРОЧТИ_МЕНЯ.txt` в локали `CP1252`. Упаковка и распаковка переведены на `.NET [System.IO.Compression.ZipFile]` с явным `UTF-8`. После пуша `1183af4` облачный прогон `Windows checks` (`#49574329667`) впервые завершился **полностью зелёным (`success`, 8м 10с)**, включая сборку, 183 теста Rust, UI-тесты, `chapter_bench -- 25` и распаковку/самопроверку `MikoStudio-Portable-Lite-win64.zip`.

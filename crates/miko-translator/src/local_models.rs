@@ -483,6 +483,20 @@ pub fn recommended_n_cpu_moe(model_hint: &str, file_size_bytes: u64, override_n:
     }
     let eff_bytes = effective_resident_bytes_llamacpp(model_hint, file_size_bytes);
     let gb = (eff_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+    if prof.family == ModelFamily::Qwen4 {
+        // У Qwen4-35B-A3B 40 MoE-слоёв (против 30 у Gemma 4 26B-A4B): при --n-cpu-moe 12–13
+        // на RTX 5070 Ti (16 ГБ) возникает WDDM-перелив VRAM в ОЗУ (~5 tok/s), тогда как при 20–24
+        // видеопамять держится в 12.8–14.5 ГБ, а скорость вырастает до ~100+ tok/s.
+        return if gb <= 12.8 {
+            0
+        } else if gb <= 21.5 {
+            20
+        } else if gb <= 26.5 {
+            24
+        } else {
+            28
+        };
+    }
     if gb <= 12.8 {
         0
     } else if gb <= 20.0 {
@@ -930,12 +944,12 @@ mod tests {
             assess_hardware_fit_for_model(qwen_ja.hf_filename, qwen_ja.size_bytes_approx, qwen_ja.hf_quant, true).tier
         );
         assert_eq!(qwen_ja.fit_tier, "comfort_ram");
-        assert_eq!(recommended_n_cpu_moe(qwen_ja.hf_filename, qwen_ja.size_bytes_approx, 0), 12);
+        assert_eq!(recommended_n_cpu_moe(qwen_ja.hf_filename, qwen_ja.size_bytes_approx, 0), 20);
 
         let qwen_v3 = find_recommended_model("ollama::qwen4-35b-a3b-heretic-v3:UD-Q4_K_XL").unwrap();
         assert!(!qwen_v3.ollama_only && qwen_v3.is_moe && qwen_v3.is_vlm);
         assert_eq!(qwen_v3.fit_tier, "comfort_ram");
-        assert_eq!(recommended_n_cpu_moe(qwen_v3.hf_filename, qwen_v3.size_bytes_approx, 0), 16);
+        assert_eq!(recommended_n_cpu_moe(qwen_v3.hf_filename, qwen_v3.size_bytes_approx, 0), 24);
 
         let heretic_q8 = find_recommended_model("ollama::gemma4-26b-a4b-heretic:Q8_0").unwrap();
         assert_eq!(heretic_q8.hf_filename, "gemma-4-26B-A4B-Heretic-Stable.Q8_0.gguf");

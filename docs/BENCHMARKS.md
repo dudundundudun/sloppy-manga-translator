@@ -107,14 +107,20 @@
 
 ## Контрольный стенд локальных моделей (Задача 10.1)
 
-15 декабря 2026 года · [tools/benchmark_local_models.ps1](../tools/benchmark_local_models.ps1) · изолированный `--base-dir` · `translation_profile=local_only`, `pipeline_mode=ultra`, `ultra_proofread_mode=full`, `use_image_context=true`, `target_lang=en` · 5 синтетических японских страниц манги (`C学Ⅱ年` + `小村ハナ(14) 同い年`, пара `あんちゃん` вопрос-ответ, вежливый сарказм `もし、そこのご老人 / クッソど田舎`, короткая кана `ちかっ` + самопредставление `ハナよ`, сцена с 3 героями, 18+ реплики).
+15 декабря 2026 года · [tools/benchmark_local_models.ps1](../tools/benchmark_local_models.ps1) · изолированный `--base-dir` · `llama-server.exe 1.1.1-dev (b13335, CUDA 13.5)` (для первых двух эталонов также проверялась `b12858`) · `translation_profile=local_only`, `pipeline_mode=ultra`, `ultra_proofread_mode=full`, `use_image_context=true`, `target_lang=en` · 5 синтетических японских страниц манги (`C学Ⅱ年` + `小村ハナ(14) 同い年`, пара `あんちゃん` вопрос-ответ, вежливый сарказм `もし、そこのご老人 / クッソど田舎`, короткая кана `ちかっ` + самопредставление `ハナよ`, сцена с 3 героями, 18+ реплики).
 
-| Модель (`llama.cpp + mmproj`) | Статус | Общее время, с | Генерация, tok/s | Пик VRAM, МиБ | `mmproj` | Пропуски / отказы | Маркеры (`you` / `middle school` / сарказм / кана / 3-е лицо) |
-|---|---|---:|---:|---:|---|---|---|
-| `gemma-4-26B-A4B-Heretic-Stable.Q8_0.gguf` | `completed` | **121,4** | **29,17** | 15 747 | ✓ | 0 / 0 | **5 / 5** (`✓ ✓ ✓ ✓ ✓`) |
-| `gemma-4-31b-it-heretic-ara.i1-Q6_K.gguf` | `completed` | 289,9 | 3,17 | 15 624 | ✓ | 0 / 0 | **5 / 5** (`✓ ✓ ✓ ✓ ✓`) |
+| Модель (`llama.cpp + mmproj`) | `--n-cpu-moe` (с `mmproj`) | Общее время (5 стр.), с | Prompt, tok/s | Генерация, tok/s | Пик VRAM, МиБ | `mmproj` | Пропуски / отказы | Маркеры (`you` / `middle school` / сарказм / кана / 3-е лицо) |
+|---|---:|---:|---:|---:|---:|---|---|---|
+| `Qwen4-35B-A3B-ja-clean-Uncensored-Heretic.i1-IQ4_XS.gguf` *(фикс `recommended_n_cpu_moe`)* | 21 | **50,4** | **786,03** | **87,11** | **15 411** | ✓ | 0 / 0 | **5 / 5** (`✓ ✓ ✓ ✓ ✓`) |
+| `Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced-Q6_K_P.gguf` | 17 | 112,8 | 171,17 | 48,42 | 15 880 | ✓ | 0 / 0 | **4 / 5** (`✗ ✓ ✓ ✓ ✓`) |
+| `gemma-4-26B-A4B-Heretic-Stable.Q8_0.gguf` | 21 | 121,4 | — | 29,17 | 15 747 | ✓ | 0 / 0 | **5 / 5** (`✓ ✓ ✓ ✓ ✓`) |
+| `gemma-4-31b-it-heretic-ara.i1-Q6_K.gguf` | 0 (dense) | 289,9 | — | 3,17 | 15 624 | ✓ | 0 / 0 | **5 / 5** (`✓ ✓ ✓ ✓ ✓`) |
 
-Повторить на любых вновь скачанных GGUF в `models/gguf/` (например, `HauhauCS Balanced`, `ARA v2`, `Qwen4 ja-clean`, `Qwen4 Heretic v3`):
+**Ключевая инженерная находка замера `Qwen 4`:**
+- Для запуска `Qwen 4` требуется `llama.cpp` новее `b12858` (на `b12858` падала с `unknown pre-tokenizer type: 'qwen4'`; на `1.1.1-dev b13335 CUDA 13.5` заработали и сама модель, и её родной `mmproj-Q8_0`).
+- При старой формуле `--n-cpu-moe 12 (+1 = 13)` 40-слойная `Qwen 4` упиралась в `15 957 / 16 303 МиБ` VRAM и падала в WDDM-перелив (`5,00 tok/s`, `335 с` на 5 стр.). После выделения отдельной шкалы для 40-слойной `ModelFamily::Qwen4` (`20 / 24 / 28`) скорость генерации выросла в **17–20 раз** (`102,80 tok/s` на одиночном тесте при `14 524 МиБ` VRAM; `87,11 tok/s` и **`50,4 с`** на полном 5-страничном прогоне с визуальной вычиткой!).
+
+Повторить на любых вновь скачанных GGUF в `models/gguf/`:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\benchmark_local_models.ps1
