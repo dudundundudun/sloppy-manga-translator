@@ -1,6 +1,7 @@
 pub mod engine;
 pub mod layout;
 pub mod painter;
+mod transform;
 pub mod typography;
 
 pub use engine::{
@@ -180,10 +181,7 @@ mod tests {
             (1, 19, 30, false),
             (2, 42, 3, false), // короткая реплика-выброс 42px должна приглушиться!
         ]);
-        assert!(
-            harmonized[2] <= 24,
-            "harmonized={harmonized:?}"
-        );
+        assert!(harmonized[2] <= 24, "harmonized={harmonized:?}");
     }
 
     #[test]
@@ -1193,9 +1191,8 @@ mod tests {
     #[test]
     fn test_max_one_hyphen_per_word_and_hyphenless_scream_wrapping() {
         // 1. Обычное слово вроде "wonderful" даже в узком окне переносится МАКСИМУМ 1 раз (никогда `won- / der- / ful`)
-        let wrapped_won = auto_diamond_wrap_lines("wonderful", 72.0, |s| {
-            (s.chars().count() as f32) * 10.0
-        });
+        let wrapped_won =
+            auto_diamond_wrap_lines("wonderful", 72.0, |s| (s.chars().count() as f32) * 10.0);
         assert!(
             wrapped_won.len() <= 2,
             "regular word must never split into 3+ hyphenated lines: {wrapped_won:?}"
@@ -1239,10 +1236,10 @@ mod tests {
             "АААААААА!"
         );
 
-        for scream in ["АААААААААА!", "ОООООООО!", "Whaaaaaaat?!", "ХАХАХАХА!"] {
-            let lines = auto_diamond_wrap_lines(scream, 50.0, |s| {
-                (s.chars().count() as f32) * 10.0
-            });
+        for scream in ["АААААААААА!", "ОООООООО!", "Whaaaaaaat?!", "ХАХАХАХА!"]
+        {
+            let lines =
+                auto_diamond_wrap_lines(scream, 50.0, |s| (s.chars().count() as f32) * 10.0);
             assert!(
                 lines.len() >= 2,
                 "expected scream {scream:?} to wrap across >=2 lines at 50px, got {lines:?}"
@@ -1429,6 +1426,83 @@ mod tests {
             .render_page(&img, &mut inverted_blocks, &inverted_opts)
             .expect("inverted min/max font bounds must not panic");
         assert_eq!(res_inv.blocks_rendered, 1);
+    }
+
+    #[test]
+    fn expansion_only_uses_blank_space() {
+        let engine =
+            RustRendererEngine::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fonts"));
+        let mut img = image::RgbImage::from_pixel(260, 240, image::Rgb([255; 3]));
+        let b = TextBlock {
+            bbox: [80, 60, 180, 180],
+            original_text: "原文".into(),
+            translated_text:
+                "Something far longer than a typical small bubble can comfortably fit.".into(),
+            ..Default::default()
+        };
+        let draw = |img: &image::RgbImage, mode: &str| {
+            let opts = RenderOptions {
+                overflow_mode: mode.into(),
+                min_font_size: 16,
+                ..Default::default()
+            };
+            engine
+                .render_page(img, &mut [b.clone()], &opts)
+                .unwrap()
+                .rendered
+        };
+        assert!(draw(&img, "expand_bubble") != draw(&img, "shrink"));
+        let neighbor = TextBlock {
+            bbox: [181, 60, 231, 180],
+            ..b.clone()
+        };
+        assert!(crate::transform::expand(&img, &[b.clone(), neighbor], 0).is_none());
+        img.put_pixel(184, 120, image::Rgb([0; 3]));
+        assert!(draw(&img, "expand_bubble") == draw(&img, "shrink"));
+    }
+    #[test]
+    fn angle_output_matches_css_direction_in_saved_png() {
+        let engine =
+            RustRendererEngine::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fonts"));
+        for text in ["ПРИВЕТ", "HELLO"] {
+            let draw = |angle| {
+                let mut blocks = [TextBlock {
+                    bbox: [40, 30, 260, 250],
+                    original_text: "原文".into(),
+                    translated_text: text.into(),
+                    angle,
+                    font_size: Some(24),
+                    bg_style: "box".into(),
+                    bg_color: Some("#FFDDBB".into()),
+                    stroke_color: Some("#662222".into()),
+                    stroke_width: Some(2),
+                    ..Default::default()
+                }];
+                let img = image::RgbImage::from_pixel(300, 280, image::Rgb([255; 3]));
+                let result = engine
+                    .render_page(&img, &mut blocks, &RenderOptions::default())
+                    .unwrap();
+                let mut buf = std::io::Cursor::new(vec![]);
+                result
+                    .rendered
+                    .write_to(&mut buf, image::ImageFormat::Png)
+                    .unwrap();
+                image::load_from_memory(&buf.into_inner())
+                    .unwrap()
+                    .to_rgb8()
+            };
+            let straight = draw(0.);
+            for angle in [30., -30.] {
+                let rotated = draw(angle);
+                assert!(straight != rotated, "angle ignored");
+                let mut slope = 0i64;
+                for (x, y, _) in rotated.enumerate_pixels().filter(|(_, _, p)| p[2] < 245) {
+                    assert!((40..260).contains(&x) && (30..250).contains(&y));
+                    slope += (x as i64 - 150) * (y as i64 - 140);
+                }
+                assert!(slope as f32 * angle < 0., "CSS uses rotate(-angle)");
+            }
+        }
     }
 
     #[test]

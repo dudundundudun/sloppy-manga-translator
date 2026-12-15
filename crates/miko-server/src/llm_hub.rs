@@ -1,4 +1,4 @@
-use crate::{bootstrap, AppState};
+use crate::{bootstrap, updates, AppState};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
@@ -424,6 +424,49 @@ fn format_eta_short(secs: u64) -> String {
     }
 }
 
+struct Downloaded {
+    paths: Vec<PathBuf>,
+    relative: Vec<String>,
+    changes: Vec<(PathBuf, PathBuf)>,
+}
+
+fn validate_gguf(path: &Path, size: u64) -> Result<(), String> {
+    use std::io::Read;
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut header = [0u8; 24];
+    if len < 24
+        || (size != 0 && len != size)
+        || file.read_exact(&mut header).is_err()
+        || &header[..4] != b"GGUF"
+        || !matches!(u32::from_le_bytes(header[4..8].try_into().unwrap()), 2 | 3)
+        || u64::from_le_bytes(header[8..16].try_into().unwrap()) == 0
+    {
+        return Err(format!(
+            "Неверный размер или заголовок GGUF — {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn check_parts(files: &[String]) -> Result<(), String> {
+    let first = files.first().ok_or("Пустой список файлов GGUF")?;
+    if let Some((stem, _, count)) = parse_split_gguf_part(first) {
+        if files.len() != count as usize
+            || files
+                .iter()
+                .enumerate()
+                .any(|(i, f)| parse_split_gguf_part(f) != Some((stem.clone(), i as u32 + 1, count)))
+        {
+            return Err("Нужны все части одной модели GGUF в порядке нумерации".into());
+        }
+    } else if files.len() != 1 {
+        return Err("Выберите одну модель GGUF".into());
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_hf_files_with_resume(
     state: &Arc<AppState>,
@@ -435,7 +478,14 @@ async fn download_hf_files_with_resume(
     hf_token: Option<&str>,
     display_model: &str,
     target_backend: &str,
-) -> Result<(Vec<PathBuf>, Vec<String>), String> {
+) -> Result<Downloaded, String> {
+    check_parts(files)?;
+    let partials = state
+        .base_dir
+        .join("models/.partial")
+        .join(sanitize_repo_subdir(repo));
+    fs::create_dir_all(&partials).map_err(|e| e.to_string())?;
+    let mut changes = Vec::new();
     let gguf_root = state.base_dir.join("models").join("gguf");
     fs::create_dir_all(&gguf_root)
         .map_err(|e| format!("Не удалось создать папку models/gguf: {e}"))?;
@@ -452,7 +502,27 @@ async fn download_hf_files_with_resume(
 
     let mut local_paths = Vec::with_capacity(files.len());
     let mut rel_paths = Vec::with_capacity(files.len());
-    let total_known_all: u64 = expected_sizes.iter().sum();
+    let total_known_all = expected_sizes
+        .iter()
+        .try_fold(0u64, |n, s| n.checked_add(*s))
+        .ok_or("Слишком большой размер GGUF")?;
+    let needed = files
+        .iter()
+        .zip(expected_sizes)
+        .map(|(f, size)| {
+            let leaf = Path::new(f).file_name().unwrap_or_default();
+            if target_dir
+                .join(leaf)
+                .metadata()
+                .is_ok_and(|m| m.len() == *size)
+            {
+                return 0;
+            }
+            let part = partials.join(format!("{}.part", leaf.to_string_lossy()));
+            size.saturating_sub(part.metadata().map(|m| m.len()).unwrap_or(0))
+        })
+        .sum();
+    updates::check_space(&partials, needed)?;
     let mut finished_prior_bytes: u64 = 0;
 
     for (idx, rfilename) in files.iter().enumerate() {
@@ -463,7 +533,7 @@ async fn download_hf_files_with_resume(
             .filter(|s| !s.is_empty() && *s != "." && *s != "..")
             .ok_or_else(|| format!("Некорректное имя файла: '{valid_rf}'"))?;
         let final_path = target_dir.join(leaf);
-        let part_path = target_dir.join(format!("{leaf}.part"));
+        let part_path = partials.join(format!("{leaf}.part"));
         let rel_str = final_path
             .strip_prefix(&gguf_root)
             .map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -472,29 +542,35 @@ async fn download_hf_files_with_resume(
         let exp_sha = expected_sha256s.get(idx).and_then(|o| o.as_deref());
         let exp_sz = expected_sizes.get(idx).copied().unwrap_or(0);
 
+        if exp_sha.is_none()
+            && final_path.is_file()
+            && exp_sz != final_path.metadata().map_err(|e| e.to_string())?.len()
+            && target_backend == "download_only"
+        {
+            return Err(format!(
+                "Нет SHA-256 для замены существующего {leaf} без запуска"
+            ));
+        }
         let mut already_ok = false;
-        if final_path.is_file() {
-            let actual_len = final_path.metadata().map(|m| m.len()).unwrap_or(0);
-            if actual_len > 50 * 1024 * 1024 && (exp_sz == 0 || actual_len == exp_sz) {
-                if let Some(sha) = exp_sha {
-                    if let Ok(mut st) = state.ollama_pull_state.write() {
-                        st.message = format!("Проверка кэша SHA-256 ({leaf})...");
-                    }
-                    let fp_clone = final_path.clone();
-                    if let Ok(Ok(actual_sha)) =
-                        tokio::task::spawn_blocking(move || bootstrap::compute_file_sha256(&fp_clone))
-                            .await
-                    {
-                        if actual_sha.eq_ignore_ascii_case(sha) {
-                            already_ok = true;
-                        }
-                    }
-                } else {
-                    already_ok = true;
+        if final_path.is_file()
+            && (exp_sz > 0 || exp_sha.is_some())
+            && validate_gguf(&final_path, exp_sz).is_ok()
+        {
+            if let Some(sha) = exp_sha {
+                if let Ok(mut st) = state.ollama_pull_state.write() {
+                    st.message = format!("Проверка кэша SHA-256 ({leaf})...");
                 }
-            }
-            if !already_ok {
-                let _ = fs::remove_file(&final_path);
+                let fp_clone = final_path.clone();
+                if let Ok(Ok(actual_sha)) =
+                    tokio::task::spawn_blocking(move || bootstrap::compute_file_sha256(&fp_clone))
+                        .await
+                {
+                    if actual_sha.eq_ignore_ascii_case(sha) {
+                        already_ok = true;
+                    }
+                }
+            } else {
+                already_ok = true;
             }
         }
 
@@ -531,14 +607,6 @@ async fn download_hf_files_with_resume(
                 .map_err(|e| format!("Ошибка сети при скачивании {leaf}: {e}"))?;
 
             if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-                if exp_sz > 0 && existing_len == exp_sz {
-                    fs::rename(&part_path, &final_path)
-                        .map_err(|e| format!("Ошибка переименования {leaf}: {e}"))?;
-                    finished_prior_bytes += existing_len;
-                    local_paths.push(final_path);
-                    rel_paths.push(rel_str);
-                    continue;
-                }
                 let _ = fs::remove_file(&part_path);
                 existing_len = 0;
                 let mut retry_req = client
@@ -568,6 +636,10 @@ async fn download_hf_files_with_resume(
                 .content_length()
                 .map(|cl| cl + existing_len)
                 .unwrap_or(exp_sz);
+            if file_total == 0 || (exp_sz > 0 && file_total != exp_sz) {
+                return Err(format!("Неверный размер загрузки {leaf}"));
+            }
+            updates::check_space(&partials, file_total.saturating_sub(existing_len))?;
             let overall_total = if total_known_all > 0 {
                 total_known_all
             } else {
@@ -650,20 +722,21 @@ async fn download_hf_files_with_resume(
                     st.message = format!("Проверка целостности SHA-256 ({leaf})...");
                 }
                 let p_clone = part_path.clone();
-                let actual = tokio::task::spawn_blocking(move || bootstrap::compute_file_sha256(&p_clone))
-                    .await
-                    .map_err(|e| format!("Ошибка потока проверки SHA-256: {e}"))??;
+                let actual =
+                    tokio::task::spawn_blocking(move || bootstrap::compute_file_sha256(&p_clone))
+                        .await
+                        .map_err(|e| format!("Ошибка потока проверки SHA-256: {e}"))??;
                 if !actual.eq_ignore_ascii_case(sha) {
                     let _ = fs::remove_file(&part_path);
                     return Err(format!("Контрольная сумма SHA-256 не совпала для {leaf}"));
                 }
             }
 
-            if final_path.exists() {
-                let _ = fs::remove_file(&final_path);
+            if let Err(err) = validate_gguf(&part_path, file_total) {
+                let _ = fs::remove_file(&part_path);
+                return Err(err);
             }
-            fs::rename(&part_path, &final_path)
-                .map_err(|e| format!("Ошибка сохранения {leaf}: {e}"))?;
+            changes.push((part_path, final_path.clone()));
             finished_prior_bytes += file_done;
         } else {
             finished_prior_bytes += final_path.metadata().map(|m| m.len()).unwrap_or(exp_sz);
@@ -673,7 +746,11 @@ async fn download_hf_files_with_resume(
         rel_paths.push(rel_str);
     }
 
-    Ok((local_paths, rel_paths))
+    Ok(Downloaded {
+        paths: local_paths,
+        relative: rel_paths,
+        changes,
+    })
 }
 
 fn urlencoding_segment(seg: &str) -> String {
@@ -785,7 +862,12 @@ async fn import_gguf_into_ollama(
 
     if delete_after_import {
         for p in all_local_files {
-            let _ = fs::remove_file(p);
+            fs::remove_file(p).map_err(|e| {
+                format!(
+                    "Модель импортирована, удалить {} не удалось: {e}",
+                    p.display()
+                )
+            })?;
             if let Some(parent) = p.parent() {
                 if parent != gguf_dir {
                     let _ = fs::remove_dir(parent);
@@ -937,6 +1019,13 @@ pub async fn post_hf_download(
         }
     }
 
+    let Ok(download_slot) = state.download_slot.clone().try_lock_owned() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"detail":"Уже выполняется загрузка GGUF"})),
+        )
+            .into_response();
+    };
     state.hf_cancel_flag.store(false, Ordering::SeqCst);
     let disp_name = clean_files[0].clone();
     {
@@ -968,6 +1057,7 @@ pub async fn post_hf_download(
     let backend_resp = backend.clone();
 
     tokio::spawn(async move {
+        let _slot = download_slot;
         let res = execute_hf_download_pipeline(
             &bg_state,
             &repo,
@@ -1041,7 +1131,11 @@ async fn execute_hf_download_pipeline(
     }
 
     let dl_client = build_direct_http_client(7200);
-    let (local_paths, rel_paths) = download_hf_files_with_resume(
+    let Downloaded {
+        paths: local_paths,
+        relative: rel_paths,
+        changes,
+    } = download_hf_files_with_resume(
         state,
         &dl_client,
         repo,
@@ -1054,23 +1148,49 @@ async fn execute_hf_download_pipeline(
     )
     .await?;
 
-    let primary_path = local_paths
-        .first()
-        .ok_or_else(|| "Пустой список скачанных файлов".to_string())?;
     let primary_rel = rel_paths
         .first()
         .ok_or_else(|| "Пустой список относительных путей".to_string())?;
 
     let eff_num_ctx = num_ctx_override
         .filter(|&v| v >= 1024)
-        .unwrap_or_else(|| {
-            state
-                .config
-                .read()
-                .map(|c| c.local_num_ctx)
-                .unwrap_or(4096)
-        });
+        .unwrap_or_else(|| state.config.read().map(|c| c.local_num_ctx).unwrap_or(4096));
 
+    let manager = state.translator.llamacpp();
+    let lease = manager
+        .acquire_device(format!("Проверка GGUF · {primary_rel}"))
+        .await;
+    if state.hf_cancel_flag.load(Ordering::SeqCst) {
+        return Err("CANCELLED".into());
+    }
+    let stage = updates::Stage::new(&state.base_dir.join("models"))?;
+    let mut staged = Vec::new();
+    let mut publish = Vec::new();
+    for dest in &local_paths {
+        let src = changes.iter().find(|(_, p)| p == dest).map(|(s, _)| s);
+        let candidate = stage.0.join(dest.file_name().ok_or("Нет имени GGUF")?);
+        if let Some(part) = src {
+            fs::rename(part, &candidate).map_err(|e| e.to_string())?;
+            publish.push((candidate.clone(), dest.clone()));
+        } else {
+            updates::link_or_copy(dest, &candidate).map_err(|e| e.to_string())?;
+        }
+        staged.push(candidate);
+    }
+    if target_backend == "llamacpp"
+        && !is_auxiliary_mmproj(primary_rel)
+        && !is_auxiliary_mtp(primary_rel)
+    {
+        if let Ok(mut st) = state.ollama_pull_state.write() {
+            st.message = "Пробная загрузка GGUF в llama.cpp…".into();
+        }
+        manager
+            .probe_candidate(&lease, primary_rel, &staged, eff_num_ctx)
+            .await?;
+    }
+    if state.hf_cancel_flag.load(Ordering::SeqCst) {
+        return Err("CANCELLED".into());
+    }
     let final_model_id = if target_backend == "ollama" {
         let quant = extract_gguf_quant(primary_rel);
         let tag = custom_ollama_tag
@@ -1085,12 +1205,12 @@ async fn execute_hf_download_pipeline(
         }
         import_gguf_into_ollama(
             state,
-            primary_path,
-            &local_paths,
+            &staged[0],
+            &staged,
             &tag,
             &format!("{repo}/{primary_rel}"),
             eff_num_ctx,
-            delete_gguf_after_import,
+            false,
         )
         .await?;
         format!("ollama::{tag}")
@@ -1098,6 +1218,21 @@ async fn execute_hf_download_pipeline(
         format!("llamacpp::{primary_rel}")
     };
 
+    if target_backend == "ollama" && delete_gguf_after_import {
+        // New candidates disappear with the stage. Remove only verified cache hits on explicit request.
+        if publish.is_empty() {
+            manager.stop_locked(&lease).await;
+            let (status, details) = crate::compat::delete_gguf_files(primary_rel, local_paths);
+            if !status.is_success() {
+                return Err(format!("Модель импортирована. {}", details["detail"]));
+            }
+        }
+    } else if !publish.is_empty() {
+        if publish.iter().any(|(_, dest)| dest.exists()) {
+            manager.stop_locked(&lease).await;
+        }
+        updates::Update::publish(&publish)?.commit();
+    }
     let is_pure_ocr = final_model_id.to_ascii_lowercase().contains("glm-ocr");
     if (set_as_default && !is_pure_ocr && target_backend != "download_only") || set_as_fallback {
         if let Ok(mut cfg) = state.config.write() {
@@ -1123,7 +1258,9 @@ pub async fn post_hf_import_ollama(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<HfImportOllamaPayload>,
 ) -> Response {
-    let Ok((primary_path, _, all_shards)) = state.translator.llamacpp().resolve_gguf_path(&payload.rel_path) else {
+    let manager = state.translator.llamacpp();
+    let lease = manager.acquire_device("Импорт в Ollama").await;
+    let Ok((primary_path, _, all_shards)) = manager.resolve_gguf_path(&payload.rel_path) else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "detail": format!("Файл GGUF '{}' не найден в models/gguf/", payload.rel_path) })),
@@ -1160,7 +1297,7 @@ pub async fn post_hf_import_ollama(
             .as_deref()
             .is_some_and(|m| m.eq_ignore_ascii_case(payload.rel_path.trim()))
         {
-            state.translator.stop_llamacpp_server().await;
+            manager.stop_locked(&lease).await;
         }
     }
 
@@ -1258,6 +1395,13 @@ pub async fn post_smart_pull_model(
     let del_after = payload.delete_gguf_after_ollama_import.unwrap_or(true);
 
     if let Some((repo, def_file, quant_hint, custom_tag)) = hf_target {
+        let Ok(download_slot) = state.download_slot.clone().try_lock_owned() else {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"detail":"Уже выполняется загрузка GGUF"})),
+            )
+                .into_response();
+        };
         state.hf_cancel_flag.store(false, Ordering::SeqCst);
         {
             let mut st = state
@@ -1282,6 +1426,7 @@ pub async fn post_smart_pull_model(
         let hf_tok = resolve_effective_hf_token(&state, None);
         let backend_resp = backend.clone();
         tokio::spawn(async move {
+            let _slot = download_slot;
             let api_client = build_direct_http_client(20);
             let res = match resolve_curated_or_hf_files(
                 &api_client,
@@ -1527,9 +1672,9 @@ pub async fn post_llamacpp_warmup(
 
 pub async fn post_install_llamacpp(State(state): State<Arc<AppState>>) -> Response {
     {
-        let st = state
+        let mut st = state
             .llamacpp_install_state
-            .read()
+            .write()
             .unwrap_or_else(|e| e.into_inner());
         if st.status == "running" {
             return (
@@ -1538,12 +1683,6 @@ pub async fn post_install_llamacpp(State(state): State<Arc<AppState>>) -> Respon
             )
                 .into_response();
         }
-    }
-    {
-        let mut st = state
-            .llamacpp_install_state
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
         *st = LlamaInstallProgress {
             status: "running".to_string(),
             progress_pct: 2,
@@ -1580,6 +1719,7 @@ pub async fn post_install_llamacpp(State(state): State<Arc<AppState>>) -> Respon
 
 #[derive(Debug, Clone)]
 struct GitHubReleaseAsset {
+    digest: Option<String>,
     name: String,
     url: String,
     size: u64,
@@ -1780,6 +1920,7 @@ fn parse_github_releases_json(val: &Value) -> Vec<GitHubReleaseInfo> {
                 arr.iter()
                     .filter_map(|a| {
                         Some(GitHubReleaseAsset {
+                            digest: a.get("digest").and_then(Value::as_str).map(str::to_owned),
                             name: a.get("name")?.as_str()?.to_string(),
                             url: a.get("browser_download_url")?.as_str()?.to_string(),
                             size: a.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
@@ -1802,6 +1943,55 @@ fn parse_github_releases_json(val: &Value) -> Vec<GitHubReleaseInfo> {
         parse_one(val).into_iter().collect()
     } else {
         Vec::new()
+    }
+}
+
+fn verify_asset(asset: &GitHubReleaseAsset, path: &Path) -> Result<(), String> {
+    let expected = asset
+        .digest
+        .as_deref()
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .filter(|s| s.len() == 64)
+        .ok_or_else(|| format!("У {} отсутствует SHA-256 от GitHub", asset.name))?;
+    if asset.size == 0
+        || path.metadata().map_err(|e| e.to_string())?.len() != asset.size
+        || !bootstrap::compute_file_sha256(path)?.eq_ignore_ascii_case(expected)
+    {
+        return Err(format!("Ошибка размера или SHA-256 архива {}", asset.name));
+    }
+    Ok(())
+}
+
+fn probe_binary(dir: &Path) -> Result<(), String> {
+    let mut cmd = Command::new(dir.join("llama-server.exe"));
+    cmd.current_dir(dir)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Пробный запуск llama.cpp: {e}"))?;
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(format!("Пробный запуск llama.cpp: {status}"))
+            };
+        }
+        if start.elapsed() > Duration::from_secs(30) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Превышено время запуска llama.cpp".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -1849,14 +2039,30 @@ async fn install_llamacpp_pipeline(state: &Arc<AppState>) -> Result<String, Stri
         st.message = format!("Найден релиз {tag_name} — подготовка загрузки...");
     }
 
-    state.translator.stop_llamacpp_server().await;
-
-    let tools_dir = state.base_dir.join("tools").join("llama_cpp");
-    let dl_dir = tools_dir.join("_dl");
+    let tools = state.base_dir.join("tools");
+    let stage = updates::Stage::new(&tools)?;
+    let tools_dir = stage.0.join("llama_cpp");
+    let dl_dir = stage.0.join("_dl");
+    updates::check_space(
+        &tools,
+        selected.iter().fold(0u64, |size, a| {
+            size.saturating_add(a.size.saturating_mul(5))
+        }),
+    )?;
     fs::create_dir_all(&dl_dir).map_err(|e| e.to_string())?;
 
     let total_assets = selected.len();
     for (idx, asset) in selected.iter().enumerate() {
+        if asset.name.contains(['/', '\\', ':'])
+            || !asset.name.ends_with(".zip")
+            || asset.digest.is_none()
+            || asset.size == 0
+        {
+            return Err(format!(
+                "Неполные данные архива или отсутствует SHA-256: {}",
+                asset.name
+            ));
+        }
         let zip_path = dl_dir.join(&asset.name);
         let part_path = dl_dir.join(format!("{}.part", asset.name));
         let mut resp = client
@@ -1908,9 +2114,7 @@ async fn install_llamacpp_pipeline(state: &Arc<AppState>) -> Result<String, Stri
         }
         f.flush().map_err(|e| e.to_string())?;
         drop(f);
-        if zip_path.exists() {
-            let _ = fs::remove_file(&zip_path);
-        }
+        verify_asset(asset, &part_path)?;
         fs::rename(&part_path, &zip_path).map_err(|e| e.to_string())?;
 
         if let Ok(mut st) = state.llamacpp_install_state.write() {
@@ -1931,6 +2135,36 @@ async fn install_llamacpp_pipeline(state: &Arc<AppState>) -> Result<String, Stri
     if !tools_dir.join("llama-server.exe").is_file() {
         return Err("В распакованном архиве llama.cpp не найден llama-server.exe".to_string());
     }
+    let candidate = tools_dir.clone();
+    tokio::task::spawn_blocking(move || probe_binary(&candidate))
+        .await
+        .map_err(|e| e.to_string())??;
+    let manager = state.translator.llamacpp();
+    let lease = manager.acquire_device("Обновление llama.cpp").await;
+    manager.stop_locked(&lease).await;
+    let live = tools.join("llama_cpp");
+    let previous = tools.join(format!(
+        "llama_cpp.previous-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let replacing = live.is_dir();
+    if replacing {
+        fs::rename(&live, &previous).map_err(|e| format!("Не удалось сохранить llama.cpp: {e}"))?;
+    }
+    if let Err(e) = fs::rename(&tools_dir, &live) {
+        if replacing {
+            fs::rename(&previous, &live).map_err(|err| {
+                format!(
+                    "Ошибка замены {e}, откат {err}, копия {}",
+                    previous.display()
+                )
+            })?;
+        }
+        return Err(e.to_string());
+    }
     Ok(tag_name)
 }
 
@@ -1938,9 +2172,32 @@ async fn install_llamacpp_pipeline(state: &Arc<AppState>) -> Result<String, Stri
 mod tests {
     use super::*;
 
+    #[test]
+    fn reject_incomplete_gguf_and_unsigned_or_damaged_asset() {
+        let stage = updates::Stage::new(&std::env::temp_dir()).unwrap();
+        let f = stage.0.join("candidate");
+        fs::write(&f, b"abc").unwrap();
+        assert!(validate_gguf(&f, 3).is_err());
+        let mut asset = mk_asset("candidate.zip");
+        asset.size = 3;
+        assert!(verify_asset(&asset, &f).is_err());
+        asset.digest =
+            Some("sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into());
+        verify_asset(&asset, &f).unwrap();
+        fs::write(&f, b"abd").unwrap();
+        assert!(verify_asset(&asset, &f).is_err());
+        let parts = vec![
+            "a-00001-of-00002.gguf".to_string(),
+            "a-00002-of-00002.gguf".to_string(),
+        ];
+        assert!(check_parts(&parts[..1]).is_err());
+        check_parts(&parts).unwrap();
+    }
+
     fn mk_asset(name: &str) -> GitHubReleaseAsset {
         GitHubReleaseAsset {
             name: name.to_string(),
+            digest: None,
             url: format!("https://example.invalid/{name}"),
             size: 1024,
         }

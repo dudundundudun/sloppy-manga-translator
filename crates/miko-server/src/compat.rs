@@ -28,32 +28,11 @@ pub fn append_log_to_disk(base_dir: &Path, message: &str) {
     }
 }
 
-pub async fn ux_telemetry_record() -> Json<Value> {
-    Json(json!({"status": "ok"}))
-}
-
-pub async fn ux_telemetry_report() -> Json<Value> {
-    Json(json!({
-        "status": "ok",
-        "total_events": 0,
-        "summary": {}
-    }))
-}
-
-pub async fn ux_telemetry_clear() -> Json<Value> {
-    Json(json!({"status": "ok"}))
-}
-
-pub async fn ux_telemetry_open_report(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let logs_dir = state.base_dir.join("logs");
-    let _ = fs::create_dir_all(&logs_dir);
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("explorer.exe")
-            .arg(&logs_dir)
-            .spawn();
-    }
-    Json(json!({"status": "ok"}))
+pub async fn telemetry_disabled() -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({"status":"disabled","detail":"Сбор событий отключён"})),
+    )
 }
 
 pub async fn get_diagnostics_report(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -71,6 +50,9 @@ pub async fn get_diagnostics_report(State(state): State<Arc<AppState>>) -> Json<
     Json(json!({
         "status": "ok",
         "runtime": "rust",
+        "anonymous_text": format!("Miko Studio {} (Rust, {})\nStartup {} ms\nUptime {} s\nRecent log lines {}\nCUDA build {}",
+            crate::APP_VERSION_RS,std::env::consts::OS,state.startup_ms,state.started_at.elapsed().as_secs(),
+            tail_lines.len(),state.get_ort_inventory().cuda_ep_compiled),
         "log_path": log_path.to_string_lossy(),
         "recent_logs": tail_lines,
         "report_text": tail_lines.join("\n"),
@@ -128,47 +110,41 @@ pub async fn open_folder_report(
     State(state): State<Arc<AppState>>,
     Query(q): Query<OpenReportQuery>,
 ) -> Response {
-    if let Err(err) = reject_unc_path(Some(&q.folder_path), "folder_path") {
+    let lang = q.target_lang.as_deref().unwrap_or("ru");
+    let (_, out) = match crate::chapter_book::paths(&state, &q.folder_path, lang) {
+        Ok(paths) => paths,
+        Err(e) => return e.into_response(),
+    };
+    let report_path = out.join("TRANSLATION_REPORT.txt");
+    if !report_path.is_file()
+        || !state.allowed_roots.is_within_allowed_roots(&report_path)
+        || !fs::read_to_string(&report_path).is_ok_and(|s| !s.trim().is_empty())
+    {
         return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"detail": err.to_string()})),
+            StatusCode::NOT_FOUND,
+            Json(json!({"detail":"Нет отчёта для этой главы и языка"})),
         )
             .into_response();
-    }
-    let src_dir = folder_job::unwrap_source_folder(Path::new(q.folder_path.trim()));
-    if !state.allowed_roots.is_within_allowed_roots(&src_dir) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"detail": "Папка вне разрешённых директорий"})),
-        )
-            .into_response();
-    }
-    let t_lang = q.target_lang.unwrap_or_else(|| "en".to_string());
-    let out_dir = folder_job::output_dir_for_folder(&src_dir, &t_lang);
-    let _ = fs::create_dir_all(&out_dir);
-    let report_path = out_dir.join("TRANSLATION_REPORT.txt");
-    if !report_path.is_file() {
-        let manifest = folder_job::load_manifest(&out_dir);
-        let pages_cnt = manifest["pages"].as_object().map(|m| m.len()).unwrap_or(0);
-        let fallback_txt = format!(
-            "Miko-chan Manga Studio (Rust) — Сводка главы\nИсходная папка: {}\nПапка перевода: {}\nСохранено переведённых страниц в кэше: {}\n",
-            src_dir.display(),
-            out_dir.display(),
-            pages_cnt
-        );
-        let _ = fs::write(&report_path, fallback_txt);
     }
     #[cfg(windows)]
+    if let Err(err) = std::process::Command::new("notepad.exe")
+        .arg(&report_path)
+        .spawn()
     {
-        let _ = std::process::Command::new("notepad.exe")
-            .arg(&report_path)
-            .spawn();
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"detail":err.to_string()})),
+        )
+            .into_response();
     }
-    Json(json!({
-        "status": "ok",
-        "report_path": report_path.to_string_lossy()
-    }))
-    .into_response()
+    #[cfg(not(windows))]
+    return (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({"detail":"Блокнот доступен в Windows"})),
+    )
+        .into_response();
+    #[cfg(windows)]
+    Json(json!({"status":"ok","report_path":report_path})).into_response()
 }
 
 pub async fn get_model_storage(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -287,6 +263,50 @@ pub struct DeleteModelPayload {
     pub category: Option<String>,
 }
 
+pub(crate) fn delete_gguf_files(rel: &str, shards: Vec<PathBuf>) -> (StatusCode, Value) {
+    let mut files = Vec::new();
+    let mut errors = Vec::new();
+    for path in shards
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let error = fs::remove_file(&path).err().map(|e| e.to_string());
+        if let Some(e) = &error {
+            errors.push(format!("{name} — {e}"));
+        }
+        files.push(json!({"name":name,"deleted":error.is_none(),"error":error}));
+    }
+    if errors.is_empty() {
+        (
+            StatusCode::OK,
+            json!({"status":"ok","deleted":rel,"files":files}),
+        )
+    } else {
+        let status = if files.len() == errors.len() {
+            "error"
+        } else {
+            "partial"
+        };
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"status":status,"files":files,"detail":format!("Не удалось удалить {}",errors.join(", "))}),
+        )
+    }
+}
+
+#[test]
+fn partial_gguf_deletion_has_per_file_results() {
+    let stage = crate::updates::Stage::new(&std::env::temp_dir()).unwrap();
+    let f = stage.0.join("first.gguf");
+    fs::write(&f, "a").unwrap();
+    let (code, body) = delete_gguf_files("first", vec![f.clone(), f, stage.0.join("second.gguf")]);
+    assert!(!code.is_success());
+    assert_eq!(body["status"], "partial");
+    assert_eq!(body["files"][0]["deleted"], true);
+    assert_eq!(body["files"][1]["deleted"], false);
+}
+
 pub async fn post_delete_model(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<DeleteModelPayload>,
@@ -294,32 +314,34 @@ pub async fn post_delete_model(
     let raw_id = payload.model_id.trim();
     if payload.category.as_deref() == Some("gguf") || raw_id.starts_with("llamacpp::") {
         let rel = raw_id.strip_prefix("llamacpp::").unwrap_or(raw_id);
-        let Ok((primary, _, shards)) = state.translator.llamacpp().resolve_gguf_path(rel) else {
+        let manager = state.translator.llamacpp();
+        let lease = manager
+            .acquire_device(format!("Удаление GGUF · {rel}"))
+            .await;
+        let Ok((primary, _, shards)) = manager.resolve_gguf_path(rel) else {
             return (
                 StatusCode::NOT_FOUND,
                 Json(json!({"detail": format!("GGUF файл '{rel}' не найден")})),
             )
                 .into_response();
         };
-        let st_info = state.translator.llamacpp().status().await;
+        let st_info = manager.status().await;
         if st_info
             .active_model
             .as_deref()
-            .is_some_and(|m| m.eq_ignore_ascii_case(rel))
+            .and_then(|m| manager.resolve_gguf_path(m).ok())
+            .is_some_and(|(path, _, _)| shards.contains(&path))
+            || (st_info.projector_active && rel.to_lowercase().contains("mmproj"))
         {
-            state.translator.stop_llamacpp_server().await;
+            manager.stop_locked(&lease).await;
         }
-        let gguf_root = state.base_dir.join("models").join("gguf");
-        for p in shards {
-            let _ = fs::remove_file(&p);
-        }
-        let _ = fs::remove_file(&primary);
+        let (status, body) = delete_gguf_files(rel, shards);
         if let Some(parent) = primary.parent() {
-            if parent != gguf_root {
+            if parent != fs::canonicalize(state.base_dir.join("models/gguf")).unwrap_or_default() {
                 let _ = fs::remove_dir(parent);
             }
         }
-        return Json(json!({"status": "ok", "deleted": rel})).into_response();
+        return (status, Json(body)).into_response();
     }
 
     let clean = raw_id.strip_prefix("ollama::").unwrap_or(raw_id);
@@ -439,8 +461,9 @@ pub struct ShortenBlockPayload {
     pub expected_revision: Option<u64>,
     pub block_id: Option<i64>,
     pub text: Option<String>,
-    #[allow(dead_code)]
     pub original_text: Option<String>,
+    #[serde(default)]
+    pub translation_local: bool,
     pub source_path: Option<String>,
     pub dest_path: Option<String>,
     pub target_lang: Option<String>,
@@ -452,6 +475,22 @@ pub struct ShortenBlockPayload {
     pub image_format: Option<String>,
     #[serde(default)]
     pub blocks: Vec<TextBlock>,
+}
+
+// Shortening sends the draft as the primary input. A neutral translation of
+// a local-only source is still local, even if the draft itself looks harmless.
+fn shortening_url<'a>(
+    cfg: &'a miko_core::AppConfig,
+    source: &str,
+    local: bool,
+    canon: &miko_translator::CanonDb,
+) -> &'a str {
+    if cfg.preflight_nsfw_split && (local || miko_translator::is_explicit_nsfw_line(canon, source))
+    {
+        ""
+    } else {
+        &cfg.unsloth_url
+    }
 }
 
 pub async fn shorten_block_text(
@@ -478,12 +517,21 @@ pub async fn shorten_block_text(
         .config
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .clone();
+        .translation_snapshot();
     let t_lang = payload.target_lang.unwrap_or_else(|| "ru".to_string());
+    let source = target_idx
+        .map(|i| payload.blocks[i].original_text.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or(payload.original_text.as_deref())
+        .unwrap_or("");
+    let overrides = state.db.load_canon_overrides("en").unwrap_or_default();
+    let canon = miko_translator::merge_overrides(miko_translator::builtin_canon_en(), &overrides);
     let shorten_sys = format!(
         "Rewrite each input comic dialogue line in language '{t_lang}' to be ~30% shorter in character length while preserving the exact meaning, character voice, and emotional tone. Return ONLY the JSON mapping with shortened lines."
     );
     let shorten_prompt_cfg = miko_translator::PromptConfig {
+        split_nsfw_phrases_to_local: cfg.preflight_nsfw_split,
+        canon_overrides: overrides,
         anti_censorship: cfg.anti_censorship_prompt,
         anti_censorship_custom_prompt: cfg.anti_censorship_custom_prompt.clone(),
         custom_system_prompt: shorten_sys,
@@ -491,7 +539,9 @@ pub async fn shorten_block_text(
         adult_canon_en: cfg.adult_canon_en,
         ..Default::default()
     };
-    let shortened = match state
+    let local = payload.translation_local
+        || target_idx.is_some_and(|i| payload.blocks[i].translation_local);
+    let (shortened, translation_local) = match state
         .translator
         .translate_single_text_with_prompts(
             &current_tr,
@@ -499,7 +549,7 @@ pub async fn shorten_block_text(
             &cfg.selected_model,
             &cfg.local_fallback_model_multilang,
             cfg.cloud_only_no_local_fallback,
-            &cfg.unsloth_url,
+            shortening_url(&cfg, source, local, &canon),
             &cfg.unsloth_api_key,
             &[],
             &shorten_prompt_cfg,
@@ -508,11 +558,14 @@ pub async fn shorten_block_text(
         )
         .await
     {
-        Ok((s, _)) if !s.trim().is_empty() => s.trim().to_string(),
-        _ => current_tr.clone(),
+        Ok((s, res)) if !s.trim().is_empty() => {
+            (s.trim().to_string(), res.blocks[0].translation_local)
+        }
+        _ => (current_tr.clone(), local),
     };
     if let Some(idx) = target_idx {
         payload.blocks[idx].translated_text = shortened.clone();
+        payload.blocks[idx].translation_local = translation_local;
     }
 
     let mut version = Value::Null;
@@ -550,6 +603,10 @@ pub async fn shorten_block_text(
             let ovf = payload.overflow_mode.unwrap_or(cfg.overflow_mode);
             match tokio::task::spawn_blocking(move || -> Result<_, String> {
                 let rgb = image::open(&src_p).map_err(|e| e.to_string())?.to_rgb8();
+                let _device = st_clone
+                    .translator
+                    .llamacpp()
+                    .acquire_device_blocking("Редактор · очистка");
                 let mut cguard = st_clone
                     .cleaner_engine
                     .lock()
@@ -628,94 +685,11 @@ pub async fn shorten_block_text(
         "version":version,
         "block_id": payload.block_id,
         "shortened_text": shortened,
+        "translation_local": translation_local,
         "blocks": payload.blocks,
         "translated_image": b64_img,
     }))
     .into_response()
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ChapterBookImportPayload {
-    pub folder_path: String,
-    pub target_lang: Option<String>,
-    pub book_text: Option<String>,
-}
-
-pub async fn chapter_book_import(
-    State(state): State<Arc<AppState>>,
-    Json(payload): Json<ChapterBookImportPayload>,
-) -> Response {
-    if let Err(err) = reject_unc_path(Some(&payload.folder_path), "folder_path") {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"detail": err.to_string()})),
-        )
-            .into_response();
-    }
-    let src_dir = folder_job::unwrap_source_folder(Path::new(payload.folder_path.trim()));
-    if !state.allowed_roots.is_within_allowed_roots(&src_dir) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"detail": "Папка вне разрешённых директорий"})),
-        )
-            .into_response();
-    }
-    let t_lang = payload.target_lang.unwrap_or_else(|| "en".to_string());
-    let out_dir = folder_job::output_dir_for_folder(&src_dir, &t_lang);
-    let mut manifest = folder_job::load_manifest(&out_dir);
-    let text = payload.book_text.unwrap_or_default();
-
-    let mut cur_page = String::new();
-    let mut updated_blocks = 0usize;
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.starts_with("===") && line.ends_with("===") {
-            cur_page = line.trim_matches('=').trim().to_string();
-            continue;
-        }
-        if cur_page.is_empty() || !line.starts_with('[') {
-            continue;
-        }
-        let Some(close_br) = line.find(']') else {
-            continue;
-        };
-        let Ok(bid) = line[1..close_br].trim().parse::<i64>() else {
-            continue;
-        };
-        let rest = line[close_br + 1..].trim();
-        let new_tr = rest.split_once("||").map(|(_, r)| r.trim()).unwrap_or(rest);
-        if new_tr.is_empty() {
-            continue;
-        }
-        if let Some(arr) = manifest
-            .get_mut("pages")
-            .and_then(|p| p.get_mut(&cur_page))
-            .and_then(|pm| pm.get_mut("blocks"))
-            .and_then(|v| v.as_array_mut())
-        {
-            for b in arr.iter_mut() {
-                if b.get("id").and_then(|v| v.as_i64()) == Some(bid) {
-                    b["translated_text"] = json!(new_tr);
-                    updated_blocks += 1;
-                }
-            }
-        }
-    }
-    if let Err(e) = folder_job::save_manifest(&out_dir, &manifest) {
-        return store::failure(e);
-    }
-    Json(json!({
-        "status": "ok",
-        "updated_blocks": updated_blocks,
-    }))
-    .into_response()
-}
-
-pub async fn chapter_book_proofread(
-    State(state): State<Arc<AppState>>,
-    Json(payload): Json<ChapterBookImportPayload>,
-) -> Response {
-    chapter_book_import(State(state), Json(payload)).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -999,7 +973,7 @@ pub async fn chapter_qa_autofix(
         .config
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .clone();
+        .translation_snapshot();
     let threshold = payload.tiny_threshold_px.unwrap_or(14).clamp(9, 26);
     let min_target = payload
         .min_target_fs
@@ -1034,14 +1008,9 @@ pub async fn chapter_qa_autofix(
         Vec::new()
     };
     let canon_overrides = state.db.load_canon_overrides("en").unwrap_or_default();
-    let canon_db_opt = if is_en_canon {
-        Some(miko_translator::merge_overrides(
-            miko_translator::builtin_canon_en(),
-            &canon_overrides,
-        ))
-    } else {
-        None
-    };
+    let canon =
+        miko_translator::merge_overrides(miko_translator::builtin_canon_en(), &canon_overrides);
+    let canon_db_opt = is_en_canon.then_some(&canon);
 
     for img_path in &images {
         let fname = img_path
@@ -1063,7 +1032,7 @@ pub async fn chapter_qa_autofix(
             if b.is_deleted || b.translated_text.trim().is_empty() {
                 continue;
             }
-            if let Some(ref canon_db) = canon_db_opt {
+            if let Some(canon_db) = canon_db_opt {
                 let qa = miko_translator::lint_pair(
                     &b.original_text,
                     &b.translated_text,
@@ -1082,6 +1051,7 @@ pub async fn chapter_qa_autofix(
                         .filter_map(|i| i.hint_for_retry.clone())
                         .collect();
                     let retry_cfg = miko_translator::PromptConfig {
+                        split_nsfw_phrases_to_local: cfg.preflight_nsfw_split,
                         anti_censorship: cfg.anti_censorship_prompt,
                         anti_censorship_custom_prompt: cfg.anti_censorship_custom_prompt.clone(),
                         custom_system_prompt: cfg.custom_system_prompt.clone(),
@@ -1094,7 +1064,7 @@ pub async fn chapter_qa_autofix(
                         canon_overrides: canon_overrides.clone(),
                         ..Default::default()
                     };
-                    if let Ok((retr, _)) = state
+                    if let Ok((retr, res)) = state
                         .translator
                         .translate_single_text_with_prompts(
                             &b.original_text,
@@ -1113,6 +1083,7 @@ pub async fn chapter_qa_autofix(
                     {
                         if !retr.trim().is_empty() {
                             b.translated_text = retr.trim().to_string();
+                            b.translation_local = res.blocks[0].translation_local;
                             page_needs_fix = true;
                             fixed_blocks += 1;
                         }
@@ -1141,6 +1112,8 @@ pub async fn chapter_qa_autofix(
                         "Rewrite each input comic dialogue line in language '{t_lang}' to be ~35% shorter in character length for a narrow comic speech bubble while preserving the meaning and tone. Return ONLY the JSON mapping with shortened lines."
                     );
                     let shorten_prompt_cfg = miko_translator::PromptConfig {
+                        split_nsfw_phrases_to_local: cfg.preflight_nsfw_split,
+                        canon_overrides: canon_overrides.clone(),
                         anti_censorship: cfg.anti_censorship_prompt,
                         anti_censorship_custom_prompt: cfg.anti_censorship_custom_prompt.clone(),
                         custom_system_prompt: shorten_sys,
@@ -1148,7 +1121,7 @@ pub async fn chapter_qa_autofix(
                         adult_canon_en: cfg.adult_canon_en,
                         ..Default::default()
                     };
-                    if let Ok((short_s, _)) = state
+                    if let Ok((short_s, res)) = state
                         .translator
                         .translate_single_text_with_prompts(
                             &cur_line,
@@ -1156,7 +1129,7 @@ pub async fn chapter_qa_autofix(
                             &cfg.selected_model,
                             &cfg.local_fallback_model_multilang,
                             cfg.cloud_only_no_local_fallback,
-                            &cfg.unsloth_url,
+                            shortening_url(&cfg, &b.original_text, b.translation_local, &canon),
                             &cfg.unsloth_api_key,
                             &[],
                             &shorten_prompt_cfg,
@@ -1167,6 +1140,7 @@ pub async fn chapter_qa_autofix(
                     {
                         if !short_s.trim().is_empty() {
                             b.translated_text = short_s.trim().to_string();
+                            b.translation_local = res.blocks[0].translation_local;
                         }
                     }
                 }
@@ -1192,6 +1166,10 @@ pub async fn chapter_qa_autofix(
         let source_stamp = store::stamp(&src_p);
         match tokio::task::spawn_blocking(move || -> Result<(), String> {
             let rgb = image::open(&src_p).map_err(|e| e.to_string())?.to_rgb8();
+            let _device = st_cr
+                .translator
+                .llamacpp()
+                .acquire_device_blocking("Редактор · очистка");
             let mut cg = st_cr
                 .cleaner_engine
                 .lock()

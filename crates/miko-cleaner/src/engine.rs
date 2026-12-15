@@ -60,13 +60,15 @@ pub struct CleanTimings {
 }
 
 pub struct CleanPageResult {
-    pub cleaned: RgbImage,
+    pub cleaned: std::sync::Arc<RgbImage>,
     pub mask_nonzero: usize,
     pub blocks_cleaned: usize,
     pub timings: CleanTimings,
 }
 
 pub struct RustCleanerEngine {
+    pub warnings: Vec<String>,
+    lama_failed: bool,
     segmenter: Option<NeuralStrokeSegmenter>,
     lama: Option<AnimeLamaInpainter>,
     cache: CleanDiskCache,
@@ -1445,6 +1447,18 @@ fn repair_broken_bubble_walls(
 }
 
 impl RustCleanerEngine {
+    fn lama_result<T>(&mut self, result: Result<T, miko_ort::OrtError>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(e) => {
+                self.lama_failed = true;
+                let prefix = "Заполнение без нейросети после сбоя LaMa";
+                self.warnings.retain(|s| !s.starts_with(prefix));
+                self.warnings.push(format!("{prefix} — {e}"));
+                None
+            }
+        }
+    }
     pub fn load(base_dir: &Path, prefer_gpu: bool) -> Self {
         let cache_dir = base_dir.join(".miko").join("clean_cache");
         let cache = CleanDiskCache::new(cache_dir, 48, 240);
@@ -1452,6 +1466,13 @@ impl RustCleanerEngine {
         let seg_path = onnx_dir.join("comic_text_segmenter.onnx");
         let lama_path = onnx_dir.join("anime_lama.onnx");
 
+        let mut warnings = Vec::new();
+        if !seg_path.is_file() {
+            warnings.push("Контуры без нейросети — нет comic_text_segmenter.onnx".into());
+        }
+        if !lama_path.is_file() {
+            warnings.push("Заполнение без нейросети — нет anime_lama.onnx".into());
+        }
         let segmenter = if seg_path.is_file() {
             match NeuralStrokeSegmenter::load(&seg_path, prefer_gpu) {
                 Ok(seg) => {
@@ -1462,6 +1483,9 @@ impl RustCleanerEngine {
                     Some(seg)
                 }
                 Err(err) => {
+                    warnings.push(format!(
+                        "Контуры без нейросети — comic_text_segmenter: {err}"
+                    ));
                     tracing::warn!(
                         "Не удалось загрузить comic_text_segmenter.onnx ({}); работаем в CV-режиме",
                         err
@@ -1480,6 +1504,7 @@ impl RustCleanerEngine {
                     Some(inp)
                 }
                 Err(err) => {
+                    warnings.push(format!("Заполнение без нейросети — anime_lama: {err}"));
                     tracing::warn!(
                         "Не удалось загрузить anime_lama.onnx ({}); фоллбэк на Laplace SOR",
                         err
@@ -1509,6 +1534,8 @@ impl RustCleanerEngine {
         };
         let model_stamp = format!("{:?}/{:?}", stamp(&seg_path), stamp(&lama_path));
         Self {
+            warnings,
+            lama_failed: false,
             model_stamp,
             segmenter,
             lama,
@@ -1519,6 +1546,8 @@ impl RustCleanerEngine {
 
     pub fn new_cv_only(cache_dir: PathBuf) -> Self {
         Self {
+            warnings: vec!["Очистка без нейросетей (режим CV)".into()],
+            lama_failed: false,
             model_stamp: String::new(),
             segmenter: None,
             lama: None,
@@ -1692,12 +1721,13 @@ impl RustCleanerEngine {
         };
         let seg_ms = t_seg.elapsed().as_millis();
 
+        self.lama_failed = false;
         let mut res = self.clean_image_with_neural_mask(img, blocks, neural_mask.as_deref(), opts);
         res.timings.seg_ms = seg_ms;
         res.timings.total_ms = t_total.elapsed().as_millis();
 
-        if let Some(ref key) = cache_key {
-            if let Err(e) = self.cache.put(key, &res.cleaned) {
+        if let Some(key) = cache_key.as_ref().filter(|_| !self.lama_failed) {
+            if let Err(e) = self.cache.put_shared(key, res.cleaned.clone()) {
                 tracing::warn!("Пропущена запись кэша очистки: {e}");
             }
         }
@@ -1949,8 +1979,8 @@ impl RustCleanerEngine {
                             }
                         }
                         let used_lama = if let Some(ref mut lama) = self.lama {
-                            lama.inpaint_crop_rgb(&mut work_in, &inside_mask, cw, ch)
-                                .is_ok()
+                            let result = lama.inpaint_crop_rgb(&mut work_in, &inside_mask, cw, ch);
+                            self.lama_result(result).is_some()
                         } else {
                             false
                         };
@@ -2003,8 +2033,8 @@ impl RustCleanerEngine {
                     // Забиваем внутренность баббла внешним цветом, чтобы белый цвет не вытекал наружу!
                     fill_masked_with_rgb(&mut work_out, &shield_bubble, ext_bg);
                     let used_lama = if let Some(ref mut lama) = self.lama {
-                        lama.inpaint_crop_rgb(&mut work_out, &outside_mask, cw, ch)
-                            .is_ok()
+                        let result = lama.inpaint_crop_rgb(&mut work_out, &outside_mask, cw, ch);
+                        self.lama_result(result).is_some()
                     } else {
                         false
                     };
@@ -2055,7 +2085,8 @@ impl RustCleanerEngine {
                 }
                 if !did_flat_fill {
                     let lama_res = if let Some(ref mut lama) = self.lama {
-                        lama.inpaint_on_page(&cleaned, rect, &crop_mask).ok()
+                        let result = lama.inpaint_on_page(&cleaned, rect, &crop_mask);
+                        self.lama_result(result)
                     } else {
                         None
                     };
@@ -2096,7 +2127,7 @@ impl RustCleanerEngine {
 
         let inpaint_ms = t_inpaint.elapsed().as_millis();
         CleanPageResult {
-            cleaned,
+            cleaned: std::sync::Arc::new(cleaned),
             mask_nonzero,
             blocks_cleaned,
             timings: CleanTimings {

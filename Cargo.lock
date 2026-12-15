@@ -848,6 +848,7 @@ dependencies = [
  "miko-translator",
  "regex",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

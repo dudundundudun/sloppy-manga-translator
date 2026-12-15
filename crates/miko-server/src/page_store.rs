@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use std::{
     fs,
     io::{self, Cursor},
-    path::Path,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -98,21 +98,25 @@ pub fn info(m: &Value, key: &str) -> Value {
             let orig = b["original_text"].as_str().unwrap_or("").trim();
             b["is_deleted"] != true
                 && !orig.is_empty()
-                && !lang.eq_ignore_ascii_case("romaji")
                 && !miko_core::is_text_already_in_target_lang(orig, lang)
-                && b["translated_text"]
-                    .as_str()
-                    .unwrap_or("")
-                    .trim()
-                    .is_empty()
+                && {
+                    let tr = b["translated_text"].as_str().unwrap_or("").trim();
+                    tr.is_empty()
+                        || (lang.eq_ignore_ascii_case("romaji") && !miko_core::complete_romaji(tr))
+                }
         })
         .count();
     json!({"revision":revision(page),"history":history,"missing_blocks":missing,"needs_render":page["needs_render"]})
 }
 pub fn read(dir: &Path) -> io::Result<Value> {
+    read_original(dir).map(|(value, _)| value)
+}
+
+fn read_original(dir: &Path) -> io::Result<(Value, Option<Vec<u8>>)> {
     let file = manifest_path(dir);
+    let mut original = None;
     let mut m: Value = match fs::read(&file) {
-        Ok(b) => serde_json::from_slice(&b).map_err(|e| {
+        Ok(b) => serde_json::from_slice(original.insert(b)).map_err(|e| {
             io::Error::other(format!(
                 "Повреждён {} ({e}). Проверьте резервную копию .translation_state.json.bak",
                 file.display()
@@ -151,12 +155,13 @@ pub fn read(dir: &Path) -> io::Result<Value> {
             return Err(io::Error::other(format!("Повреждено поле {k}")));
         }
     }
-    Ok(m)
+    Ok((m, original))
 }
+
 fn transact<T>(
     dir: &Path,
     change: impl FnOnce(&mut Value) -> io::Result<T>,
-    image: Option<StagedFile>,
+    after: impl FnOnce(&mut T),
 ) -> io::Result<T> {
     fs::create_dir_all(dir)?;
     let lock = fs::OpenOptions::new()
@@ -165,8 +170,8 @@ fn transact<T>(
         .write(true)
         .open(dir.join(".translation_state.lock"))?;
     lock.lock()?;
-    let mut m = read(dir)?;
-    let result = change(&mut m)?;
+    let (mut m, original) = read_original(dir)?;
+    let mut result = change(&mut m)?;
     m["generation"] = json!(m["generation"]
         .as_u64()
         .unwrap_or(0)
@@ -174,18 +179,13 @@ fn transact<T>(
         .ok_or_else(|| io::Error::other("Слишком много сохранений"))?);
     let target = manifest_path(dir);
     let next = StagedFile::new(&target, &serde_json::to_vec(&m)?)?;
-    if target.try_exists()? {
-        atomic_write(
-            &dir.join(".translation_state.json.bak"),
-            &fs::read(&target)?,
-        )?;
+    if let Some(bytes) = original {
+        atomic_write(&dir.join(".translation_state.json.bak"), &bytes)?;
     }
     // Publish metadata first. A crash or failed rename leaves an output_stamp
     // mismatch, so resume can re-render the saved text without calling an LLM.
     next.commit()?;
-    if let Some(img) = image {
-        img.commit().map_err(|e|io::Error::other(format!("Текст сохранён. Файл изображения не обновлён ({e}). Откройте главу заново и продолжите обработку.")))?;
-    }
+    after(&mut result);
     Ok(result)
 }
 fn conflict(key: &str) -> io::Error {
@@ -197,6 +197,9 @@ fn put(m: &mut Value, key: &str, expected: u64, mut page: Value) -> io::Result<V
     let previous = &m["pages"][key];
     if revision(previous) != expected {
         return Err(conflict(key));
+    }
+    if !page["blocks"].is_array() || expected == u64::MAX {
+        return Err(io::Error::other("Некорректные блоки или версия страницы"));
     }
     if previous.is_object()
         && (previous["blocks"] != page["blocks"]
@@ -224,9 +227,6 @@ fn put(m: &mut Value, key: &str, expected: u64, mut page: Value) -> io::Result<V
         if list.len() > HISTORY {
             list.drain(..list.len() - HISTORY);
         }
-    }
-    if !page["blocks"].is_array() {
-        return Err(io::Error::other("Отсутствуют блоки страницы"));
     }
     page["revision"] = json!(expected
         .checked_add(1)
@@ -262,7 +262,7 @@ pub fn save_manifest(dir: &Path, updated: &Value) -> io::Result<()> {
             }
             Ok(())
         },
-        None,
+        |_| {},
     )
 }
 pub fn metadata(dir: &Path, updated: &Value) -> Result<(), String> {
@@ -282,7 +282,7 @@ pub fn metadata(dir: &Path, updated: &Value) -> Result<(), String> {
             }
             Ok(())
         },
-        None,
+        |_| {},
     )
     .map_err(|e| e.to_string())
 }
@@ -310,7 +310,7 @@ pub fn checkpoint(dir: &Path, items: Vec<(String, u64, Value)>) -> Result<Vec<St
             }
             Ok(conflicts)
         },
-        None,
+        |_| {},
     )
     .map_err(|e| e.to_string())
 }
@@ -355,16 +355,24 @@ fn check_revision(m: &Value, name: &str, expected: Option<u64>) -> Result<u64, S
     }
     Ok(rev)
 }
-pub fn publish(
+pub struct StagedPage {
+    src: PathBuf,
+    dir: PathBuf,
+    expected: u64,
+    page: Value,
+    img: StagedFile,
+}
+
+pub fn stage_page(
     src: &Path,
     dest: &Path,
     expected: u64,
     source_stamp: &Value,
     mut page: Value,
     bytes: &[u8],
-) -> Result<Value, String> {
+) -> Result<StagedPage, String> {
     let dir = dest.parent().ok_or("Нет выходной папки")?;
-    let name = key(src)?;
+    key(src)?;
     if src == dest || (dest.exists() && src.canonicalize().ok() == dest.canonicalize().ok()) {
         return Err("Запись поверх оригинала запрещена".into());
     }
@@ -372,65 +380,224 @@ pub fn publish(
     page["output_stamp"] = stamp(img.path());
     page["needs_render"] = json!(false);
     page["source_stamp"] = source_stamp.clone();
-    transact(
+    Ok(StagedPage {
+        src: src.to_owned(),
+        dir: dir.to_owned(),
+        expected,
+        page,
+        img,
+    })
+}
+
+fn apply_page(m: &mut Value, item: &mut StagedPage) -> io::Result<Value> {
+    let src = &item.src;
+    let name = key(src).map_err(io::Error::other)?;
+    let expected = item.expected;
+    let mut page = item.page.take();
+    let source_stamp = &page["source_stamp"];
+    if source_stamp.is_null() || &stamp(src) != source_stamp {
+        return Err(conflict("исходник изменился"));
+    }
+    if revision(&m["pages"][name]) != expected || expected == u64::MAX {
+        return Err(conflict(name));
+    }
+    let old = &m["pages"][name];
+    for k in [
+        "detected_lang",
+        "applied",
+        "ocr",
+        "model",
+        "uppercase",
+        "min_font_size",
+        "max_font_size",
+        "font_scale_pct",
+        "default_font",
+        "overflow_mode",
+    ] {
+        if page.get(k).is_none() && old.get(k).is_some() {
+            page[k] = old[k].clone();
+        }
+    }
+    if let Some(lang) = page["target_lang"].as_str() {
+        if m["target_lang"]
+            .as_str()
+            .is_some_and(|l| !l.eq_ignore_ascii_case(lang))
+        {
+            return Err(conflict("язык перевода"));
+        }
+    }
+    // Validate the page and history before modifying shared chapter fields.
+    let version = put(m, name, expected, page)?;
+    let page = &m["pages"][name];
+    if let Some(lang) = page["target_lang"].as_str() {
+        m["target_lang"] = json!(lang);
+    }
+    if let Some(parent) = src.parent() {
+        m["source_dir"] = json!(parent);
+    }
+    let lang = m["target_lang"].as_str().unwrap_or("ru").to_lowercase();
+    let mut entries = Vec::new();
+    for b in m["pages"][name]["blocks"].as_array().into_iter().flatten() {
+        let orig = b["original_text"].as_str().unwrap_or("").trim();
+        if orig.is_empty() || b["is_deleted"] == true {
+            continue;
+        }
+        for (l, k) in [
+            (lang.as_str(), "translated_text"),
+            ("romaji", "romaji_text"),
+        ] {
+            let text = b[k].as_str().unwrap_or("").trim();
+            if !text.is_empty() {
+                entries.push((format!("{l}||{orig}"), json!(text)));
+            }
+        }
+    }
+
+    for (key, value) in entries {
+        m["phrase_cache"][key] = value;
+    }
+    Ok(version)
+}
+
+/// Stage the images before taking the chapter lock. Commit one manifest per group.
+/// A failed rename leaves a recoverable output stamp mismatch for that page alone.
+pub fn publish_group(
+    dir: &Path,
+    mut items: Vec<StagedPage>,
+) -> Result<Vec<Result<Value, String>>, String> {
+    if items.is_empty() {
+        return Ok(vec![]);
+    }
+    if items.iter().any(|item| item.dir != dir) {
+        return Err("Смешаны выходные папки".into());
+    }
+    let results = transact(
         dir,
         |m| {
-            if source_stamp.is_null() || &stamp(src) != source_stamp {
-                return Err(conflict("исходник изменился"));
+            let mut results = Vec::with_capacity(items.len());
+            for mut item in items.drain(..) {
+                let result = apply_page(m, &mut item).map_err(|e| e.to_string());
+                let img = result.is_ok().then_some(item.img);
+                results.push((result, img));
             }
-            let old = &m["pages"][name];
-            for k in [
-                "detected_lang",
-                "model",
-                "uppercase",
-                "min_font_size",
-                "max_font_size",
-                "font_scale_pct",
-                "default_font",
-                "overflow_mode",
-            ] {
-                if page.get(k).is_none() && old.get(k).is_some() {
-                    page[k] = old[k].clone();
-                }
+            // With no successful pages there is no new manifest to publish.
+            if results.iter().all(|(r, _)| r.is_err()) {
+                return Err(io::Error::other(results[0].0.as_ref().unwrap_err().clone()));
             }
-            if let Some(lang) = page["target_lang"].as_str() {
-                if m["target_lang"]
-                    .as_str()
-                    .is_some_and(|l| !l.eq_ignore_ascii_case(lang))
-                {
-                    return Err(conflict("язык перевода"));
-                }
-                m["target_lang"] = json!(lang);
-            }
-            if let Some(parent) = src.parent() {
-                m["source_dir"] = json!(parent);
-            }
-            let lang = m["target_lang"].as_str().unwrap_or("ru").to_lowercase();
-            for b in page["blocks"].as_array().into_iter().flatten() {
-                let orig = b["original_text"].as_str().unwrap_or("").trim();
-                if orig.is_empty() || b["is_deleted"] == true {
-                    continue;
-                }
-                for (l, k) in [
-                    (lang.as_str(), "translated_text"),
-                    ("romaji", "romaji_text"),
-                ] {
-                    let text = b[k].as_str().unwrap_or("").trim();
-                    if !text.is_empty() {
-                        m["phrase_cache"][format!("{l}||{orig}")] = json!(text);
+            Ok(results)
+        },
+        |results| {
+            for (result, img) in results {
+                if let Some(img) = img.take() {
+                    if let Err(e) = img.commit() {
+                        *result = Err(format!(
+                            "Текст сохранён. Файл изображения не обновлён ({e}). \
+                             Откройте главу заново и продолжите обработку."
+                        ));
                     }
                 }
             }
-            put(m, name, expected, page)
         },
-        Some(img),
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    Ok(results.into_iter().map(|(r, _)| r).collect())
+}
+
+pub fn publish(
+    src: &Path,
+    dest: &Path,
+    expected: u64,
+    source_stamp: &Value,
+    page: Value,
+    bytes: &[u8],
+) -> Result<Value, String> {
+    let item = stage_page(src, dest, expected, source_stamp, page, bytes)?;
+    let dir = item.dir.clone();
+    publish_group(&dir, vec![item])?.pop().expect("one page")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_preserves_concurrent_editor_output_and_publishes_other_pages() {
+        let root = crate::updates::Stage::new(&std::env::temp_dir()).unwrap();
+        let out = root.0.join("out");
+        fs::create_dir(&out).unwrap();
+        let page = |s: &str| json!({"blocks":[{"original_text":"src","translated_text":s}]});
+        let prepare = |name: &str| {
+            let src = root.0.join(name);
+            fs::write(&src, name).unwrap();
+            stage_page(
+                &src,
+                &out.join(name),
+                0,
+                &stamp(&src),
+                page("batch"),
+                b"batch",
+            )
+            .unwrap()
+        };
+        let group = vec![prepare("a.png"), prepare("b.png")];
+        let a = root.0.join("a.png");
+        publish(
+            &a,
+            &out.join("a.png"),
+            0,
+            &stamp(&a),
+            page("editor"),
+            b"editor",
+        )
+        .unwrap();
+        let before = read(&out).unwrap();
+        let results = publish_group(&out, group).unwrap();
+        assert!(results[0].as_ref().unwrap_err().contains("Конфликт"));
+        assert!(results[1].is_ok());
+        let after = read(&out).unwrap();
+        assert_eq!(after["pages"]["a.png"], before["pages"]["a.png"]);
+        assert_eq!(after["pages"]["b.png"]["revision"], 1);
+        assert_eq!(fs::read(out.join("a.png")).unwrap(), b"editor");
+        assert_eq!(fs::read(out.join("b.png")).unwrap(), b"batch");
+        let backup: Value =
+            serde_json::from_slice(&fs::read(out.join(".translation_state.json.bak")).unwrap())
+                .unwrap();
+        assert_eq!(backup, before);
+    }
+
+    #[test]
+    fn failed_image_commit_keeps_text_for_resume_and_does_not_block_next_page() {
+        let root = crate::updates::Stage::new(&std::env::temp_dir()).unwrap();
+        let dir = root.0.join("out");
+        let stage = |name: &str| {
+            let src = root.0.join(name);
+            fs::write(&src, name).unwrap();
+            stage_page(
+                &src,
+                &dir.join(name),
+                0,
+                &stamp(&src),
+                json!({"blocks":[{"original_text":"A","translated_text":"kept"}]}),
+                b"output",
+            )
+            .unwrap()
+        };
+        let batch = vec![stage("a.png"), stage("b.png")];
+        // Simulate a destination becoming unavailable between staging and publication.
+        fs::create_dir(dir.join("a.png")).unwrap();
+        let results = publish_group(&dir, batch).unwrap();
+        assert!(results[0].as_ref().unwrap_err().contains("Текст сохранён"));
+        assert!(results[1].is_ok());
+        assert_eq!(fs::read(dir.join("b.png")).unwrap(), b"output");
+        let saved = read(&dir).unwrap();
+        let page = &saved["pages"]["a.png"];
+        assert_eq!(page["blocks"][0]["translated_text"], "kept");
+        assert_ne!(page["output_stamp"], stamp(&dir.join("a.png")));
+        assert_eq!(
+            saved["pages"]["b.png"]["output_stamp"],
+            stamp(&dir.join("b.png"))
+        );
+    }
 
     #[test]
     fn batch_snapshot_does_not_overwrite_an_editor_change() {

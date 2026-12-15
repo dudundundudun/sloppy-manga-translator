@@ -44,6 +44,8 @@ pub struct LocalGgufEntry {
 /// Текущее состояние встроенного турбо-движка `llama-server`.
 #[derive(Debug, Clone, Serialize)]
 pub struct LlamaCppStatus {
+    pub device: DeviceStatus,
+    pub projector_active: bool,
     pub installed: bool,
     pub binary_path: Option<String>,
     pub running: bool,
@@ -190,6 +192,68 @@ impl Drop for LlamaRequestGuard {
     }
 }
 
+#[derive(Default, Clone, Debug, Serialize)]
+pub struct DeviceStatus {
+    pub owner: Option<String>,
+    pub queued: Vec<String>,
+}
+
+#[derive(Default)]
+struct Activity {
+    owner: Option<String>,
+    waiting: Vec<(u64, String)>,
+    next: u64,
+}
+
+struct Ticket<'a> {
+    manager: &'a LlamaCppManager,
+    id: u64,
+}
+
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        self.manager
+            .activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .waiting
+            .retain(|(id, _)| *id != self.id);
+    }
+}
+
+/// The permit covers model selection, startup, retries and reading the final response.
+pub struct DeviceLease<'a> {
+    manager: &'a LlamaCppManager,
+    _lock: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl Drop for DeviceLease<'_> {
+    fn drop(&mut self) {
+        self.manager
+            .activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .owner = None;
+    }
+}
+
+impl<'a> Ticket<'a> {
+    fn activate(self, lock: tokio::sync::MutexGuard<'a, ()>) -> DeviceLease<'a> {
+        let mut a = self
+            .manager
+            .activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let index = a.waiting.iter().position(|(id, _)| *id == self.id).unwrap();
+        a.owner = Some(a.waiting.remove(index).1);
+        drop(a);
+        DeviceLease {
+            manager: self.manager,
+            _lock: lock,
+        }
+    }
+}
+
 /// Управляет локальными GGUF-моделями и жизненным циклом фонового `llama-server`.
 pub struct LlamaCppManager {
     base_dir: Option<PathBuf>,
@@ -198,7 +262,8 @@ pub struct LlamaCppManager {
     last_activity_ts: Arc<AtomicU64>,
     in_flight_requests: Arc<AtomicUsize>,
     watchdog_spawned: AtomicBool,
-    vision_enabled: AtomicBool,
+    device: Mutex<()>,
+    activity: std::sync::Mutex<Activity>,
 }
 
 impl LlamaCppManager {
@@ -215,7 +280,35 @@ impl LlamaCppManager {
             last_activity_ts: Arc::new(AtomicU64::new(now_unix_secs())),
             in_flight_requests: Arc::new(AtomicUsize::new(0)),
             watchdog_spawned: AtomicBool::new(false),
-            vision_enabled: AtomicBool::new(false),
+            device: Mutex::new(()),
+            activity: Default::default(),
+        }
+    }
+
+    fn ticket(&self, label: String) -> Ticket<'_> {
+        let mut a = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+        a.next += 1;
+        let id = a.next;
+        a.waiting.push((id, label));
+        Ticket { manager: self, id }
+    }
+
+    pub async fn acquire_device(&self, label: impl Into<String>) -> DeviceLease<'_> {
+        let ticket = self.ticket(label.into());
+        ticket.activate(self.device.lock().await)
+    }
+
+    /// For the synchronous ONNX workers running inside spawn_blocking.
+    pub fn acquire_device_blocking(&self, label: &str) -> DeviceLease<'_> {
+        self.ticket(label.to_owned())
+            .activate(self.device.blocking_lock())
+    }
+
+    pub fn device_status(&self) -> DeviceStatus {
+        let a = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+        DeviceStatus {
+            owner: a.owner.clone(),
+            queued: a.waiting.iter().map(|(_, s)| s.clone()).collect(),
         }
     }
 
@@ -516,6 +609,8 @@ impl LlamaCppManager {
             LlamaCppStatus {
                 installed: bin.is_some(),
                 binary_path: bin.map(|p| p.to_string_lossy().to_string()),
+                device: self.device_status(),
+                projector_active: proc_info.projector.is_some(),
                 running: true,
                 active_model: Some(proc_info.rel_model_name.clone()),
                 port: Some(proc_info.port),
@@ -526,6 +621,8 @@ impl LlamaCppManager {
             LlamaCppStatus {
                 installed: bin.is_some(),
                 binary_path: bin.map(|p| p.to_string_lossy().to_string()),
+                device: self.device_status(),
+                projector_active: false,
                 running: false,
                 active_model: None,
                 port: None,
@@ -537,16 +634,18 @@ impl LlamaCppManager {
 
     /// Останавливает запущенный `llama-server` и освобождает VRAM/RAM.
     pub async fn stop(&self) -> bool {
+        let lease = self.acquire_device("Выгрузка llama.cpp").await;
+        self.stop_locked(&lease).await
+    }
+
+    pub async fn stop_locked(&self, lease: &DeviceLease<'_>) -> bool {
+        assert!(std::ptr::eq(self, lease.manager));
         let mut guard = self.running.lock().await;
         if let Some(proc_info) = guard.take() {
             drop(proc_info);
             return true;
         }
         false
-    }
-
-    pub fn set_vision_enabled(&self, enabled: bool) {
-        self.vision_enabled.store(enabled, Ordering::SeqCst);
     }
 
     pub async fn vision_loaded(&self) -> bool {
@@ -558,8 +657,8 @@ impl LlamaCppManager {
     }
 
     // Never guess from an unrelated mmproj in a shared models directory.
-    fn projector_for(&self, model: &Path) -> Option<PathBuf> {
-        if !self.vision_enabled.load(Ordering::SeqCst) {
+    fn projector_for(&self, model: &Path, vision: bool) -> Option<PathBuf> {
+        if !vision {
             return None;
         }
         let leaf = model.file_name()?.to_str()?.to_ascii_lowercase();
@@ -578,10 +677,77 @@ impl LlamaCppManager {
         num_ctx_override: u32,
         n_cpu_moe_override: u32,
     ) -> Result<String, String> {
+        let lease = self.acquire_device(format!("Загрузка · {model_ref}")).await;
+        self.ensure_running_locked(
+            &lease,
+            model_ref,
+            num_ctx_override,
+            n_cpu_moe_override,
+            false,
+        )
+        .await
+    }
+
+    pub async fn ensure_running_locked(
+        &self,
+        lease: &DeviceLease<'_>,
+        model_ref: &str,
+        num_ctx_override: u32,
+        n_cpu_moe_override: u32,
+        vision: bool,
+    ) -> Result<String, String> {
+        assert!(std::ptr::eq(self, lease.manager));
         let bin_path = self.find_binary().ok_or_else(|| {
             "Турбо-движок llama-server.exe не установлен. Нажмите «Установить llama.cpp» в настройках.".to_string()
         })?;
         let (model_path, total_bytes, _) = self.resolve_gguf_path(model_ref)?;
+        self.launch_model(
+            bin_path,
+            model_ref,
+            model_path,
+            total_bytes,
+            num_ctx_override,
+            n_cpu_moe_override,
+            vision,
+        )
+        .await
+    }
+
+    /// Probe the complete candidate set under the same lease as the final switch.
+    pub async fn probe_candidate(
+        &self,
+        lease: &DeviceLease<'_>,
+        name: &str,
+        paths: &[PathBuf],
+        context: u32,
+    ) -> Result<(), String> {
+        assert!(std::ptr::eq(self, lease.manager));
+        let bin = self
+            .find_binary()
+            .ok_or("Для пробного запуска установите llama.cpp или выберите «Только скачать»")?;
+        let primary = paths.first().ok_or("Нет кандидата GGUF")?.clone();
+        let total = paths
+            .iter()
+            .try_fold(0u64, |n, p| p.metadata().map(|m| n.saturating_add(m.len())))
+            .map_err(|e| e.to_string())?;
+        let _request = self.begin_request_guard();
+        self.launch_model(bin, name, primary, total, context, 0, false)
+            .await?;
+        self.stop_locked(lease).await;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn launch_model(
+        &self,
+        bin_path: PathBuf,
+        model_ref: &str,
+        model_path: PathBuf,
+        total_bytes: u64,
+        num_ctx_override: u32,
+        n_cpu_moe_override: u32,
+        vision: bool,
+    ) -> Result<String, String> {
         let prof = inference_profile_for_model(
             model_ref,
             if num_ctx_override >= 1024 {
@@ -590,7 +756,7 @@ impl LlamaCppManager {
                 None
             },
         );
-        let mut projector = self.projector_for(&model_path);
+        let mut projector = self.projector_for(&model_path, vision);
         let eff_ctx = prof.default_num_ctx;
         let eff_moe = recommended_n_cpu_moe(model_ref, total_bytes, n_cpu_moe_override);
         self.touch_activity();
@@ -600,7 +766,7 @@ impl LlamaCppManager {
             let still_alive = matches!(existing.child.try_wait(), Ok(None));
             if still_alive
                 && existing.model_path == model_path
-                && existing.projector == projector
+                && (!vision || existing.projector == projector)
                 && existing.num_ctx == eff_ctx
                 && existing.n_cpu_moe == eff_moe
             {
@@ -706,11 +872,23 @@ impl LlamaCppManager {
                 cmd.creation_flags(CREATE_NO_WINDOW);
             }
 
-            let mut child = cmd
+            let child = cmd
                 .spawn()
                 .map_err(|e| format!("Не удалось запустить llama-server: {e}"))?;
             #[cfg(windows)]
             let child_job = win_job::attach_child_kill_on_close(&child);
+            // A cancelled startup must reap its process even when no Windows Job is available.
+            let mut started_process = RunningLlamaProcess {
+                child,
+                #[cfg(windows)]
+                _job: child_job,
+                model_path: model_path.clone(),
+                projector: projector.clone(),
+                rel_model_name: rel_name.clone(),
+                port,
+                num_ctx: eff_ctx,
+                n_cpu_moe: eff_moe,
+            };
 
             let base_url = format!("http://127.0.0.1:{port}");
             let started = Instant::now();
@@ -718,7 +896,7 @@ impl LlamaCppManager {
             let mut retry_with_adjusted_caps = false;
 
             while started.elapsed() < Duration::from_secs(120) {
-                if let Ok(Some(exit_st)) = child.try_wait() {
+                if let Ok(Some(exit_st)) = started_process.child.try_wait() {
                     let main_log = log_path
                         .as_deref()
                         .and_then(|p| fs::read_to_string(p).ok())
@@ -782,8 +960,9 @@ impl LlamaCppManager {
                         }
                     }
                     if attempt < 5 && projector.take().is_some() {
-                        tracing::warn!("Не удалось загрузить mmproj, повторный запуск в текстовом режиме");
-                        self.set_vision_enabled(false);
+                        tracing::warn!(
+                            "Не удалось загрузить mmproj, повторный запуск в текстовом режиме"
+                        );
                         retry_with_adjusted_caps = true;
                         break;
                     }
@@ -811,22 +990,10 @@ impl LlamaCppManager {
                 continue;
             }
             if !ready {
-                let _ = child.kill();
-                let _ = child.wait();
                 return Err("Таймаут ожидания готовности llama-server (120 сек)".to_string());
             }
 
-            *guard = Some(RunningLlamaProcess {
-                child,
-                #[cfg(windows)]
-                _job: child_job,
-                model_path,
-                projector,
-                rel_model_name: rel_name,
-                port,
-                num_ctx: eff_ctx,
-                n_cpu_moe: eff_moe,
-            });
+            *guard = Some(started_process);
             self.touch_activity();
             self.ensure_idle_watchdog();
             return Ok(base_url);
@@ -1009,6 +1176,29 @@ fn collect_gguf_files_depth2(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn chapter_holds_device_until_response_and_cancel_removes_waiter() {
+        let mgr = LlamaCppManager::new(None);
+        let chapter = mgr.acquire_device("Глава · A · ctx 8192").await;
+        let mut page = std::pin::pin!(mgr.ensure_running("B.gguf", 4096, 0));
+        let mut stop = std::pin::pin!(mgr.stop());
+        let wait = Duration::from_millis(10);
+        assert!(tokio::time::timeout(wait, &mut page).await.is_err());
+        assert!(tokio::time::timeout(wait, &mut stop).await.is_err());
+        assert!(tokio::time::timeout(wait, mgr.acquire_device("Отмена"))
+            .await
+            .is_err());
+        let snapshot = mgr.device_status();
+        assert_eq!(snapshot.owner.as_deref(), Some("Глава · A · ctx 8192"));
+        assert_eq!(snapshot.queued, ["Загрузка · B.gguf", "Выгрузка llama.cpp"]);
+        drop(chapter);
+        assert!(tokio::time::timeout(wait, &mut stop).await.is_err());
+        assert!(page.await.is_err()); // no GGUF in this fixture
+        assert!(!stop.await);
+        assert!(mgr.device_status().owner.is_none());
+        assert!(mgr.device_status().queued.is_empty());
+    }
+
     #[test]
     fn test_list_and_resolve_gguf_splits_excluding_auxiliary() {
         let nonce = std::time::SystemTime::now()
@@ -1054,11 +1244,14 @@ mod tests {
 
         assert!(mgr.resolve_gguf_path("../outside.gguf").is_err());
         let model = Path::new("gemma-4-31b-it-heretic-ara.i1-Q6_K.gguf");
-        fs::write(tmp.join("models/gguf/mmproj-gemma-4-31B-it-Q8_0.gguf"), [0; 64]).unwrap();
-        assert!(mgr.projector_for(model).is_none());
-        mgr.set_vision_enabled(true);
-        assert!(mgr.projector_for(model).is_some());
-        assert!(mgr.projector_for(&primary).is_none());
+        fs::write(
+            tmp.join("models/gguf/mmproj-gemma-4-31B-it-Q8_0.gguf"),
+            [0; 64],
+        )
+        .unwrap();
+        assert!(mgr.projector_for(model, false).is_none());
+        assert!(mgr.projector_for(model, true).is_some());
+        assert!(mgr.projector_for(&primary, true).is_none());
 
         let _ = fs::remove_dir_all(&tmp);
     }

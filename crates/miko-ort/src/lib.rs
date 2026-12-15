@@ -62,6 +62,7 @@ pub struct ModelVerifyReport {
     pub ep: ExecutionProviderKind,
     pub load_ms: u128,
     pub infer_ms: u128,
+    pub fallback_reason: Option<String>,
     pub inputs_summary: String,
     pub outputs_summary: String,
 }
@@ -102,7 +103,7 @@ pub fn find_ort_dylib(base_dir: Option<&Path>) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn auto_discover_cuda_dll_dirs() -> Vec<PathBuf> {
+pub fn auto_discover_cuda_dll_dirs() -> Vec<PathBuf> {
     let mut found = Vec::new();
     for env_key in ["CUDA_PATH", "CUDA_HOME"] {
         if let Ok(val) = std::env::var(env_key) {
@@ -259,40 +260,56 @@ pub fn create_session(
     model_path: &Path,
     prefer_gpu: bool,
 ) -> Result<(Session, ExecutionProviderKind), OrtError> {
-    if !model_path.exists() {
+    create_session_detailed(model_path, prefer_gpu).map(|(s, ep, _)| (s, ep))
+}
+
+fn create_session_detailed(
+    model_path: &Path,
+    prefer_gpu: bool,
+) -> Result<(Session, ExecutionProviderKind, Option<String>), OrtError> {
+    if !model_path.is_file() {
         return Err(OrtError::ModelNotFound(model_path.to_path_buf()));
     }
-    let base_dir = model_path
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent());
+    let base_dir = model_path.ancestors().nth(3);
     let env = init_ort_runtime(base_dir)?;
-
+    let mut failures = Vec::new();
     if prefer_gpu {
-        if let Ok(builder) = Session::builder(env) {
-            let cuda_ep = ep::CUDA::default()
-                .with_conv_algorithm_search(ep::cuda::ConvAlgorithmSearch::Heuristic)
-                .build()
-                .error_on_failure();
-            if let Ok(mut builder) = builder.with_execution_providers([cuda_ep]) {
-                if let Ok(session) = builder.commit_from_file(model_path) {
-                    return Ok((session, ExecutionProviderKind::Cuda));
+        for (kind, provider) in [
+            (
+                ExecutionProviderKind::Cuda,
+                ep::CUDA::default()
+                    .with_conv_algorithm_search(ep::cuda::ConvAlgorithmSearch::Heuristic)
+                    .build(),
+            ),
+            (
+                ExecutionProviderKind::DirectMl,
+                ep::DirectML::default().build(),
+            ),
+        ] {
+            let attempt = || -> Result<Session, OrtError> {
+                Ok(Session::builder(env)?
+                    .with_execution_providers([provider.error_on_failure()])
+                    .map_err(|e| OrtError::DynamicLoad(e.to_string()))?
+                    .commit_from_file(model_path)?)
+            };
+            match attempt() {
+                Ok(session) => {
+                    return Ok((
+                        session,
+                        kind,
+                        (!failures.is_empty()).then(|| failures.join(" | ")),
+                    ))
                 }
-            }
-        }
-        if let Ok(builder) = Session::builder(env) {
-            if let Ok(mut builder) = builder
-                .with_execution_providers([ep::DirectML::default().build().error_on_failure()])
-            {
-                if let Ok(session) = builder.commit_from_file(model_path) {
-                    return Ok((session, ExecutionProviderKind::DirectMl));
-                }
+                Err(e) => failures.push(format!("{kind}: {e}")),
             }
         }
     }
-
     let session = Session::builder(env)?.commit_from_file(model_path)?;
-    Ok((session, ExecutionProviderKind::Cpu))
+    Ok((
+        session,
+        ExecutionProviderKind::Cpu,
+        (!failures.is_empty()).then(|| failures.join(" | ")),
+    ))
 }
 
 fn resolve_dummy_shape(raw_dims: &[i64], name: &str) -> Vec<usize> {
@@ -366,7 +383,7 @@ pub fn verify_onnx_model(
     prefer_gpu: bool,
 ) -> Result<ModelVerifyReport, OrtError> {
     let t_load = Instant::now();
-    let (mut session, ep) = create_session(model_path, prefer_gpu)?;
+    let (mut session, ep, fallback_reason) = create_session_detailed(model_path, prefer_gpu)?;
     let load_ms = t_load.elapsed().as_millis();
 
     let mut inputs_desc = Vec::new();
@@ -412,6 +429,7 @@ pub fn verify_onnx_model(
         ep,
         load_ms,
         infer_ms,
+        fallback_reason,
         inputs_summary: inputs_desc.join(", "),
         outputs_summary: outputs_desc.join(", "),
     })

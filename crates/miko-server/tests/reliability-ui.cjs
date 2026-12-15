@@ -13,6 +13,53 @@ function excerpt(start, end) {
   assert(a>=0 && b>a,start);
   return ui.slice(a,b);
 }
+{
+  const setup = {};
+  vm.runInNewContext(excerpt("function deviceQueueText(", "function renderRustSetupData("), setup);
+  const failed = setup.modelCheckText({filename:"a.onnx", present:true, checksum_ok:false, error:"повреждён"});
+  assert.match(failed, /SHA-256 ошибка.*запуск —.*повреждён/);
+  assert.match(setup.modelCheckText({present:true, checksum_ok:true, inference_ok:true, provider:"CPUExecutionProvider",
+    fallback_reason:"CUDA unavailable"}), /запуск ✓.*CPU.*CUDA unavailable/);
+  assert.match(setup.deviceQueueText({owner:"Глава",queued:["Страница","Выгрузка"]}), /Глава.*Страница.*2/);
+}
+// Type a key for A, then change the path, preset, port and scheme before saving.
+{
+  const fields = new Map();
+  function getElementById(id) {
+    if (!fields.has(id)) fields.set(id, {value:"", dataset:{}, style:{}});
+    return fields.get(id);
+  }
+  const form = {URL, window:{}, document:{getElementById}};
+  vm.runInNewContext(excerpt("    function providerOrigin(", "    function selectDetectedCloudModel("), form);
+  const url = getElementById("inp-unsloth-url");
+  const key = getElementById("inp-api-key");
+  const quick = getElementById("rs-quick-api-key");
+  url.value = "https://GATEWAY.example:443/v1";
+  form.updateApiKeyStatusUi(true, "***", url.value);
+  for (const field of [key, quick]) {
+    field.value = "fake-a";
+    form.bindKeyDraft(field);
+  }
+  url.value = "https://gateway.example/v2";
+  form.syncProviderDraft();
+  assert.equal(key.value,"fake-a");
+  assert.equal(form.window._serverHasApiKey,true);
+  url.value = "https://gateway.example:8443/v2";
+  form.syncProviderDraft();
+  assert.equal(key.value,"");
+  assert.equal(quick.value,"");
+  assert.equal(form.window._serverHasApiKey,false);
+  assert.match(getElementById("api-key-saved-status").textContent,/удалится/);
+  key.value = "fake-b";
+  form.bindKeyDraft(key);
+  form.syncProviderDraft();
+  assert.equal(key.value,"fake-b");
+  url.value = "http://gateway.example:8443/v2";
+  form.syncProviderDraft();
+  assert.equal(key.value,"");
+  assert.equal(form.providerOrigin("https://key@bad.example/v1"),"");
+  assert.match(excerpt("    function selectCloudProviderPreset(", "    function selectDeepSeekPreset("), /syncProviderDraft\(\)/);
+}
 const editor = excerpt("    let folderInspectSeq =", "    async function selectPage(")
   + excerpt("    function saveEditedPageTranslation(", "    /* ==================== VIEW MODES")
   + excerpt("    function syncInputsToCurrentBlocks(", "    function copyRomajiToTranslation(");
@@ -66,31 +113,337 @@ async function testEditor(){
   assert.equal(page.version.revision,5);
   assert.equal(page.is_translated,false);
   const other={...page,source_path:"other/1.png"};
-  assert.equal(ctx.acceptPageResponse(other,ctx.clientEditRevision,{version:{revision:7}}),false);
-  assert.equal(page.version.revision,5);
+  const first=ctx.capturePageRequest();
+  ctx.selectedPage=other;
+  ctx.currentFolder="other";
+  const current=ctx.capturePageRequest();
+  const result=(revision, text)=>({version:{revision,history:[]},blocks:[{translated_text:text}]});
+  assert.equal(ctx.acceptPageResponse(current,result(6,"Second")),true);
+  assert.equal(ctx.acceptPageResponse(first,result(7,"First")),false);
+  assert.equal(other.version.revision,6);
+  assert.equal(page.blocks[0].translated_text,"First");
+  const stale=ctx.capturePageRequest();
+  ctx.targetLang="ru";
+  assert.equal(ctx.acceptPageResponse(stale,result(8,"Wrong language")),false);
+  ctx.targetLang="en";
+  other.version.revision++;
+  assert.equal(ctx.acceptPageResponse(stale,result(8,"Stale revision")),false);
+  const edits=ctx.capturePageRequest();
+  ctx.clientEditRevision++;
+  assert.equal(ctx.acceptPageResponse(edits,result(8,"Stale edits")),false);
+  const writes=[];
+  const reports={...ctx,URLSearchParams,navigator:{clipboard:{writeText:async text=>writes.push(text)}}};
+  vm.runInNewContext(excerpt("    let diagnosticsSeq =", "    async function openLogsFolderInStudio(")
+      + excerpt("    async function viewChapterTranslationReport(", "    async function openChapterReportInNotepad("),reports);
+  let data={report_text:"   ",anonymous_text:""};
+  reports.fetch=async()=>({ok:true,json:async()=>data});
+  await reports.viewChapterTranslationReport();
+  await reports.copyDiagnosticsReportToClipboard(true);
+  await reports.copyDiagnosticsReportToClipboard();
+  assert.deepEqual(writes,[]);
+  data={report_text:"run #1",anonymous_text:"anonymous"};
+  await reports.viewChapterTranslationReport();
+  assert.deepEqual(writes,[]);
+  await reports.copyDiagnosticsReportToClipboard(true);
+  await reports.copyDiagnosticsReportToClipboard();
+  reports.currentFolder="moved";
+  await reports.copyDiagnosticsReportToClipboard(true);
+  assert.deepEqual(writes,["run #1","anonymous"]);
+}
+
+async function testChapterEditor(){
+  const fields = new Map();
+  function field(id){
+    if (!fields.has(id)) fields.set(id,{value:"",checked:false,classList:{toggle:noop},replaceChildren:noop});
+    return fields.get(id);
+  }
+  const book = {book_md:'version\n=== 1.png ===\n[1] "Yes"',bilingual_txt:'version\n=== 1.png ===\n[1] "はい" || "Yes"',
+    bilingual_json:{version:"version",total_pages:1,total_blocks:1}};
+  const changes={matches:[{page_rel_path:"1.png",page_index:1,block_id:1,before_text:"Yes",after_text:"$50"}],
+    affected_pages_count:1,matches_count:1,preview_id:"preview",failed_pages:[]};
+  let apply=false, posted=[],displays=0;
+  const doc={
+    getElementById:field,body:{append:noop},
+    createElement:()=>({style:{},append:noop,remove:noop,querySelector(){return this},
+      showModal(){displays++;this.returnValue=apply?"apply":"cancel";this.onclose()}})
+  };
+  const studio={document:doc,currentChapterBookData:{view_mode:"md"},currentFolder:"one",targetLang:"en",
+    clientEditRevision:0,URLSearchParams,confirm:()=>true,sayMiko:noop,flushPendingPageSaveBeforeLeave:async()=>true,
+    inspectCurrentFolder:noop,fetch:async (path,opts)=>{
+      if (!opts) return {ok:true,json:async()=>book};
+      const body=JSON.parse(opts.body);
+      posted.push(body);
+      const reply=body.dry_run ? changes : {...changes,book:{...book,book_md:book.book_md.replace("Yes","$50")},
+        updated_blocks_count:1,rerendered_pages_count:1};
+      return {ok:true,json:async()=>reply};
+    }};
+  vm.runInNewContext(excerpt("    let bookSeq =", "    async function viewChapterTranslationReport(")
+    +excerpt("    let findSeq =", "    function openSettingsOnTab(")
+    +excerpt("    function escapeHtml(", "    function safeCssColor("),studio);
+  await studio.loadChapterBookPanel();
+  const area=field("chapter-book-textarea");
+  assert.equal(area.value,book.book_md);
+  await studio.loadBookFile({files:[{name:"old.md",text:async()=>"outdated\n"}]});
+  assert.equal(area.value,book.book_md);
+  const draft=book.book_md.replace("Yes","$50");
+  await studio.loadBookFile({files:[{name:"book.md",text:async()=>draft}]});
+  assert.equal(area.value,draft);
+  await studio.importEditedChapterBookAndRerender();
+  assert.deepEqual(posted.map(x=>x.dry_run),[true]);
+  apply=true;
+  await studio.importEditedChapterBookAndRerender();
+  assert.equal(displays,2);
+  assert.deepEqual(posted.map(x=>x.dry_run),[true,true,false]);
+  assert.equal(posted[2].book_text,draft);
+  assert.equal(posted[2].preview_id,"preview");
+  assert.equal(studio.bookChanged(),false);
+  field("inp-find-text").value="Yes";
+  field("inp-replace-text").value="$50";
+  await studio.runFolderFindReplace(false);
+  assert.match(field("find-replace-results-list").innerHTML,/\$50/);
+  await studio.runFolderFindReplace(false);
+  assert.deepEqual(posted.slice(3).map(x=>x.dry_run),[true,false]);
+  assert.equal(posted[4].preview_id,"preview");
+  let finish;
+  studio.fetch=async()=>({ok:true,json:()=>new Promise(resolve=>{finish=resolve})});
+  const slow=studio.loadChapterBookPanel();
+  await new Promise(resolve=>setImmediate(resolve));
+  studio.currentFolder="two";
+  finish(book);
+  await slow;
+  assert.equal(area.value,draft);
 }
 
 async function testExtension(){
-  const calls = [], ignored = {addListener(){}};
-  let handle;
+  const calls=[], ignored={addListener(){}};
+  let handle, mode="cancel", id=0;
   const chrome = {action:{onClicked:ignored}, commands:{onCommand:ignored}, runtime:{id:"test", onMessage:{addListener(fn){handle=fn}}}};
-  const fetch = async (url,options)=>{
-    const payload=JSON.parse(options.body);
-    const path=new URL(url).pathname;
-    calls.push({path,action:payload.action});
-    if(path==="/translate") return new Promise((_,reject)=>options.signal.addEventListener("abort",()=>reject(Object.assign(new Error("cancel"),{name:"AbortError"}))));
-    return {ok:true,headers:{get:()=>"application/json"},json:async()=>({})};
+  const fetch=async (url,options)=>{
+    const endpoint=new URL(url);
+    assert.equal(endpoint.pathname,"/translate/jobs");
+    calls.push({id:endpoint.searchParams.get("id"),method:options.method});
+    if(options.method==="POST"){
+      assert.equal(options.headers["Content-Type"],"application/octet-stream");
+      const b=options.body, n=new DataView(b.buffer).getUint32(0,true);
+      const header=JSON.parse(new TextDecoder().decode(b.slice(4,4+n)));
+      assert.equal(header.chapter_title,"漫画");
+      assert.equal(header.lang,"ko");
+      assert.equal(header.reading_direction,"ltr");
+      assert.equal(header.image,undefined);
+      assert.deepEqual([...b.slice(n+4)],[0,1,255]);
+      if(mode==="cancel") return new Promise((_,reject)=>options.signal.addEventListener("abort",()=>reject(Object.assign(new Error("cancel"),{name:"AbortError"}))));
+      if(mode==="lost") throw Error("POST accepted, connection lost");
+    }
+    return {ok:true,status:options.method==="DELETE"?204:200,headers:{get:()=>"application/json"},
+      json:async()=>options.method==="POST"?{status:"running"}:{blocks_count:3}};
   };
-  vm.runInNewContext(fs.readFileSync("extension/background.js","utf8"),{chrome,fetch,setTimeout,clearTimeout,AbortController,console:{error(){}}});
+  const bg={chrome,fetch,setTimeout,clearTimeout,AbortController,console:{error(){}},TextEncoder,atob,Blob,
+    crypto:{randomUUID:()=>"fake-image-job-000"+(++id)}};
+  vm.runInNewContext(fs.readFileSync("extension/background.js","utf8"),bg);
   const send=msg=>new Promise(resolve=>handle(msg,{id:"test",tab:{id:7}},resolve));
-
-  const request=send({action:"TRANSLATE_IMAGE",requestId:"img",imageBase64:"dummy"});
+  const msg={action:"TRANSLATE_IMAGE",requestId:"img",imageBase64:"data:image/png;base64,AAH/",chapterTitle:"漫画",lang:"ko",readingDirection:"ltr"};
+  const request=send(msg);
   await new Promise(resolve=>setImmediate(resolve));
   const cancel=await send({action:"CANCEL_TRANSLATE",requestId:"img"});
   assert.equal(cancel.data.cancelled,1);
   assert.equal((await request).ok,false);
   await new Promise(resolve=>setImmediate(resolve));
-  assert(!calls.some(c=>c.path==="/folder_control"&&c.action==="abort_request"));
-
+  assert.deepEqual(calls.map(c=>c.method),["POST","DELETE"]);
+  for(mode of ["lost","normal"]){
+    calls.length=0;
+    const reply=await send(msg);
+    assert.equal(reply.data.blocks_count,3);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(calls.map(c=>c.method),["POST","GET","DELETE"]);
+    assert.equal(new Set(calls.map(c=>c.id)).size,1);
+  }
+  let cancelled=false;
+  const piece=new Uint8Array(1024*1024);
+  const reader={read:async()=>({value:piece}),cancel:async()=>{cancelled=true},releaseLock(){}};
+  await assert.rejects(bg.readLimitedImage({headers:{get:()=>null},body:{getReader:()=>reader}}),/25 МиБ/);
+  assert.equal(cancelled,true);
 }
-Promise.all([testEditor(), testExtension()]).then(()=>console.log("OK: editor, extension, syntax and unique IDs")).catch(e=>{console.error(e);process.exitCode=1});
+async function testReadings() {
+  const fields=new Map(), calls=[], alerts=[];
+  const block={id:1,original_text:"東京",translated_text:"Tokyo",romaji_text:"東京"};
+  let counter=1;
+  const reader={
+    document:{getElementById(key){if(!fields.has(key))fields.set(key,{value:"ollama::reader"});return fields.get(key);}},
+    selectedPage:{source_path:"ch/1.png"},currentBlocks:[block],currentFolder:"ch",targetLang:"en",
+    popupBlockId:null,clientEditRevision:0,hasPendingUnsavedPageEdits:false,showRomaji:false,
+    sayMiko:msg=>alerts.push(msg),pushPageHistorySnapshot:noop,syncInputsToCurrentBlocks:noop,
+    updateRomajiButtonState:noop,renderBlocksEditor:noop,capturePageRequest:()=>counter,
+    pageRequestCurrent:id=>id===counter,
+    fetch:async(path,{body})=>{
+      assert.equal(path,"/page_romaji");
+      const {use_llm}=JSON.parse(body);
+      calls.push(use_llm);
+      return {ok:true,json:async()=>({blocks:[{...block,romaji_source:use_llm?"local":"kana",romaji_text:use_llm?"toukyou":"東京"}],total:1,unread:use_llm?[]:[{id:1,characters:"東京"}]})};
+    }
+  };
+  vm.runInNewContext(excerpt("    function unreadRomaji(", "    /* ==================== STEP 2: UNIVERSAL PAGE HISTORY"),reader);
+  await reader.requestAiRomajiForPage(false);
+  assert.match(reader.romajiCaption(block),/Остались знаки/);
+  assert.match(alerts.at(-1),/Прочитано 0 из 1/);
+  const late=reader.requestAiRomajiForPage(true);
+  counter++;
+  await late;
+  assert.equal(block.romaji_text,"東京");
+  await reader.requestAiRomajiForPage(true);
+  assert.equal(block.romaji_text,"toukyou");
+  assert.equal(block.translated_text,"Tokyo");
+  assert.equal(reader.romajiCaption(block),"Локальная модель");
+  assert.deepEqual(calls,[false,true,true]);
+}
+async function testChapterFont() {
+  const requests=[];
+  const form={
+    currentFolder:"fixture",targetLang:"en",isJobRunning:false,overflowMode:"fit",
+    flushPendingPageSaveBeforeLeave:async()=>true,inspectCurrentFolder:noop,sayMiko:noop,
+    document:{getElementById:id=>({value:({"tb-font-scale-rng":"125","tb-global-font-sel":"sample.ttf"})[id]})},
+    fetch:async (path,options)=>{
+      requests.push([path,JSON.parse(options.body)]);
+      return {ok:true,json:async()=>({failed_pages:[],skipped_pages_count:1,rerendered_pages_count:2})};
+    }
+  };
+  vm.runInNewContext(excerpt("    async function applyToolbarFontToWholeChapter()", "    function closeChapterQaModal("),form);
+  await form.applyToolbarFontToWholeChapter();
+  assert.deepEqual(requests.map(([path])=>path),["/folder_render"]);
+  assert.equal(requests[0][1].font_scale_pct,125);
+  assert.equal(requests[0][1].default_font,"sample.ttf");
+  form.flushPendingPageSaveBeforeLeave=async()=>false;
+  await form.applyToolbarFontToWholeChapter();
+  assert.equal(requests.length,1);
+}
+async function testSavedPage() {
+  const selected={source_path:"src/1.png",dest_path:"out/1.png",version:{revision:8}};
+  const target={source_path:"src/2.png",dest_path:"out/2.png",version:{revision:3},
+    has_saved_blocks:true,is_translated:true,dest_exists:true};
+  const errors=[];
+  let finish;
+  const data={
+    document:{getElementById:()=>null},sayMiko:msg=>errors.push(msg),
+    currentFolder:"src",targetLang:"en",clientEditRevision:0,hasPendingUnsavedPageEdits:false,
+    selectedPage:selected,folderPages:[selected,target],navigationSeq:1,
+    fetch:(path,{body})=>{
+      assert.equal(path,"/page_blocks");
+      assert.deepEqual(JSON.parse(body),{source_path:"src/2.png",source_dir:"src",target_lang:"en",saved_only:true});
+      return new Promise(resolve=>{finish=resolve;});
+    }
+  };
+  vm.runInNewContext(excerpt("    function samePage(", "    const latestPageRequest =")
+    + excerpt("    let savedPageLoad =", "    async function selectPage("),data);
+  const ok={ok:true,json:async()=>({blocks:[{id:2}],applied:{active_model:"test"},version:{revision:3,history:[]}})};
+  let reading=data.loadSavedPage(target,1);
+  data.navigationSeq++;
+  finish(ok);
+  assert.equal(await reading,false);
+  reading=data.loadSavedPage(target,2);
+  data.clientEditRevision++;
+  finish(ok);
+  assert.equal(await reading,false);
+  reading=data.loadSavedPage(target,2);
+  finish({ok:false,json:async()=>({detail:"source changed"})});
+  assert.equal(await reading,false);
+  assert.deepEqual(errors,["source changed"]);
+  assert.equal(target.blocks,undefined);
+  assert.equal(selected.version.revision,8);
+  reading=data.loadSavedPage(target,2);
+  finish(ok);
+  assert.equal(await reading,true);
+  assert.equal(target.blocks[0].id,2);
+  assert.equal(target.applied.active_model,"test");
+  assert.equal(target.is_translated,true);
+}
+
+async function testMonitor() {
+  const seen=[];
+  let now=0, timer, stream, requests=0, release;
+  const monitor={
+    pollTimer:null, folderMonitor:null, folderEventSource:null,
+    setInterval:fn=>(timer=fn), clearInterval:noop, setTimeout,clearTimeout,AbortController,
+    Date:{now:()=>now}, handleFolderStatusSnapshot:st=>seen.push(st.sequence),
+    EventSource:class {
+      constructor(url){assert.equal(url,"/folder_stream");stream=this;}
+      addEventListener(event,fn){assert.equal(event,"status");this.send=st=>fn({data:JSON.stringify(st)});}
+      close(){this.closed=true;}
+    },
+    fetch:async path=>{
+      assert.equal(path,"/folder_status");
+      requests++;
+      const response=new Promise(resolve=>{release=resolve;});
+      return {ok:true,json:()=>response};
+    }
+  };
+  vm.runInNewContext(
+    excerpt("    function monitorActivity(", "    function syncLiveMonitorExpandUi(")
+    +excerpt("    function acceptsSnapshot(", "    async function reattachRunningFolderJobIfAny(")
+    +excerpt("    function startFolderPolling(", "    async function pickWebSaveDirInStudio("),monitor);
+  const stalled={stage:"llm",step_elapsed_sec:1200};
+  const widgets=Object.fromEntries(["live-monitor-card","lm-run-badge","lm-keys-lbl","lm-stall-banner"]
+    .map(id=>[id,{style:{},classList:{toggle:noop}}]));
+  const dom={document:{getElementById:id=>widgets[id],querySelectorAll:()=>[]}};
+  vm.runInNewContext(excerpt("    let lmUserHidden =", "    function syncActivePageRowInList("),dom);
+  for(const [activity,label] of [["loading_model","Подготовка модели"],["awaiting_response","Ожидание ответа модели"],
+    ["received","Ответ получен"],["saving","Сохранение страниц"],["saved","Запись завершена"]]) {
+    dom.renderLiveMonitor({status:"running",live:{...stalled,activity,expected_keys:3,received_keys:1}});
+    assert.equal(widgets["lm-stall-banner"].style.display,"none");
+    assert(widgets["lm-run-badge"].textContent.includes(label));
+    assert.match(widgets["lm-keys-lbl"].textContent,/1\/3.*20м/);
+  }
+  dom.renderLiveMonitor({status:"running",live:stalled});
+  assert.equal(widgets["lm-stall-banner"].style.display,"block");
+  for(const activity of ["queued","loading_model","awaiting_response","received","saving","saved"]) {
+    assert.equal(monitor.monitorActivity({...stalled,activity},true).delayed,false);
+  }
+  assert.equal(monitor.monitorActivity({...stalled,model:"ollama::test"},true).delayed,false);
+  assert.equal(monitor.monitorActivity(stalled,true).delayed,true);
+  const snap=(sequence,run_id="A")=>({sequence,live:{run_id}});
+  monitor.connectFolderLiveStream("A");
+  await stream.send(snap(1));
+  now=4200;
+  await timer();
+  assert.equal(requests,0);
+  now=4600;
+  const pending=timer();
+  await timer();
+  assert.equal(requests,1);
+  await stream.send(snap(3));
+  release(snap(2));
+  await pending;
+  await stream.send(snap(3));
+  await stream.send(snap(5,"old"));
+  assert.deepEqual(seen,[1,3]);
+  stream.onerror();
+  const retry=timer();
+  await Promise.resolve();
+  release(snap(4));
+  await retry;
+  assert.deepEqual(seen,[1,3,4]);
+  const previous=stream;
+  monitor.connectFolderLiveStream("B");
+  assert(previous.closed);
+  await previous.send(snap(6));
+  await stream.send(snap(1,"B"));
+  assert.deepEqual(seen,[1,3,4,1]);
+
+  const page={rel_path:"a.png",source_path:"a",dest_path:"b",version:{revision:1},blocks:[{translated_text:"draft"}]};
+  let renders=0;
+  const pages={
+    selectedPage:page, folderPages:[page],currentFolder:"src",targetLang:"en",savedPageLoad:null,
+    isSavingEdits:false,hasPendingUnsavedPageEdits:true,isUserTypingInTextEditor:()=>false,
+    renderPagesListItems:()=>renders++,selectPage:()=>assert.fail("draft replaced")
+  };
+  vm.runInNewContext(excerpt("    function samePage(", "    function rememberVersion(")
+    +excerpt("    function applyPublishedPages(", "    async function handleFolderStatusSnapshot("),pages);
+  const update={source_dir:"src",target_lang:"en",published:[{filename:"a.png",revision:2,missing_blocks:0}]};
+  pages.applyPublishedPages(update);
+  pages.applyPublishedPages(update);
+  assert.equal(renders,1);
+  assert.equal(pages.folderPages[0].version.revision,2);
+  assert.equal(pages.folderPages[0].blocks,undefined);
+  assert.equal(pages.selectedPage.blocks[0].translated_text,"draft");
+  assert.equal(pages.selectedPage.version.revision,1);
+}
+const watchdog=setTimeout(()=>{throw Error("UI test timeout");},15000);
+Promise.all([testSavedPage(), testMonitor(), testEditor(), testChapterEditor(), testChapterFont(), testReadings(), testExtension()]).then(()=>console.log("OK: SSE and polling, draft protection, editor, kana and kanji, chapter import and render, find, reports, extension, syntax and unique IDs")).catch(e=>{console.error(e);process.exitCode=1}).finally(()=>clearTimeout(watchdog));

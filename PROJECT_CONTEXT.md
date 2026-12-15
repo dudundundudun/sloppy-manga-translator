@@ -1,6 +1,6 @@
 # PROJECT_CONTEXT.md — Архитектура и технический справочник Miko-chan Manga Studio (v7.2.0 Pure Rust)
 
-> **Актуальность:** 2026-12-13 · Версия `7.2.0` (`Cargo.toml` / `APP_VERSION_RS`) · 100% Pure Rust (без Python-рантайма; устаревшая Python-ветка v6.x заархивирована в Git-теге `legacy-python-v6`).
+> **Актуальность:** 2026-12-15 · Версия `7.2.0` (`Cargo.toml` / `APP_VERSION_RS`) · 100% Pure Rust (без Python-рантайма; устаревшая Python-ветка v6.x заархивирована в Git-теге `legacy-python-v6`).
 > **Быстрый старт для ИИ-агента:** начните с `AGENTS.md`, а для полного списка HTTP-эндпоинтов, CLI-флагов, `AppConfig` и таблиц SQLite откройте `docs/API_AND_CONFIG.md`. Хронология последних правок — в `docs/RECENT_CHANGES.md`.
 
 ---
@@ -11,7 +11,7 @@
 
 Ключевые свойства системы:
 - **Единый бинарник на Rust:** `target/release/miko-studio-rs.exe` (7 workspace-крейтов в `crates/`), запуск < 1 сек, встроенный HTTP/SSE-сервер Axum на `http://127.0.0.1:8000`.
-- **Интерактивный SPA-интерфейс:** один файл `web_studio.html` (~20 034 строк, Vanilla HTML/CSS/JS) — редактор бабблов, масок замазки, шрифтов, глоссария, канона 18+, live-монитор перевода папок (SSE), полноэкранные настройки и менеджер моделей (ONNX / Hugging Face GGUF / Ollama / `llama.cpp`).
+- **Интерактивный SPA-интерфейс:** один файл `web_studio.html` (~20 040 строк, Vanilla HTML/CSS/JS) — редактор бабблов, масок замазки, шрифтов, глоссария, канона 18+, live-монитор перевода папок (SSE), полноэкранные настройки и менеджер моделей (ONNX / Hugging Face GGUF / Ollama / `llama.cpp`).
 - **Гибридный AI-перевод:** облачные OpenAI-совместимые модели (по умолчанию `https://moduleapi.pro/v1`) + встроенный управляемый `llama-server.exe` (GGUF на CUDA/CPU) + Ollama, с автоматическим разделением обычных и 18+ реплик, кэшированием в SQLite и авто-вычиткой QA-линтером.
 - **Локальное компьютерное зрение на GPU (ONNX Runtime):** 6 моделей `.onnx` в `models/onnx/` (детекция бабблов/текста, сегментация полигонов, японский OCR, сегментация штрихов текста, инпейнтинг Anime-LaMa) без зависимости от PyTorch/Python.
 
@@ -35,6 +35,7 @@
 Пакетный перевод папки выполняется в `crates/miko-server/src/folder_job.rs` (`translate_folder` -> фоновая async-задача) и транслирует живое состояние клиенту через `/folder_stream` (SSE) и `/folder_status`:
 
 1. **Сканирование папки и прескан (`OCR` + `Pass 0`)**
+   - `SourceOptions::resolve` задаёт направление чтения. Для японского и режима «Авто» по умолчанию RTL, для корейского и китайского LTR. Реальный распознаватель — японский NAR. Выбор KO или ZH сопровождается предупреждением. Порядок и язык входят в ключ предварительного OCR. Сохранённые ручные блоки используются в исходном порядке.
    - `miko-ocr::RustOcrEngine` на CUDA ONNX прогоняет страницы:
      - `rtdetr_v2_comic.onnx` (3 класса: `bubble`, `text_bubble`, `text_free`) + `yolo_bubble_det.onnx` + `yolo26s_seg.onnx` (полигоны чаш бабблов).
      - `fuse_detections` объединяет детекции, `merge_split_column_strips` склеивает разорванные колонки, `sort_detections_reading_order` сортирует по порядку чтения (`rtl`/`ltr`).
@@ -46,10 +47,13 @@
      - Вычисляет плотность NSFW (`nsfw_line_ratio`, `nsfw_explicit_lines`) и формирует краткий `chapter_brief` (<= 600 символов).
 
 2. **Разбиение на пачки и управление VRAM**
-   - `build_page_batch_ranges` (`folder_job.rs`) делит страницы на пачки по `batch_pages` (до 100) с авто-слиянием/балансировкой мелких «хвостов» по 1–5 страниц.
+   - `build_page_batch_ranges` (`batch_plan.rs`) делит страницы на пачки по `batch_pages` (до 100) с авто-слиянием/балансировкой мелких «хвостов» по 1–5 страниц.
    - Перед запуском локальной `llama-server` освобождает VRAM от ONNX-движков OCR/клинера (выгружая `ocr_engine` / `cleaner_engine`), чтобы максимум видеопамяти достался LLM.
 
 3. **Гибридный перевод (`miko-translator/src/client.rs`)**
+   - `AppConfig::translation_snapshot` исключает облачные настройки из профиля `local_only`. Для отдельных реплик, CLI, глав и ручных действий используются те же настройки разделения. Привязка ключа к адресату описана в [справочнике API](docs/API_AND_CONFIG.md).
+   - В смешанном режиме `ChunkRunConfig::cloud_prompts` отделяет данные для облака при обычном, параллельном и фоновом переводе, дроблении, повторах и QA. Проверяются обе части прошлых пар и будущие реплики. Автоматические имена, полная сводка и подсказка из имени папки остаются локально. Фоновая пачка формируется только из разрешённых строк и сохраняет фильтрацию контекста при отключённом резервном маршруте.
+   - `TextBlock.translation_local` сохраняет происхождение перевода, включая локальный резервный маршрут и вычитку. Кэш читает `model_id` вместе с текстом. `folder_job.rs` передаёт полный контекст локальной модели и отдельный список без локальных черновиков облаку. Для старых манифестов без отметки доступна только классификация по тексту. Гибридный режим не гарантирует распознавание всех приватных строк.
    - **Кэш и быстрые таблицы:** сначала проверяется SQLite `translation_cache` (ключ учитывает текст, язык, модель и хеш промпта), защита от переперевода текста уже на целевом языке (`is_text_already_in_target_lang`, если не задан `bypass_target_lang_skip`), и мгновенная таблица чистых стонов (`match_pure_moan_en` в `canon.rs`).
    - **Облачный путь:** параллельная отправка до 3 чанков одновременно (`http_cloud`, таймаут 90 с) + конвейерный prefetch следующей пачки в фоне, пока работает локальная модель. При цензуре (`content_filter` / `safety` / отказ / пустой ответ) — умное подробление на 8-фразные подчанки либо откат на локальную модель.
    - **Раздельный режим Cloud + 18+ (`preflight_nsfw_split`):** явные 18+ фразы сразу маршрутизируются на локальную модель, а обычные реплики — в облако (с откатом оставшихся на локальную, если облако упало или вернуло 502/отказ).
@@ -58,7 +62,8 @@
      - `LlamaCppManager` (`llamacpp.rs`) поднимает `tools/llama_cpp/llama-server.exe` с флагами `-ngl auto -fit on -fitt 2048 --fit-ctx 8192 -fa on -np 1 --jinja -c <ctx> -ctk q8_0 -ctv q8_0 --cache-ram 1024 --reasoning off --log-file logs/llama_server.log`, привязывает процесс к Win32 Job Object (`KILL_ON_JOB_CLOSE`) и выгружает его через 10 мин простоя (`LLAMA_IDLE_UNLOAD_SECS = 600`).
      - Таймаут `http_local` — **900 секунд**.
    - **Post-QA Linter (`qa_lint.rs`):** проверяет каждую переведённую реплику на `NameDrift`, `CanonForbidden`, `GrammarAnchor`, `StyleBan`, `UntranslatedJp`; в режиме `fix_and_retry` исправляет по правилам и отправляет проблемные строки на точечный доперевод.
-   - Каждая завершённая порция попадает в SQLite `translation_cache`. После возврата перевода и вычитки пачки `page_store::checkpoint` сохраняет изменённые блоки до отрисовки. Прерванный запрос без полученного ответа может потребовать повторного вызова модели.
+   - Анализ с `chapter_prepass` учитывает актуальные сохранённые страницы всей главы и результаты OCR даже при повторе отдельных файлов. Перед очередной пачкой восстанавливаются до 16 последних реплик. Фоновая подготовка наследует контекст с теми же правилами исключения локальных реплик.
+   - Кэш SQLite для главы учитывает файл, версию исходника, блок, соседние исходные фразы, модель, профиль, промпт, сводку и словарь. Размер пакета и текущая позиция внутри запроса могут меняться. После перевода `page_store::checkpoint` сохраняет блоки до отрисовки. При остановке вычитки в `pending_review_ids` остаются необработанные идентификаторы. Запрос без полученного ответа может потребовать повторного вызова модели.
 
    - **Локальная вычитка** (`miko-translator/src/proofread.rs`, `folder_job.rs`, `studio.rs`) в режиме «Максимум» проверяет новые переводы перед очисткой. Порядок реплик сохраняется, ключ кэша учитывает позицию, контекст и маршрут. Кэш хранит черновики, манифест и состояние страницы содержат итог. При включённом `use_image_context` Gemma 4 31B IT получает JPEG через локальный llama.cpp с `models/gguf/mmproj-gemma-4-31B-it-Q8_0.gguf`.
 
@@ -77,6 +82,7 @@
 6. **Сохранение результатов**
    - Выходные папки сохраняют суффиксы `_EN`, `_RU`, `_ROMAJI`. Состояние главы хранится в `.translation_state.json`. Для записи `page_store.rs` блокирует файл `.translation_state.lock`, перечитывает состояние и проверяет ревизию. Долгие вызовы OCR, перевода и отрисовки выполняются за пределами этой блокировки.
    - Сохраняются до восьми предыдущих состояний блоков и оформления на страницу и последняя читаемая копия манифеста `.translation_state.json.bak`. Откат создаёт новую ревизию. Для старых страниц без отметки исходника полное сравнение доступно после следующей записи.
+   - Для группы до восьми страниц временные изображения готовятся до блокировки. Если после очередной страницы прошло две секунды, группу закрывают досрочно. `publish_group` сверяет каждую ревизию и оригинал. Успешные страницы входят в один манифест, конфликтующие остаются без изменений. Полный JSON всё ещё читается и перезаписывается для каждой группы.
    - Манифест и файл изображения заменяются по отдельности. При сбое между заменами отметка изображения расходится с манифестом. Продолжение заново рисует страницу из сохранённых блоков. При изменении размера файла или точного времени записи оригинала требуется новое распознавание.
    - При возобновлении готовые страницы учитываются в анализе главы, а модель получает пропущенные реплики. Статус `partial` означает пропуски или ошибки при наличии обработанных страниц. Изображения без данных перевода отмечаются как непроверенные и сохраняются при обычном продолжении.
 
@@ -88,13 +94,15 @@
 - `src/models.rs` (1 011) — `TextBlock`, `MaskStroke`, `GlossaryEntry`, `CanonOverride`, `AppConfig`, `FolderJobState`, геометрия полигонов (`clip_polygon_to_rect`, `polygon_area_abs`, `normalize_clean_bbox`), загрузка/сохранение `config.json`.
 - `src/security.rs` (338) — `PRIVILEGED_ENDPOINTS`, проверка `Host`/`Origin`/`Referer`, `AllowedRoots`, `reject_unc_path`, `is_loopback_http_url`, `mask_api_key`.
 - `src/atomic.rs` — подготовка соседнего временного файла, синхронизация и замена при сохранении.
-- `src/storage.rs` (309) — `StudioDb` (SQLite WAL: `translation_cache`, `glossary_entries`, `page_states`, `canon_overrides`, `purge_refusal_cache`, `metrics`).
+- `src/storage.rs` — `StudioDb`, SQLite WAL. Таблица `cache_maintenance` хранит версию проверки переводов. `purge_refusal_cache` обрабатывает старые строки порциями по 512 и пропускает обработанную версию. Схема таблиц описана в `docs/API_AND_CONFIG.md`.
 - `src/lib.rs` (149) — экспорты, `is_text_already_in_target_lang`, `is_translation_effectively_unchanged`.
 
 ### `crates/miko-ort` (431 строка) — ONNX Runtime
 - `src/lib.rs` (431) — динамический поиск и инициализация `onnxruntime.dll` (`ORT_DYLIB_PATH` -> `models/ort_runtime/`), авто-поиск CUDA DLL (`MIKO_CUDA_DLL_DIR`, `CUDA_PATH`, PyTorch `torch/lib`), `scan_onnx_inventory`, `verify_onnx_model`, выбор EP (`Cuda` -> `DirectMl` -> `Cpu`).
 
-### `crates/miko-ocr` (3 953 строки) — детекция и распознавание текста
+### `crates/miko-ocr` — детекция и распознавание текста
+- `src/languages.rs` — приоритет словаря из `models/onnx`, затем из `models/manga-ocr-nar-small`, затем встроенного. `OcrCapabilities` показывает состав словаря и наличие файлов для интерфейса. Поле `japanese` отражает предварительную проверку.
+- `src/strips.rs` — на длинных вертикальных страницах детекция идёт полосами высотой 1536–3072 пикселя с перекрытием 25 %. Координаты рамок и полигонов восстанавливаются в системе всей страницы. Совпадения между полосами удаляются по площади пересечения и расстоянию от среза. Сортировка и распознавание выполняются на целой странице.
 - `src/detectors.rs` (876) — ONNX-обёртки `RtDetrDetector`, `YoloBubbleDetector`, `YoloSegDetector`, IoU и `fuse_detections`.
 - `src/filter.rs` (698) — `classify_filter_reason`, детекция галлюцинаций, SFX (`is_likely_sfx_text`, `should_skip_sfx_block`), вздохов (`is_pure_sigh_text`), заиканий NAR (`sanitize_nar_stutter`).
 - `src/pipeline.rs` (660) — `RustOcrEngine`, `OcrOptions`, `process_rgb_image`, слияние колонок, ручной OCR региона.
@@ -111,9 +119,10 @@
 - `src/lama.rs` (371) — `AnimeLamaInpainter` (`anime_lama.onnx`, паддинг кратный 8, альфа-композитинг).
 - `src/segmenter.rs` (281) — `NeuralStrokeSegmenter` (`comic_text_segmenter.onnx`).
 - `src/cache.rs` (163) — `compute_clean_state_hash_opts` (должен оставаться синхронным с `is_block_skipped`!).
-- `src/disk_cache.rs` (126) — `CleanDiskCache` (WebP-кэш очищенных страниц).
+- `src/disk_cache.rs` — `CleanDiskCache`, до 240 WebP на диске, до 48 изображений и 128 МиБ RGB-буферов в оперативной памяти на экземпляр. `CleanPageResult.cleaned` и кэш используют общий `Arc<RgbImage>`. Большая страница может обслуживаться только с диска.
 
-### `crates/miko-translator` (10 383 строки) — LLM-перевод, канон и QA
+### `crates/miko-translator` — LLM-перевод, канон и QA
+- `src/readings.rs` — чтения имён из примечаний `romaji=…`, транслитерация каны, локальные запросы для непрочитанных фрагментов с соседними репликами. Ответы с оставшимися кандзи отбрасываются. Для обычного пакетного режима `target_lang=romaji` предусмотрен отдельный промпт и проверка полноты перед сохранением результата.
 - `src/client.rs` (3 359) — `RustTranslator`, `TranslateBatchRequest/Result`, облачный/локальный роутинг, 3x параллельные облачные чанки, 8-фразное дробление при отказах, `partition_ranges_for_local_budget` (мега-батчинг), `call_llamacpp_chat`, `call_ollama_chat`, `EndpointCircuitBreaker`, `TranslateRunControl`.
 - `src/lib.rs` (2 185) — экспорты, утилиты глоссария (Sakura/TSV), высокоуровневые тесты.
 - `src/llamacpp.rs` (1 126) — `LlamaCppManager`, сканирование split-GGUF в `models/gguf/`, сборка CLI-аргументов (`build_llama_server_args`), авто-откат неподдерживаемых флагов, Win32 Job Object, 10-минутный idle-watchdog.
@@ -131,22 +140,36 @@
 - `src/engine.rs` (900) — `RustRendererEngine`, построение маски полости, auto-rescue pass, процедурные глифы (включая цензурные квадраты).
 - `src/painter.rs` (733) — `FontCache`, рендер `ab_glyph`, проверка контакта со стенкой (`check_text_lines_wall_contact`), обводка/ореол.
 
-### `crates/miko-server` (16 148 строк, включая тесты) — сервер, конвейер и хабы
-- `src/folder_job.rs` (4 684) — оркестратор пакетного перевода папки, `build_page_batch_ranges`, конвейерный prefetch, `folder_control` (`switch_model`, `abort_request`, `skip_stage`, `pause_after_batch`, `toggle_cloud_only`), `/page_blocks`, `/translate_manual_region`, `/folder_inspect`, `/folder_find_replace`, `/chapter_book`, `/folder_report`.
-- `src/llm_hub.rs` (2 016) — встроенный Hugging Face Hub (`/hf/inspect`, `/hf/download`, `/hf/cancel`, `/hf/import_ollama`), умный `/pull_model`, установка и управление `llama.cpp` (`/setup/install_llamacpp`, `/llamacpp/*`).
-- `src/lib.rs` (1 982) — `AppState`, `APP_VERSION_RS`, встроенные ассеты (`EMBEDDED_WEB_STUDIO_HTML` и маскоты), `local_security_middleware`, `/health`, `/models`, `/settings`, `/glossary`, `/canon/en`, `/prompt_preview`, `/test_prompt`, `/model_stack`, `build_router`.
-- `src/bootstrap.rs` (1 439) — автозагрузка ONNX-пака и рантайма (`/setup/status`, `/setup/install`, `/setup/cancel`, `/setup/install_ollama`, `/pull_status`).
+- `src/transform.rs` — проверка сводного слоя текста, обводки и подложки по маске полости, поворот относительно центра и перенос на страницу. Авторасширение использует однородный светлый фон и проверяет расстояние до соседних блоков.
+
+### `crates/miko-server` — сервер, конвейер и хабы
+- `src/readings.rs` — `POST /page_romaji` в редакторе с явным выбором локальной модели, учётом профиля, статуса и непрочитанных знаков. Облачная отправка через этот маршрут исключена.
+- `src/translation.rs` — объединение разовых параметров с сохранёнными настройками, глоссарии и контекст, защита пропущенных блоков при очистке, ручной перевод и локальный VLM OCR. `studio::run_full_rgb_pipeline` обслуживает файл, веб-изображение и CLI. Файл и ручной блок могут получить контекст сохранённой главы.
+- `src/batch_plan.rs` — планирование диапазонов и балансировка последних пачек.
+- `src/folder_index.rs` — естественный порядок файлов, определение исходной и выходной папок, проверка готовности, полное и сокращённое представления списка.
+- `src/job_progress.rs` — номера запусков и снимков, публикация через watch, ограниченные списки событий и логов. Студия получает последние 32 результата записи и читает блоки выбранной страницы по запросу.
+- `src/folder_job.rs` — оркестратор пакетного перевода папки, конвейерный prefetch, `folder_control` (`switch_model`, `abort_request`, `skip_stage`, `pause_after_batch`, `toggle_cloud_only`), `/page_blocks`, `/translate_manual_region`, `/folder_inspect`, `/folder_report` и автоэкспорт после завершения главы.
+- `src/chapter_book.rs` — загрузка книги, атомарный экспорт файлов, импорт, локальная вычитка черновика и буквальная замена. Импорт и замена перерисовывают изменённые страницы. Для общей смены шрифта `/folder_render` занимает слот главы и отрисовывает сохранённые переводы с проверкой версий без вызовов OCR и LLM.
+- `src/web_jobs.rs` — приём бинарных изображений и выдача результата по ID, обработка отмены и повторных запросов.
+- `src/llm_hub.rs` — встроенный Hugging Face Hub (`/hf/inspect`, `/hf/download`, `/hf/cancel`, `/hf/import_ollama`), умный `/pull_model`, установка и управление `llama.cpp` (`/setup/install_llamacpp`, `/llamacpp/*`).
+- `src/lib.rs` — `AppState`, `APP_VERSION_RS`, встроенные ассеты (`EMBEDDED_WEB_STUDIO_HTML` и маскоты), `local_security_middleware`, `/health`, `/models`, `/settings`, `/glossary`, `/canon/en`, `/prompt_preview`, `/test_prompt`, `/model_stack`, `build_router`.
+- `src/bootstrap.rs` — установка ONNX, выбор профиля и режим проверки без скачивания. Для новой среды пробный запуск идёт в дочернем процессе, чтобы не использовать уже загруженную DLL.
+- `src/verification.rs` — шесть обязательных файлов из `REQUIRED_ONNX_MODELS`, SHA-256 и реальный запуск на тестовом входе. Отчёт в `.miko/onnx-verification.json` привязан к размеру и времени изменения модели и DLL. Опрос интерфейса не запускает модели заново. Для проверки целостности при сохранённых метках файла нужна явная повторная проверка.
+- `src/updates.rs` — место на диске, временный каталог и публикация файлов ONNX и GGUF с откатом в обратном порядке. Копии лежат в `.miko-backup/*.bak` рядом с заменёнными файлами. Для ручного восстановления закрой студию и верни комплект под исходными именами. Старый каталог движка сохраняется в `tools/llama_cpp.previous-*`.
+- Очередь `LlamaCppManager` охватывает локальный запрос до чтения последнего ответа, включая повтор. Модель, контекст и проектор выбираются внутри очереди. OCR и очистка получают доступ через `acquire_device_blocking` в фоновых потоках. Прогрев, вычитка, замена и выгрузка используют тот же механизм. Освобождение OCR после предварительного прохода завершается до запроса на прогрев. Сторонние процессы и внешняя Ollama управляют своими ресурсами самостоятельно.
 - `src/page_store.rs` — ревизии, история, проверки оригинала, контрольные точки и запись изображений.
-- `src/studio.rs` (1 413) — одиночный перевод и редактор (`/translate`, `/translate_page_file`, `/save_edited_page`, `/retranslate_single_block`, `/auto_diamond_wrap`, `/local_image`).
-- `src/compat.rs` (1 240) — диагностика (`/diagnostics/*`), UX-телеметрия (`/ux_telemetry/*`), управление диском моделей (`/model_storage`, `/delete_model`), `/shorten_block_text`, `/folder_clean_noise`, `/chapter_book/*`, `/chapter_qa_check`, `/chapter_qa_autofix`.
-- `src/win_dialog.rs` (997) — нативные Win32-диалоги выбора файлов/папок (работают и через дочерний CLI-вызов `try_run_cli_dialog_from_args`).
-- `src/fonts.rs` (621) — каталог, раздача, загрузка, удаление и автоустановка комикс-шрифтов (`/fonts/*`).
-- `src/main.rs` (554) — точка входа, парсинг CLI-флагов, резолв `base_dir`, запуск сервера или автономных CLI-режимов.
-- `tests/server_tests.rs` (2 202) — сквозные HTTP/API и security тесты.
+- `src/studio.rs` — одиночный перевод и редактор (`/translate`, `/translate_page_file`, `/save_edited_page`, `/retranslate_single_block`, `/auto_diamond_wrap`, `/local_image`).
+- `src/compat.rs` — диагностика (`/diagnostics/*`), отключённые маршруты `/ux_telemetry/*`, управление диском моделей (`/model_storage`, `/delete_model`), `/shorten_block_text`, `/folder_clean_noise`, `/chapter_qa_check`, `/chapter_qa_autofix`.
+- `src/win_dialog.rs` — нативные Win32-диалоги выбора файлов/папок (работают и через дочерний CLI-вызов `try_run_cli_dialog_from_args`).
+- `src/fonts.rs` — каталог, раздача, загрузка, удаление и автоустановка комикс-шрифтов (`/fonts/*`).
+- `src/main.rs` — точка входа, парсинг CLI-флагов, резолв `base_dir`, запуск сервера или автономных CLI-режимов.
+- `examples/chapter_bench.rs` и `tools/benchmark_chapters.ps1` — автономные прогоны 25, 100 и 300 страниц с правками, кэш и SQLite. Сравнение и команды в [протоколе](docs/BENCHMARKS.md). Windows CI задан в `.github/workflows/windows.yml`.
+- `tests/server_tests.rs` — сквозные HTTP/API и security тесты.
+- `tests/reliability.rs`, `tests/reliability-ui.cjs`, `tests/privacy.rs` — тесты сохранений, импорта, локальной вычитки, отчётов, редактора, расширения и маршрутов перевода.
 
 ---
 
-## 5. Навигация по `web_studio.html` (20 034 строки)
+## 5. Навигация по `web_studio.html` (около 20 040 строк)
 
 Чтобы не сканировать весь одностраничный файл целиком, используйте опорные диапазоны строк:
 
@@ -156,12 +179,13 @@
 | `4463–4600` | Верхняя панель (`topbar`) | 3-зонная шапка, единая пилюля статуса ИИ + поповер переключения режимов (`#topbar-ai-popover`: Только облако / Облако + 18+ / Локальный ПК), кнопка установки ИИ, лисичка-маскот |
 | `4600–4946` | Левая панель (`bento-left`) | Выбор папки, карточка Live-монитора (`#lm-stall-banner`, `#lm-rate-limit-banner`, `#lm-controls`, `#lm-switch-model-sel`, лента событий), список страниц, тумблеры запуска/паузы |
 | `4947–5251` | Центральный холст и редактор | Сплиттеры, канвас просмотра/рисования, `#editor-title-lbl`, карточки блоков, кисть маски, попап кружка `#N` |
-| `5252–6518` | Полноэкранные настройки (`#settings-modal`) | 3-позиционный выбор маршрутизации ИИ, вкладки (ИИ и модели, Промпты и канон 18+, Шрифты и вёрстка с живым превью, OCR и фильтры, Интерфейс и файлы, Хаб моделей/диагностика), единый футер сохранения (`Ctrl+,`) |
-| `6519–10991` | Основной JS (часть 1) | Состояние редактора, загрузка `/health`, `/models`, канвас/пинчики, Undo/Redo, кисть маски, сохранение страниц, настройки UI |
-| `10992–16760` | Основной JS (часть 2) | `saveSettingsOnly` / `saveSettingsAndClose`, управление моделями (HF/Ollama/llama.cpp), глоссарий, канон 18+, поиск/замена, QA-инспектор, книга главы |
-| `16761–17100` | Live-монитор и управление папкой | `renderLiveMonitor` (логика `isStalled` на строке `16781`), `sendFolderControl` (строка `17017`), подключение к `/folder_stream` (SSE) |
-| `17101–19507` | Основной JS (часть 3) | Хоткеи, туториал/пиксельный маскот, инициализация приложения |
-| `19510–20032` | Доп. `<style>` и `<script>` | Поздние переопределения стилей и модулей редизайна настроек/UI |
+| `5252–6550` | Настройки | Вкладки моделей, подсказок, шрифтов, фильтров, книги и диагностики |
+| `6551–11042` | Состояние, настройки и операции главы | `loadDiagnosticsPanel`, `bookRequest`, `confirmBookPreview`, `runFolderFindReplace`, выбор провайдера |
+| `11043–12400` | Папки и страницы | `saveSettingsOnly`, `inspectCurrentFolder`, `capturePageRequest`, `acceptPageResponse`, `selectPage`, история |
+| `12401–16936` | Холст и редактор | Кисть, рамки, `saveEditedPageTranslation`, `translateSelectedPage`, запуск перевода папки |
+| `16937–18231` | Монитор и контроль качества | `monitorActivity`, `renderLiveMonitor`, `applyPublishedPages`, QA, `connectFolderLiveStream`, `startFolderPolling` |
+| `18232–19468` | Завершение основного скрипта | Хоткеи, маскот и инициализация |
+| `19469–20040` | Дополнительные стили и скрипты | Отображение настроек и интерфейса |
 
 ---
 
@@ -169,13 +193,13 @@
 
 - **`extension/` (Manifest V3, v7.2.0):**
   - `manifest.json` — хосты `http://127.0.0.1:8000/*` и `http://localhost:8000/*`, горячая клавиша `Alt+T` («Перевести все видимые страницы манги»).
-  - `background.js` (25 КБ) — сервис-воркер, обмен с локальным Rust-сервером, запуск перевода папок (`START_FOLDER_TRANSLATION`), управление разрешениями.
-  - `content.js` (124 КБ) — оверлей поверх страниц манги в браузере, отправка картинок на `/translate`, панель настроек, запуск студии по протоколу `manga-translator://`.
+  - `background.js` — сервис-воркер, бинарная отправка на `/translate/jobs`, опрос и отмена по ID, запуск перевода папок (`START_FOLDER_TRANSLATION`), управление разрешениями.
+  - `content.js` — оверлей поверх страниц манги в браузере, ограниченное чтение изображения и передача в сервис-воркер, панель настроек, запуск студии по протоколу `manga-translator://`.
   - `grant.html` / `grant.js` — запрос опциональных host-прав на сайты.
 - **Скрипты в корне проекта:**
   - `start_rust_studio.bat` -> `run_rust_studio.ps1` — выставляет `NO_PROXY`, находит CUDA DLL, при `-Rebuild` пересобирает релиз, запускает `miko-studio-rs.exe` с `--open-browser`.
   - `register_chrome_launcher.bat` — регистрирует `HKCU\Software\Classes\manga-translator` на `start_rust_studio.bat`.
-  - `build_portable_release.bat` -> `tools/package_release.ps1` — сборка портативных релизов (Lite ~7 МБ и Full Offline CUDA ~1.8 ГБ) в `dist/`.
+  - `build_portable_release.bat` → `tools/package_release.ps1` собирает Lite, OnnxPack и Full в `dist/`. Параметры `-OutputDir` и `-CudaDir` задают отдельную папку результата и путь к DLL. Архивы распаковываются в пустой каталог. Сверяются перечень файлов и SHA-256, запускается `--self-check`, а для Full также `--verify-onnx-cuda`. В Full включены только Balsamiq Sans Bold, Comic Neue Bold, Neucha и Pangolin. У каждого ZIP есть файл `.sha256`.
   - `publish_onnx_release.bat` -> `tools/publish_onnx_release.ps1` — публикация ONNX-пака (`onnx-models-v1`).
   - `sync_github.bat` — интерактивный бэкап отслеживаемых файлов в GitHub с проверкой, что `config.json` в `.gitignore`.
 
@@ -201,7 +225,7 @@
 
 ## 8. Известные особенности и архитектурные компромиссы (для будущих задач)
 
-1. **`llama.cpp` сейчас вызывается без SSE-стриминга (`stream: false`):** в `crates/miko-translator/src/client.rs` (`call_llamacpp_chat`) ответ приходит целиком в конце запроса (таймаут 900 с). При этом `web_studio.html:16781` включает жёлтый баннер `isStalled` («Запрос долго без новых токенов») через **90 секунд** без обновления `received_keys` — на медленных локальных моделях (>16 ГБ, частично в ОЗУ) баннер срабатывает ложно, хотя `llama-server` продолжает генерировать токены.
+1. В локальных запросах llama.cpp и Ollama возвращают весь ответ сразу. `with_local_activity` передаёт в монитор события очереди, подготовки и ожидания в рамках задачи главы. Отсутствие промежуточных токенов не вызывает предупреждения. Таймаут `http_local` остаётся 900 с. События `/folder_stream` содержат снимки задания. После разрыва связи или 4,5 с тишины включается `/folder_status`.
 2. **Память при плотных 27B–31B GGUF на 16 ГБ VRAM:** `gemma-4-31b-it-heretic-ara.i1-Q6_K.gguf` (23.5 ГБ) при `-fit on -fitt 2048` держит ~13.2 ГБ в VRAM и ~14.4 ГБ в RAM (~3.3 tok/s). Для высокой локальной скорости на RTX 5070 Ti предпочтительны модели <=12 ГБ (100% в VRAM) либо MoE-модели (`gemma-4-26B-A4B`, `Qwen3.6-35B-A3B`).
 3. **Кнопка «🔀 Сменить» (`switch_model` в `folder_job.rs`):** обновляет `selected_model` и `folder_dynamic_model` со следующего шага/пачки, но **не прерывает** текущий уже летящий HTTP-запрос (для прерывания есть отдельная кнопка `abort_request`).
 4. **Интеграция `web_studio.html`:** файл встроен в бинарник через `include_str!`, но на диске приоритет у реального `web_studio.html` рядом с `base_dir`. При проверке релиза/портативной сборки обязательно пересобирать `cargo build --release -p miko-server`.

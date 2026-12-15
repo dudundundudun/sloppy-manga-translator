@@ -28,6 +28,9 @@ logs/
 *_RU/
 *_ROMAJI/
 .translation_state.json
+.translation_state.json.bak
+.translation_state.tmp.json
+.translation_state.lock
 TRANSLATION_REPORT.txt
 UX_USAGE_REPORT.txt
 
@@ -54,6 +57,8 @@ setup_sources.json
 *.db-shm
 miko_studio.db
 tools/llama_cpp/
+tools/llama_cpp.previous-*/
+tools/.miko-stage-*/
 
 # 6. Пользовательские и автозагружаемые шрифты
 fonts/*.ttf

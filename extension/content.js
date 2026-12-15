@@ -35,6 +35,7 @@
 
   const DEFAULT_SETTINGS = {
     lang: "auto",
+    readingDirection: "auto",
     targetLang: "en",
     model: "auto",
     lastLocalModel: "",
@@ -147,6 +148,7 @@
       chrome.storage.local.get(
         [
           "mt_source_lang",
+          "mt_reading_direction",
           "mt_target_lang",
           "mt_model_v8",
           "mt_last_local_model",
@@ -175,6 +177,7 @@
         (stored) => {
           const s = stored || {};
           settings.lang = s.mt_source_lang || DEFAULT_SETTINGS.lang;
+          settings.readingDirection = ["auto","rtl","ltr"].includes(s.mt_reading_direction) ? s.mt_reading_direction : "auto";
           settings.targetLang = s.mt_target_lang || DEFAULT_SETTINGS.targetLang;
           settings.model = s.mt_model_v8 || DEFAULT_SETTINGS.model;
           settings.lastLocalModel = s.mt_last_local_model || "";
@@ -223,6 +226,7 @@
       try {
         chrome.storage.local.set({
           mt_source_lang: settings.lang,
+          mt_reading_direction: settings.readingDirection,
           mt_target_lang: settings.targetLang,
           mt_model_v8: settings.model,
           mt_last_local_model: settings.lastLocalModel || "",
@@ -827,10 +831,10 @@
       <div class="mt-row">
         <span class="mt-label">Языки:</span>
         <select id="mt-source-lang" class="mt-select" title="Язык оригинала">
-          <option value="auto">✨ Авто (JA/KO/ZH)</option>
+          <option value="auto">Авто · OCR JA</option>
           <option value="ja">🇯🇵 Японский</option>
-          <option value="ko">🇰🇷 Корейский</option>
-          <option value="zh">🇨🇳 Китайский</option>
+          <option value="ko">⚠ Корейский</option>
+          <option value="zh">⚠ Китайский</option>
         </select>
         <span style="color:#6b7280; font-size:12px;">→</span>
         <select id="mt-target-lang" class="mt-select" title="Язык перевода">
@@ -839,6 +843,15 @@
           <option value="romaji">🔤 Romaji</option>
         </select>
       </div>
+      <div class="mt-row">
+        <label class="mt-label" for="mt-reading">Порядок реплик</label>
+        <select id="mt-reading" class="mt-select">
+          <option value="auto">По языку</option>
+          <option value="rtl">Справа налево</option>
+          <option value="ltr">Слева направо</option>
+        </select>
+      </div>
+      <div id="mt-ocr-advice" role="status" style="font-size:12px;line-height:1.45;margin-bottom:8px"></div>
 
       <div class="mt-row">
         <span class="mt-label">Режим:</span>
@@ -1077,6 +1090,19 @@
   const serverDot = $mt("mt-server-dot");
   const minimizeBtn = $mt("mt-minimize-btn");
   const sourceLangSelect = $mt("mt-source-lang");
+  const readingOrder = $mt("mt-reading");
+  let ocrCapabilities;
+  function updateOcrAdvice(){
+    const label=$mt("mt-ocr-advice");
+    const missing=ocrCapabilities && !ocrCapabilities.japanese;
+    const warn=settings.lang==="ko" || settings.lang==="zh";
+    label.style.color=missing || warn ? "#fbbf24" : "#a1a1aa";
+    label.textContent=(missing ? "Проверьте установку модели NAR. " : "") +
+      (settings.lang==="ko" ? "Нет корейского OCR. Японская модель может исказить или пропустить хангыль." :
+       settings.lang==="zh" ? "Экспериментально. Японский OCR распознаёт часть китайских иероглифов." :
+       "Японский OCR. Язык определяется после распознавания.");
+  }
+  readingOrder.addEventListener("change",()=>{ settings.readingDirection=readingOrder.value; saveLocalSettings(); });
   const targetLangSelect = $mt("mt-target-lang");
   const pipelineModeSelect = $mt("mt-pipeline-mode");
   const translationProfileSelect = $mt("mt-translation-profile-sel");
@@ -1316,6 +1342,8 @@
 
   function syncUiFromSettings() {
     sourceLangSelect.value = settings.lang;
+    readingOrder.value = settings.readingDirection;
+    updateOcrAdvice();
     targetLangSelect.value = settings.targetLang;
     if (pipelineModeSelect) {
       pipelineModeSelect.value = settings.pipelineMode || "balanced";
@@ -1381,6 +1409,7 @@
 
   sourceLangSelect.addEventListener("change", () => {
     settings.lang = sourceLangSelect.value;
+    updateOcrAdvice();
     saveLocalSettings();
   });
 
@@ -2079,6 +2108,8 @@
       startServerBtn.style.display = "none";
 
       const hd = healthRes.data || {};
+      ocrCapabilities=hd.ocr_capabilities;
+      updateOcrAdvice();
       const baseRes = await safeSendMessage({ action: "GET_ACTIVE_SERVER_BASE" });
       if (baseRes && baseRes.ok && baseRes.data && baseRes.data.baseUrl) {
         activeServerBaseUrl = baseRes.data.baseUrl;
@@ -2376,6 +2407,30 @@
     });
   }
 
+  async function readLimitedImage(res) {
+    const oversized = () => Object.assign(new Error("Лимит изображения 25 МиБ"), { oversized:true });
+    const limit = 25 * 1024 * 1024;
+    if (Number(res.headers.get("content-length")) > limit) {
+      await res.body?.cancel();
+      throw oversized();
+    }
+    const reader = res.body.getReader(), parts = [];
+    let size = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > limit) {
+          await reader.cancel();
+          throw oversized();
+        }
+        parts.push(value);
+      }
+    } finally { reader.releaseLock(); }
+    return new Blob(parts, { type:res.headers.get("content-type") || "application/octet-stream" });
+  }
+
   async function tryFetchInPageContext(url) {
     if (!isSafeFetchUrl(url)) return null;
     try {
@@ -2383,8 +2438,8 @@
       const credMode = parsed.origin === location.origin ? "include" : "omit";
       const res = await fetch(parsed.href, { credentials: credMode });
       if (!res.ok) return null;
-      const blob = await res.blob();
-      if (!blob || blob.size < 100 || blob.size > 25 * 1024 * 1024) return null;
+      const blob = await readLimitedImage(res);
+      if (!blob.size) return null;
       const dataUrl = await new Promise((resolve) => {
         const reader = new FileReader();
         reader.onloadend = () => resolve(typeof reader.result === "string" ? reader.result : null);
@@ -2392,7 +2447,7 @@
         reader.readAsDataURL(blob);
       });
       if (dataUrl) return dataUrl;
-    } catch (_) {}
+    } catch (e) { if (e.oversized) throw e; }
     return null;
   }
 
@@ -2413,7 +2468,7 @@
     try {
       const res = await fetch(blobUrl);
       if (!res.ok) return null;
-      const blob = await res.blob();
+      const blob = await readLimitedImage(res);
       if (!blob || blob.size < 16) return null;
       return await new Promise((resolve) => {
         const reader = new FileReader();
@@ -2421,7 +2476,8 @@
         reader.onerror = () => resolve(null);
         reader.readAsDataURL(blob);
       });
-    } catch (_) {
+    } catch (e) {
+      if (e.oversized) throw e;
       return null;
     }
   }
@@ -2447,6 +2503,8 @@
     activeTranslateRequestId = reqId;
     try {
       const isRetranslate = Boolean(st.translated);
+      if ((el.naturalWidth || el.width) * (el.naturalHeight || el.height) > 40000000)
+        throw new Error("Лимит изображения 40 Мпикс");
       let imageB64 = st.isCanvas
         ? (isRetranslate
             ? (st.originalBase64 || (st.originalBlobUrl ? await blobUrlToDataUrl(st.originalBlobUrl) : null))
@@ -2470,13 +2528,16 @@
       const response = await safeSendMessage({
         action: "TRANSLATE_IMAGE",
         requestId: reqId,
-        imageUrl: st.isCanvas ? null : srcUrl,
+        imageUrl: st.isCanvas || imageB64 ? null : srcUrl,
         imageBase64: imageB64,
+        translationProfile: settings.translationProfile,
         lang: settings.lang,
+        readingDirection: settings.readingDirection,
         targetLang: settings.targetLang,
         model: settings.model,
         pipelineMode: settings.pipelineMode,
         useImageContext: settings.useImageContext,
+        antiCensorshipPrompt: settings.antiCensorshipPrompt,
         uppercase: settings.uppercase,
         minFontSize: settings.minFontSize,
         maxFontSize: settings.maxFontSize,
@@ -2536,12 +2597,16 @@
       const langBadge = (result.detected_lang || settings.lang).toUpperCase();
       const savedMark = result.saved_output_path ? " 💾" : "";
       if (badge) {
-        badge.textContent = `✅ ${langBadge}→${settings.targetLang.toUpperCase()} (${result.blocks_count})${savedMark} 🔁`;
+        badge.textContent = result.missing_blocks ? "⚠ Пропущено " + result.missing_blocks + savedMark :
+          `✅ ${langBadge}→${settings.targetLang.toUpperCase()} (${result.blocks_count})${savedMark} 🔁`;
         badge.title = result.saved_output_path
           ? `Сохранено на ПК: ${result.saved_output_path}\nНажмите, чтобы перевести страницу заново`
           : "Нажмите, чтобы перевести эту страницу заново с текущими настройками";
+        const a = result.applied;
+        if (a) badge.title += `\n${a.active_model} · Терминов в словаре ${a.glossary_count} · ${a.image_used ? "С изображением" : "Только текст"}`;
       }
       toggleOrigBtn.style.display = "block";
+      if (result.missing_blocks) return {ok:false,error:"Неполный перевод. Пропущено " + result.missing_blocks};
       return { ok: true, blocks: result.blocks_count };
     } catch (err) {
       console.error("[MangaTranslator] Ошибка:", err);
@@ -3009,6 +3074,7 @@
     const res = await safeSendMessage({
       action: "START_FOLDER_TRANSLATION",
       lang: settings.lang,
+      readingDirection: settings.readingDirection,
       targetLang: settings.targetLang,
       model: settings.model,
       pipelineMode: settings.pipelineMode,

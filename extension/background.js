@@ -152,11 +152,13 @@ async function callLocalServer(endpoint, options = {}, timeoutMs = 180000, exter
         headers: reqHeaders,
       });
 
+      if (res.status === 204) return {};
       const contentType = res.headers.get("content-type") || "";
       if (contentType.includes("application/json")) {
         const data = await res.json();
         if (!res.ok) {
           const httpErr = new Error(data.detail || data.error || `Ошибка сервера HTTP ${res.status}`);
+          httpErr.httpStatus = res.status;
           httpErr.noRetry = true;
           throw httpErr;
         }
@@ -177,6 +179,7 @@ async function callLocalServer(endpoint, options = {}, timeoutMs = 180000, exter
 
       const text = await res.text();
       const nonJsonErr = new Error(`Некорректный ответ сервера (${res.status}): ${text.slice(0, 120)}`);
+      nonJsonErr.httpStatus = res.status;
       nonJsonErr.noRetry = true;
       throw nonJsonErr;
     } catch (err) {
@@ -197,6 +200,7 @@ async function callLocalServer(endpoint, options = {}, timeoutMs = 180000, exter
       } else {
         lastError = err;
       }
+      if (method !== "GET") throw lastError;
     } finally {
       clearTimeout(timer);
       if (externalSignal && typeof externalSignal.removeEventListener === "function") {
@@ -206,6 +210,30 @@ async function callLocalServer(endpoint, options = {}, timeoutMs = 180000, exter
   }
 
   throw lastError || new Error("Локальный сервер (127.0.0.1:8000) недоступен");
+}
+
+async function readLimitedImage(res) {
+  const oversized = () => Object.assign(new Error("Лимит изображения 25 МиБ"), { oversized:true });
+  const limit = 25 * 1024 * 1024;
+  if (Number(res.headers.get("content-length")) > limit) {
+    await res.body?.cancel();
+    throw oversized();
+  }
+  const reader = res.body.getReader(), parts = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) {
+        await reader.cancel();
+        throw oversized();
+      }
+      parts.push(value);
+    }
+  } finally { reader.releaseLock(); }
+  return new Blob(parts, { type:res.headers.get("content-type") || "application/octet-stream" });
 }
 
 async function fetchImageAsDataUrl(imageUrl) {
@@ -233,22 +261,55 @@ async function fetchImageAsDataUrl(imageUrl) {
       throw new Error(`HTTP ${res.status} при скачивании картинки`);
     }
 
-    const rawLen = res.headers.get("content-length");
-    if (rawLen !== null && Number(rawLen) > MAX_REMOTE_IMAGE_BYTES) {
-      throw new Error("Размер изображения превышает допустимый лимит 25 МБ");
-    }
-
-    const blob = await res.blob();
-    if (!blob || blob.size < 100) {
-      throw new Error("Скачан пустой файл изображения");
-    }
-    if (blob.size > MAX_REMOTE_IMAGE_BYTES) {
-      throw new Error("Размер изображения превышает допустимый лимит 25 МБ");
-    }
-
+    const blob = await readLimitedImage(res);
+    if (!blob.size) throw new Error("Скачан пустой файл изображения");
     return await blobToDataUrl(blob);
   } finally {
     clearTimeout(timer);
+  }
+}
+
+function imageJobBody(metadata, encoded) {
+  const json = new TextEncoder().encode(JSON.stringify(metadata));
+  if (json.length > 65536) throw new Error("Слишком длинное описание страницы");
+  const data = encoded ? encoded.slice(encoded.indexOf(",") + 1) : "";
+  if (data.length > Math.ceil(MAX_REMOTE_IMAGE_BYTES / 3) * 4) throw new Error("Лимит изображения 25 МиБ");
+  const bytes = atob(data);
+  if (bytes.length > MAX_REMOTE_IMAGE_BYTES) throw new Error("Лимит изображения 25 МиБ");
+  const result = new Uint8Array(4 + json.length + bytes.length);
+  new DataView(result.buffer).setUint32(0, json.length, true);
+  result.set(json, 4);
+  for (let i = 0; i < bytes.length; i++) result[4 + json.length + i] = bytes.charCodeAt(i);
+  return result;
+}
+
+async function translateJob(metadata, encoded, signal) {
+  const path = "/translate/jobs?id=" + crypto.randomUUID();
+  const body = imageJobBody(metadata, encoded);
+  const release = () => callLocalServer(path, { method:"DELETE" }, 10000).catch(() => {});
+  let result;
+  try {
+    try {
+      result = await callLocalServer(path, { method:"POST", headers:{"Content-Type":"application/octet-stream"}, body }, 30000, signal);
+    } catch (e) {
+      if (signal.aborted || (e.httpStatus && e.httpStatus < 500)) throw e;
+      // The server may already have received the job. Only look up its ID.
+    }
+    let failures = 0;
+    while (!result || result.status === "running") {
+      if (signal.aborted) throw new Error("Перевод остановлен пользователем");
+      if (result || failures) await new Promise(resolve => setTimeout(resolve, 1000));
+      try {
+        result = await callLocalServer(path, { method:"GET" }, 30000, signal);
+        failures = 0;
+      } catch (e) {
+        if (e.httpStatus && e.httpStatus !== 404 && e.httpStatus !== 410) void release();
+        if (signal.aborted || e.httpStatus || ++failures >= 5) throw e;
+      }
+    }
+    return result;
+  } finally {
+    if (signal.aborted || result && result.status !== "running") void release();
   }
 }
 
@@ -527,6 +588,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         case "TRANSLATE_IMAGE": {
           const reqKey = `${sender?.tab?.id ?? 0}:${String(msg.requestId || Date.now())}`;
           const translateAc = new AbortController();
+          if (activeTranslateControllers.has(reqKey)) throw new Error("Этот перевод уже выполняется");
           activeTranslateControllers.set(reqKey, translateAc);
           try {
             let base64Image = msg.imageBase64 || null;
@@ -534,9 +596,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               try {
                 base64Image = await fetchImageAsDataUrl(msg.imageUrl);
               } catch (dlErr) {
+                if (dlErr.oversized) throw dlErr;
                 console.warn(
-                  "[MangaTranslator] Скачивание в браузере не удалось, передаем URL на локальный сервер:",
-                  dlErr
+              "[MangaTranslator] Скачивание в браузере не удалось, передаем URL на локальный сервер:",
+              dlErr
                 );
                 base64Image = null;
               }
@@ -550,46 +613,41 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
             const cleanModel = msg.model && msg.model !== "auto" ? msg.model : null;
 
-            const data = await callLocalServer(
-              "/translate",
-              {
-                method: "POST",
-                body: JSON.stringify({
-                  image: base64Image,
-                  lang: msg.lang || "auto",
-                  target_lang: msg.targetLang || "en",
-                  ollama_model: cleanModel,
-                  model: cleanModel,
-                  pipeline_mode: msg.pipelineMode || null,
-                  use_image_context:
-                    msg.useImageContext !== undefined ? Boolean(msg.useImageContext) : null,
-                  uppercase: Boolean(msg.uppercase),
-                  min_font_size: msg.minFontSize || 12,
-                  max_font_size: msg.maxFontSize || 32,
-                  overflow_mode: msg.overflowMode || "shrink",
-                  detect_free_text: Boolean(msg.detectFreeText),
-                  text_filter_mode: msg.textFilterMode || "dialogue_only",
-                  skip_sighs: msg.skipSighs !== false,
-                  skip_sfx: msg.skipSfx !== false,
-                  min_text_length: msg.minTextLength || 2,
-                  force_retranslate: Boolean(msg.forceRetranslate),
-                  return_image: true,
-                  image_format: "webp",
-                  save_debug: false,
-                  auto_save: msg.autoSave !== false,
-                  save_dir: msg.saveDir || null,
-                  chapter_title: msg.chapterTitle || null,
-                  page_url: msg.pageUrl || null,
-                  image_url: msg.imageUrl || null,
-                  page_index: msg.pageIndex || null,
-                }),
-              },
-              240000,
-              translateAc.signal
-            );
+            const data = await translateJob({
+              lang: msg.lang || "auto",
+              reading_direction: msg.readingDirection || "auto",
+              target_lang: msg.targetLang || "en",
+              ollama_model: cleanModel,
+              model: cleanModel,
+              pipeline_mode: msg.pipelineMode || null,
+              translation_profile: msg.translationProfile || null,
+              use_image_context:
+                msg.useImageContext !== undefined ? Boolean(msg.useImageContext) : null,
+              anti_censorship_prompt:
+                msg.antiCensorshipPrompt !== undefined ? Boolean(msg.antiCensorshipPrompt) : null,
+              uppercase: Boolean(msg.uppercase),
+              min_font_size: msg.minFontSize || 12,
+              max_font_size: msg.maxFontSize || 32,
+              overflow_mode: msg.overflowMode || "shrink",
+              detect_free_text: Boolean(msg.detectFreeText),
+              text_filter_mode: msg.textFilterMode || "dialogue_only",
+              skip_sighs: msg.skipSighs !== false,
+              skip_sfx: msg.skipSfx !== false,
+              min_text_length: msg.minTextLength || 2,
+              force_retranslate: Boolean(msg.forceRetranslate),
+              return_image: true,
+              image_format: "webp",
+              save_debug: false,
+              auto_save: msg.autoSave !== false,
+              save_dir: msg.saveDir || null,
+              chapter_title: msg.chapterTitle || null,
+              page_url: msg.pageUrl || null,
+              image_url: base64Image ? null : msg.imageUrl,
+              page_index: msg.pageIndex || null,
+            }, base64Image, translateAc.signal);
             sendResponse({ ok: true, data });
           } finally {
-            activeTranslateControllers.delete(reqKey);
+            if (activeTranslateControllers.get(reqKey) === translateAc) activeTranslateControllers.delete(reqKey);
           }
           break;
         }
@@ -624,6 +682,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               body: JSON.stringify({
                 folder_path: folderPath,
                 lang: msg.lang || "auto",
+                reading_direction: msg.readingDirection || "auto",
                 target_lang: targetLang,
                 ollama_model: cleanModel,
                 model: cleanModel,

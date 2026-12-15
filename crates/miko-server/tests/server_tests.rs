@@ -404,6 +404,7 @@ async fn test_health_glossary_and_security_middleware() {
                         "target_lang": "ru",
                         "find_text": "Старое",
                         "replace_text": "Новое",
+                        "preview_id": fr_dry_val["preview_id"],
                         "dry_run": false
                     })
                     .to_string(),
@@ -827,6 +828,7 @@ async fn test_embedded_ui_and_setup_status_on_clean_portable_dir() {
         .await
         .unwrap();
     let ui_str = String::from_utf8_lossy(&ui_bytes);
+    assert!(ui_str.contains("function syncProviderDraft()"));
     assert!(
         ui_str.contains("rust-setup-modal"),
         "embedded UI must include First-Run Setup Wizard"
@@ -1565,6 +1567,7 @@ async fn test_chapter_prepass_two_phase_with_mock_text_and_chapter_qa_canon_issu
     let rep = miko_server::folder_job::process_chapter_folder_sync(
         state.clone(),
         miko_server::folder_job::BatchFolderOptions {
+            ocr:Default::default(),
             source_dir: ch_dir.clone(),
             output_dir: out_dir.clone(),
             images,

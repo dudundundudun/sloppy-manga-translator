@@ -8,7 +8,6 @@ use miko_translator::{RustTranslator, TranslateBatchRequest};
 async fn local_gemma_vision_review() {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let tr = RustTranslator::with_base_dir(None, Some(root));
-    tr.llamacpp().set_vision_enabled(true);
     let req = TranslateBatchRequest {
         model: "llamacpp::gemma-4-31b-it-heretic-ara.i1-Q6_K.gguf".into(),
         target_lang: "en".into(),

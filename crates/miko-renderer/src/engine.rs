@@ -397,8 +397,8 @@ impl RustRendererEngine {
         let eff_min_fs = opts.min_font_size.clamp(8, 120);
         let eff_max_fs = opts.max_font_size.clamp(eff_min_fs, 200);
         let scale_mult = (opts.font_scale_pct.clamp(65, 160) as f32) / 100.0;
-        let anchor_fs = ((raw_anchor_fs as f32 * scale_mult).round() as i32)
-            .clamp(eff_min_fs, eff_max_fs);
+        let anchor_fs =
+            ((raw_anchor_fs as f32 * scale_mult).round() as i32).clamp(eff_min_fs, eff_max_fs);
         let page_area = (iw.max(1) as usize) * (ih.max(1) as usize);
         let mut prepared: Vec<PreparedBlock> = Vec::new();
         let mut harm_inputs: Vec<PageHarmonizeInput> = Vec::new();
@@ -489,7 +489,20 @@ impl RustRendererEngine {
                 }
             }
 
-            let (rect, cavity, cw, ch) = build_cavity_mask(cleaned_img, blk, blocks, idx, iw, ih);
+            let expanded =
+                if blk.overflow_mode.as_deref().unwrap_or(&opts.overflow_mode) == "expand_bubble" {
+                    crate::transform::expand(cleaned_img, blocks, idx)
+                } else {
+                    None
+                };
+            let (rect, cavity, cw, ch) = build_cavity_mask(
+                cleaned_img,
+                expanded.as_ref().unwrap_or(blk),
+                blocks,
+                idx,
+                iw,
+                ih,
+            );
             let mut formatted = format_comic_typography(raw_text, opts.uppercase);
             if !blk.is_free_text {
                 formatted = compact_scream_for_narrow_bubble(&formatted, cw, ch);
@@ -723,6 +736,13 @@ impl RustRendererEngine {
         for item in prepared {
             let blk = &blocks[item.blk_idx];
             let [rx0, ry0, _, _] = item.rect;
+            let rotated = blk.angle.is_finite() && blk.angle.abs() >= 0.5;
+            let mut layer = rotated.then(|| {
+                crate::transform::Layer::new(
+                    item.rect,
+                    blk.bg_padding.unwrap_or(6).clamp(12, 80) + 8,
+                )
+            });
 
             // Определяем полярность фона внутри полости
             let mut crop_rgb = Vec::with_capacity(item.cw * item.ch * 3);
@@ -802,7 +822,18 @@ impl RustRendererEngine {
                         let m = pill_mask
                             [((py - y_a) as usize) * ((x_b - x_a) as usize) + (px - x_a) as usize];
                         if m > 0 {
-                            rendered.put_pixel(px as u32, py as u32, image::Rgb(bg_fill));
+                            if let Some(l) = layer.as_mut() {
+                                let (u, v) = ((px - l.left) as u32, (py - l.top) as u32);
+                                if u < l.pixels.width() && v < l.pixels.height() {
+                                    l.pixels.put_pixel(
+                                        u,
+                                        v,
+                                        image::Rgba([bg_fill[0], bg_fill[1], bg_fill[2], 255]),
+                                    );
+                                }
+                            } else {
+                                rendered.put_pixel(px as u32, py as u32, image::Rgb(bg_fill));
+                            }
                         }
                     }
                 }
@@ -872,6 +903,20 @@ impl RustRendererEngine {
             }
 
             for (x_left, y_baseline, line) in line_draws {
+                if let Some(l) = layer.as_mut() {
+                    crate::painter::draw_scaled(
+                        &mut l.pixels,
+                        &item.font,
+                        px_size,
+                        scale_x,
+                        x_left - l.left as f32,
+                        y_baseline - l.top as f32,
+                        line,
+                        fill_rgb,
+                        stroke_opt,
+                    );
+                    continue;
+                }
                 draw_text_line_scaled(
                     &mut rendered,
                     &item.font,
@@ -883,6 +928,12 @@ impl RustRendererEngine {
                     fill_rgb,
                     stroke_opt,
                 );
+            }
+            if let Some(l) = layer {
+                let clip = !blk.is_free_text
+                    && blk.overflow_mode.as_deref().unwrap_or(&opts.overflow_mode) != "overflow";
+                let factor = l.composite(&mut rendered, blk.angle, item.rect, &item.cavity, clip);
+                blocks[item.blk_idx].rendered_font_size = Some((factor * px_size).round() as i32);
             }
         }
         let paint_ms = t_paint.elapsed().as_millis();

@@ -1,20 +1,41 @@
 use image::{ImageFormat, RgbImage};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
+
+pub const DEFAULT_RAM_BYTES: usize = 128 * 1024 * 1024;
 
 /// Гибридный RAM LRU + lossless WebP дисковый кэш очищенных страниц (чистый Rust `image-webp`).
 pub struct CleanDiskCache {
     cache_dir: PathBuf,
     max_ram_entries: usize,
     max_disk_files: usize,
-    ram: VecDeque<(String, RgbImage)>,
+    ram: VecDeque<(String, Arc<RgbImage>)>,
+    ram_bytes: usize,
+    max_ram_bytes: usize,
 }
 
 impl CleanDiskCache {
     pub fn new(cache_dir: PathBuf, max_ram_entries: usize, max_disk_files: usize) -> Self {
+        Self::with_budget(
+            cache_dir,
+            max_ram_entries,
+            max_disk_files,
+            DEFAULT_RAM_BYTES,
+        )
+    }
+
+    pub fn with_budget(
+        cache_dir: PathBuf,
+        max_ram_entries: usize,
+        max_disk_files: usize,
+        max_ram_bytes: usize,
+    ) -> Self {
         Self {
             cache_dir,
+            ram_bytes: 0,
+            max_ram_bytes,
             max_ram_entries: max_ram_entries.max(1),
             max_disk_files: max_disk_files.max(1),
             ram: VecDeque::new(),
@@ -27,6 +48,7 @@ impl CleanDiskCache {
 
     pub fn clear_ram(&mut self) {
         self.ram.clear();
+        self.ram_bytes = 0;
     }
 
     fn entry_path(&self, key: &str) -> PathBuf {
@@ -43,17 +65,32 @@ impl CleanDiskCache {
         self.cache_dir.join(format!("clean_{safe}.webp"))
     }
 
-    fn insert_ram(&mut self, key: String, img: RgbImage) {
-        if let Some(pos) = self.ram.iter().position(|(k, _)| k == &key) {
-            self.ram.remove(pos);
-        }
-        self.ram.push_back((key, img));
-        while self.ram.len() > self.max_ram_entries {
-            self.ram.pop_front();
-        }
+    pub fn ram_bytes(&self) -> usize {
+        self.ram_bytes
     }
 
-    pub fn get(&mut self, key: &str) -> Option<RgbImage> {
+    fn insert_ram(&mut self, key: String, img: Arc<RgbImage>) {
+        if let Some(pos) = self.ram.iter().position(|(k, _)| k == &key) {
+            if let Some((_, previous)) = self.ram.remove(pos) {
+                self.ram_bytes -= previous.as_raw().capacity();
+            }
+        }
+        let bytes = img.as_raw().capacity();
+        if bytes > self.max_ram_bytes {
+            return;
+        }
+        while self.ram.len() >= self.max_ram_entries || self.ram_bytes > self.max_ram_bytes - bytes
+        {
+            let Some((_, old)) = self.ram.pop_front() else {
+                break;
+            };
+            self.ram_bytes -= old.as_raw().capacity();
+        }
+        self.ram_bytes += bytes;
+        self.ram.push_back((key, img));
+    }
+
+    pub fn get(&mut self, key: &str) -> Option<Arc<RgbImage>> {
         if let Some(pos) = self.ram.iter().position(|(k, _)| k == key) {
             let (k, img) = self.ram.remove(pos)?;
             let cloned = img.clone();
@@ -65,13 +102,17 @@ impl CleanDiskCache {
         if !path.is_file() {
             return None;
         }
-        let img = image::open(&path).ok()?.to_rgb8();
+        let img = Arc::new(image::open(&path).ok()?.into_rgb8());
         self.insert_ram(key.to_string(), img.clone());
         Some(img)
     }
 
     pub fn put(&mut self, key: &str, img: &RgbImage) -> std::io::Result<()> {
-        self.insert_ram(key.to_string(), img.clone());
+        self.put_shared(key, Arc::new(img.clone()))
+    }
+
+    pub fn put_shared(&mut self, key: &str, img: Arc<RgbImage>) -> std::io::Result<()> {
+        self.insert_ram(key.to_string(), Arc::clone(&img));
         std::fs::create_dir_all(&self.cache_dir)?;
 
         let final_path = self.entry_path(key);
@@ -119,5 +160,30 @@ impl CleanDiskCache {
         for (_, p) in files.into_iter().take(to_remove) {
             let _ = std::fs::remove_file(p);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shared_pages_respect_the_byte_budget_and_replacement() {
+        let root = std::env::temp_dir().join(format!("miko-lru-{}", std::process::id()));
+        let mut cache = CleanDiskCache::with_budget(root.clone(), 48, 20, 24);
+        let first = Arc::new(RgbImage::new(2, 2));
+        cache.put_shared("first", first.clone()).unwrap();
+        cache.put("second", &RgbImage::new(2, 2)).unwrap();
+        assert!(Arc::ptr_eq(&first, &cache.get("first").unwrap()));
+        cache.put("third", &RgbImage::new(2, 2)).unwrap();
+        assert_eq!(cache.ram_bytes(), 24);
+        assert_eq!(cache.ram[0].0, "first");
+        cache.put("first", &RgbImage::new(3, 3)).unwrap();
+        assert_eq!(cache.ram_bytes(), 12);
+        assert_eq!(cache.get("first").unwrap().dimensions(), (3, 3));
+        assert_eq!(cache.ram_bytes(), 12);
+        assert_eq!(first.dimensions(), (2, 2));
+        cache.clear_ram();
+        assert_eq!(cache.ram_bytes(), 0);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

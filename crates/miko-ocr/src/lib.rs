@@ -1,5 +1,8 @@
 pub mod detectors;
 pub mod filter;
+mod languages;
+mod strips;
+pub use languages::{OcrCapabilities, OcrPlan, SourceOptions};
 pub mod nar;
 pub mod pipeline;
 pub mod preprocess;
@@ -591,12 +594,20 @@ mod tests {
             real_box.put_pixel(rx1 + 56, y, Rgb([15, 15, 15]));
         }
         assert!(
-            verify_closed_bubble_cavity(&real_box, [rx1 as i32, ry1 as i32, rx2 as i32, ry2 as i32]),
+            verify_closed_bubble_cavity(
+                &real_box,
+                [rx1 as i32, ry1 as i32, rx2 as i32, ry2 as i32]
+            ),
             "68x47 diagram cell with 31x31 censor square must pass cavity check"
         );
         let found = find_enclosing_diagram_box(
             &real_box,
-            [(rx1 + 38) as i32, (ry1 + 6) as i32, (rx2 - 4) as i32, (ry2 - 6) as i32],
+            [
+                (rx1 + 38) as i32,
+                (ry1 + 6) as i32,
+                (rx2 - 4) as i32,
+                (ry2 - 6) as i32,
+            ],
         )
         .expect("right-half kanji sub-box must expand to enclosing 68x47 frame");
         assert!((found[0] - rx1 as i32).abs() <= 2 && (found[2] - rx2 as i32).abs() <= 2);

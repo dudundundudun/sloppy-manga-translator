@@ -101,16 +101,7 @@ impl RustOcrEngine {
             None
         };
 
-        let onnx_vocab = onnx_dir.join("nar_vocabulary_6817.json");
-        let legacy_vocab = base_dir
-            .join("models")
-            .join("manga-ocr-nar-small")
-            .join("nar_vocabulary_6817.json");
-        let vocab_path = if onnx_vocab.is_file() {
-            onnx_vocab
-        } else {
-            legacy_vocab
-        };
+        let vocab_path = crate::languages::vocabulary_path(base_dir);
         let nar = NarRecognizer::load(
             &onnx_dir.join("manga_ocr_nar_small.onnx"),
             &vocab_path,
@@ -143,40 +134,54 @@ impl RustOcrEngine {
         let t_total = Instant::now();
         let (w, h) = img.dimensions();
 
-        let t_det = Instant::now();
-        let (rt0, rt1, rt2) = self.rtdetr.detect(img, opts.conf_threshold)?;
-        let yolo_dets = if let Some(ref mut yb) = self.yolo_bubble {
-            yb.detect(img, opts.conf_threshold)?
-        } else {
-            Vec::new()
-        };
-        let detect_ms = t_det.elapsed().as_millis();
-
-        let t_seg = Instant::now();
-        let balloons = if let Some(ref mut seg) = self.yolo_seg {
-            seg.detect_balloons(img, opts.conf_threshold)?
-        } else {
-            Vec::new()
-        };
-        let seg_ms = t_seg.elapsed().as_millis();
-
+        let mut detect_ms = 0;
+        let mut seg_ms = 0;
+        let mut detections = crate::strips::Detections::default();
         let mode_lc = opts.text_filter_mode.trim().to_ascii_lowercase();
         let allow_free_pass = opts.detect_free_text
             || matches!(
                 mode_lc.as_str(),
                 "dialogue_only" | "bubbles_no_sighs" | "all"
             );
+        for (top, end) in crate::strips::windows(w, h) {
+            let crop;
+            let img = if top == 0 && end == h {
+                img
+            } else {
+                crop = image::imageops::crop_imm(img, 0, top, w, end - top).to_image();
+                &crop
+            };
+            let t_det = Instant::now();
+            let (rt0, rt1, rt2) = self.rtdetr.detect(img, opts.conf_threshold)?;
+            let yolo_dets = if let Some(ref mut yb) = self.yolo_bubble {
+                yb.detect(img, opts.conf_threshold)?
+            } else {
+                Vec::new()
+            };
+            detect_ms += t_det.elapsed().as_millis();
 
-        let mut fused = fuse_detections(
-            rt0,
-            rt1,
-            rt2,
-            yolo_dets,
-            &balloons,
-            opts.conf_threshold,
-            allow_free_pass,
-        );
-        merge_split_column_strips(img, &balloons, &mut fused);
+            let t_seg = Instant::now();
+            let balloons = if let Some(ref mut seg) = self.yolo_seg {
+                seg.detect_balloons(img, opts.conf_threshold)?
+            } else {
+                Vec::new()
+            };
+            seg_ms += t_seg.elapsed().as_millis();
+
+            let mut fused = fuse_detections(
+                rt0,
+                rt1,
+                rt2,
+                yolo_dets,
+                &balloons,
+                opts.conf_threshold,
+                allow_free_pass,
+            );
+            merge_split_column_strips(img, &balloons, &mut fused);
+
+            detections.append(fused, top, end, h);
+        }
+        let mut fused = detections.finish();
         sort_detections_reading_order(&mut fused, opts.rtl);
 
         let t_ocr = Instant::now();
@@ -343,6 +348,7 @@ impl RustOcrEngine {
         &mut self,
         img: &RgbImage,
         bbox: [i32; 4],
+        rtl: bool,
     ) -> Result<String, PipelineError> {
         let (iw, ih) = (img.width() as i32, img.height() as i32);
         if iw <= 1 || ih <= 1 {
@@ -379,7 +385,7 @@ impl RustOcrEngine {
                     text_filter_mode: "all".to_string(),
                     min_text_length: 1,
                     conf_threshold: 0.25,
-                    rtl: true,
+                    rtl,
                     skip_sfx: false,
                     skip_sighs: false,
                 },

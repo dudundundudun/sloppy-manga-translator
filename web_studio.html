@@ -208,6 +208,26 @@
       color: #fff;
     }
 
+    #ocr-options {
+      width: min(380px, 88vw);
+      padding: 18px;
+      color: var(--text-primary);
+      background: var(--surface-2);
+      border: 1px solid var(--border-subtle);
+      border-radius: 14px;
+      box-shadow: 0 16px 48px #0007;
+      font-size: 13px;
+      line-height: 1.5;
+      margin: auto;
+    }
+    #ocr-options::backdrop { background: #09081b66; }
+    #ocr-options table { width: 100%; margin: 12px 0; border-collapse: collapse; }
+    #ocr-options td { padding: 6px 4px; border-bottom: 1px solid var(--border-subtle); }
+    #ocr-options td:first-child { padding-right: 14px; }
+    #ocr-options .lang-select { background: #ffffff0d; }
+    #ocr-options p { color: var(--text-muted); margin: 9px 0; }
+    #ocr-options summary { font-weight: 600; }
+    #sel-source-lang { max-width: 145px; }
     .seg-control {
       display: inline-flex;
       align-items: center;
@@ -4480,12 +4500,31 @@
 
     <div class="topbar-center">
       <div class="lang-bar">
-        <select id="sel-source-lang" class="lang-select" title="Язык оригинала">
-          <option value="auto">Авто (JA/KO/ZH)</option>
+        <select id="sel-source-lang" class="lang-select" aria-label="Язык оригинала" onchange="syncOcrChoice(true)">
+          <option value="auto">Авто · OCR JA</option>
           <option value="ja">Японский</option>
-          <option value="ko">Корейский</option>
-          <option value="zh">Китайский</option>
+          <option value="ko">⚠ KO · нет OCR</option>
+          <option value="zh">⚠ ZH · частично</option>
         </select>
+        <button class="pill-btn" id="ocr-choice" popovertarget="ocr-options" title="Распознавание и порядок чтения">OCR ←</button>
+        <div popover id="ocr-options" aria-label="Возможности распознавания">
+          <button class="pill-btn" style="float:right" popovertarget="ocr-options" popovertargetaction="hide" aria-label="Закрыть">✕</button>
+          <strong>Распознавание текста</strong>
+          <p id="ocr-inventory">Получаю данные о модели…</p>
+          <table aria-label="Поддержка языков"><tbody>
+            <tr><td>Японский</td><td id="ocr-ja">Проверяю файлы</td></tr>
+            <tr><td>Корейский</td><td id="ocr-ko">Нет проверенного OCR</td></tr>
+            <tr><td>Китайский</td><td>Часть общих иероглифов. Экспериментально</td></tr>
+          </tbody></table>
+          <label for="sel-reading-direction">Порядок реплик</label>
+          <select class="lang-select" id="sel-reading-direction" onchange="syncOcrChoice(true)">
+            <option value="auto">По языку</option>
+            <option value="rtl">Справа налево</option>
+            <option value="ltr">Слева направо</option>
+          </select>
+          <p id="ocr-advice" role="status"></p>
+          <p>При выборе «Авто» сначала работает японский OCR. Язык определится по полученному тексту. Для сохранённых блоков новый порядок применяется после «OCR заново».</p>
+        </div>
         <span style="color:var(--text-muted); font-size:12px;">→</span>
         <div class="seg-control pill-group" role="group" aria-label="Язык перевода">
           <button class="pill-btn active" id="pill-en" onclick="setTargetLang('en')">English</button>
@@ -4669,6 +4708,7 @@
               <span class="lm-pill" data-stage="micro_retry">Доперевод</span>
               <span class="lm-pill" data-stage="proofread">Вычитка</span>
               <span class="lm-pill" data-stage="render">Вёрстка</span>
+              <span class="lm-pill" data-stage="saving">Запись</span>
             </div>
             <div id="lm-analysis-badge" style="display:none; font-size:11.2px; font-weight:700; color:#fbcfe8; background:rgba(244,114,182,0.13); border:1px solid rgba(244,114,182,0.34); border-radius:8px; padding:4px 8px;"></div>
             <div class="lm-pulse-row">
@@ -4891,7 +4931,7 @@
                   <span class="zoom-lbl" id="zoom-pct-lbl">Авто</span>
                   <button class="zoom-btn" onclick="adjustZoomPct(15)" title="Увеличить масштаб">+</button>
                 </div>
-                <button class="pill-btn" id="btn-vlm-draw-toggle" onclick="toggleVlmForManualDraw()" title="Режим VLM-OCR для «Обвести»">VLM: АВТО</button>
+                <button class="pill-btn" id="btn-vlm-draw-toggle" onclick="toggleVlmForManualDraw()" title="Переключить распознавание области между NAR и локальной VLM с mmproj">OCR · NAR</button>
                 <button class="pill-btn subtle-active" id="btn-quick-filter-toggle" onclick="toggleQuickBubbleFilterMode()" title="Переключение режима: Только бабблы / Бабблы + фон">Только бабблы</button>
                 <button class="pill-btn" id="btn-frame-eraser" onclick="closeToolbarMoreMenu(); toggleFrameEraserMode();" title="Режим ластика рамок (Клавиша E)">Ластик рамок (E)</button>
                 <div style="font-size:11.5px; font-weight:600; color:var(--text-muted); padding:6px 6px 2px 6px; border-top:1px solid rgba(255,255,255,0.08);">Инструменты и папка</div>
@@ -4903,10 +4943,9 @@
                 <div style="font-size:11.5px; font-weight:600; color:var(--text-muted); padding:6px 6px 2px 6px; border-top:1px solid rgba(255,255,255,0.08);">Длинный текст в бабблах</div>
                 <button class="zoom-btn active" id="tb-ovf-shrink" onclick="setOverflowMode('shrink', true)" title="Стандарт: вписывать текст строго внутрь баббла">В рамку (Стандарт)</button>
                 <button class="zoom-btn" id="tb-ovf-overflow" onclick="setOverflowMode('overflow', true)" title="Крупный шрифт с выходом за рамки баббла">За рамки</button>
-                <button class="zoom-btn" id="tb-ovf-expand_bubble" onclick="setOverflowMode('expand_bubble', true)" title="Автоматически расширять белую капсулу баббла под текст">Авто-баббл</button>
+                <button class="zoom-btn" id="tb-ovf-expand_bubble" onclick="setOverflowMode('expand_bubble', true)" title="Использовать свободное белое поле вокруг рамки. Рисунки и границы сохраняются.">Авто-баббл</button>
                 <div style="font-size:11.5px; font-weight:600; color:var(--text-muted); padding:6px 6px 2px 6px; border-top:1px solid rgba(255,255,255,0.08);">Отчёты</div>
                 <button class="pill-btn" onclick="closeToolbarMoreMenu(); viewChapterTranslationReport(true);" title="Открыть диагностический отчёт перевода главы">Отчёт главы</button>
-                <button class="pill-btn" onclick="closeToolbarMoreMenu(); viewUxTelemetryReport(true);" title="Открыть статистику кликов (UX)">Мои клики (UX)</button>
               </div>
             </details>
           </div>
@@ -5014,8 +5053,9 @@
             <button class="btn-romaji-toggle active" id="btn-drawer-romaji" onclick="toggleRomajiDisplay()" title="Показывать транскрипцию японского текста латиницей (Ромадзи)">
               🔤 Ромадзи: ВКЛ
             </button>
-            <button class="pill-btn" id="btn-ai-romaji" onclick="requestAiRomajiForPage()" title="Точное чтение всех сложных кандзи на странице в Ромадзи через ИИ">
-              ✨ Ромадзи (ИИ)
+            <button class="pill-btn" id="btn-kana-romaji" onclick="requestAiRomajiForPage(false)" title="Кана и чтения из глоссария, без вызова модели">Кана → латиница</button>
+            <button class="pill-btn" id="btn-ai-romaji" onclick="requestAiRomajiForPage(true)" title="Чтение по контексту через локальную модель Ollama или llama.cpp. В глоссарии укажите romaji=Nanaka в примечании.">
+              Чтение кандзи
             </button>
             <button class="pill-btn" id="btn-rescan-blocks" onclick="ensurePageBlocksLoaded(true)" title="Заново найти текстовые блоки на странице через OCR с текущим фильтром">
               🔍 OCR заново
@@ -5478,12 +5518,12 @@
                 <div class="form-grid">
                   <div class="field-box">
                     <label for="inp-unsloth-url">Адрес шлюза API (Base URL):</label>
-                    <input id="inp-unsloth-url" type="text" value="https://moduleapi.pro/v1" placeholder="https://moduleapi.pro/v1" />
+                    <input id="inp-unsloth-url" type="text" value="https://moduleapi.pro/v1" placeholder="https://moduleapi.pro/v1" oninput="syncProviderDraft()" />
                   </div>
                   <div class="field-box">
                     <label for="inp-api-key">API-ключ (sk-...):</label>
                     <div style="display:flex; gap:6px;">
-                      <input id="inp-api-key" type="password" placeholder="sk-..." style="flex:1;" />
+                      <input id="inp-api-key" type="password" placeholder="sk-..." autocomplete="off" oninput="bindKeyDraft(this)" style="flex:1;" />
                       <button type="button" class="soft-btn" style="padding:6px 10px;" onclick="toggleApiKeyVisibility()" title="Показать или скрыть ключ">
                         <svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
                       </button>
@@ -6045,7 +6085,7 @@
                       <div class="choice-card-title">Расширять облачко</div>
                       <span class="choice-radio-dot" aria-hidden="true"></span>
                     </div>
-                    <div class="choice-card-sub">Автоматически расширять белый контур баббла под текст.</div>
+                    <div class="choice-card-sub">Занимать до 24 пикселей свободного белого поля с каждой стороны. Рядом с рисунком или соседней репликой текст останется в рамке.</div>
                   </div>
                 </div>
               </div>
@@ -6399,7 +6439,7 @@
                   </div>
                   <div class="field-box">
                     <label for="inp-gloss-note">Примечание:</label>
-                    <input id="inp-gloss-note" type="text" placeholder="героиня (ж.р.)" />
+                    <input id="inp-gloss-note" type="text" placeholder="героиня; romaji=Nanaka" title="Чтобы задать чтение имени, добавьте в примечание romaji=Nanaka. Отделите от остальной заметки точкой с запятой." />
                   </div>
                   <div class="field-box">
                     <label for="sel-gloss-scope">Область:</label>
@@ -6463,7 +6503,7 @@
                   <span id="chapter-book-status-badge" style="font-size:12.5px; color:var(--mint);">Готов к работе</span>
                 </div>
                 <div class="section-desc">
-                  Редактируйте диалоги всей главы в одном месте и перерисовывайте картинки из кэша (0 запросов в ИИ) или вычитайте стиль за один проход.
+                  Изменяйте перевод внутри последних кавычек в строке. Сохраняйте заголовок, имена страниц и номера реплик. Для переноса строки используйте <code>\n</code>. Вычитка локальной моделью предложит правки по частям. Импорт покажет изменения перед записью.
                 </div>
                 <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between;">
                   <div class="seg-control">
@@ -6471,19 +6511,21 @@
                     <button type="button" class="pill-btn" id="btn-book-view-bilingual" onclick="switchChapterBookViewMode('bilingual')">Двуязычный скрипт</button>
                   </div>
                   <div style="display:flex; flex-wrap:wrap; gap:6px;">
-                    <button type="button" class="soft-btn" style="padding:6px 11px; font-size:12.5px;" onclick="loadChapterBookPanel()">Обновить</button>
+                    <button type="button" class="soft-btn" style="padding:6px 11px; font-size:12.5px;" onclick="loadChapterBookPanel(false, true)">Обновить</button>
                     <button type="button" class="soft-btn" style="padding:6px 11px; font-size:12.5px;" onclick="saveChapterBookToMetaFolder()" title="Сохранить _chapter_book.md и скрипт в папку .miko/">В папку .miko/</button>
-                    <button type="button" class="soft-btn" style="padding:6px 11px; font-size:12.5px;" onclick="downloadChapterBookFile('md')">Скачать .md</button>
+                    <input type="file" id="chapter-book-upload" accept=".md,.txt" hidden onchange="loadBookFile(this)" />
+                    <button type="button" class="soft-btn" onclick="document.getElementById('chapter-book-upload').click()">Открыть .md / .txt</button>
+                    <button type="button" class="soft-btn" style="padding:6px 11px; font-size:12.5px;" onclick="downloadChapterBookFile('md')">Скачать текст</button>
                     <button type="button" class="soft-btn" style="padding:6px 11px; font-size:12.5px;" onclick="downloadChapterBookFile('json')">Скачать .json</button>
                   </div>
                 </div>
                 <textarea id="chapter-book-textarea" placeholder="Откройте переведённую папку с главой манги..." style="width:100%; min-height:430px; height:52vh; background:#0b0912; color:#e0e7ff; font-family:Consolas, 'Segoe UI', monospace; font-size:13px; border:1px solid rgba(129, 140, 248, 0.32); border-radius:10px; padding:12px; resize:vertical; line-height:1.5; user-select:text;"></textarea>
                 <div style="display:flex; flex-wrap:wrap; gap:10px; justify-content:space-between; align-items:center;">
-                  <button type="button" class="cta-main" id="btn-proofread-chapter-book" style="width:auto; padding:9px 16px; font-size:13px; background:linear-gradient(135deg, #818cf8, #c084fc);" onclick="proofreadEntireChapterBookInOneRequest()">
-                    Вычитать стиль всей главы (1 запрос)
+                  <button type="button" class="cta-main" id="btn-proofread-chapter-book" style="width:auto; padding:9px 16px; font-size:13px; background:linear-gradient(135deg, #818cf8, #c084fc);" onclick="proofreadChapterDraft()">
+                    Предложить правки локально
                   </button>
                   <button type="button" class="btn-save-edit" id="btn-import-chapter-book" style="padding:9px 16px; font-size:13px;" onclick="importEditedChapterBookAndRerender()">
-                    Импортировать и перерисовать (0 токенов)
+                    Проверить изменения и применить
                   </button>
                 </div>
               </div>
@@ -6498,9 +6540,10 @@
                 </div>
                 <div class="diag-action-toolbar">
                   <button type="button" class="cta-main" style="width:auto; padding:8px 15px; font-size:13px;" onclick="copyDiagnosticsReportToClipboard()">
-                    Скопировать отчёт для чата
+                    Скопировать обезличенную диагностику
                   </button>
                   <button type="button" class="soft-btn" style="padding:7px 12px; border-color:rgba(52, 211, 153, 0.45); color:#6ee7b7;" onclick="viewChapterTranslationReport(false)">Отчёт главы</button>
+                  <button type="button" class="soft-btn" onclick="copyDiagnosticsReportToClipboard(true)" title="Включает локальные пути и журнал">Копировать отчёт главы с путями</button>
                   <button type="button" class="soft-btn" style="padding:7px 12px;" onclick="openChapterReportInNotepad()">Открыть в Блокноте</button>
                   <button type="button" class="soft-btn" style="padding:7px 12px;" onclick="loadDiagnosticsPanel()">Обновить</button>
                   <button type="button" class="soft-btn" style="padding:7px 12px;" onclick="openLogsFolderInStudio()">Папка logs/</button>
@@ -6668,7 +6711,7 @@ Style & Localization Guidelines:
     let showRomaji = true;
     let activeBlockId = null;
     let popupBlockId = null;
-    let isLoadingBlocks = false;
+    let loadingBlocks = null;
     let isSavingEdits = false;
 
     function loadLocalUiSettings() {
@@ -8032,7 +8075,11 @@ Style & Localization Guidelines:
       bodyEl.addEventListener("input", onChangeOrInput);
     })();
 
+    let diagnosticsSeq = 0;
+    let chapterReport = null;
     async function loadDiagnosticsPanel() {
+      const seq = ++diagnosticsSeq;
+      chapterReport = null;
       try {
         const [diagRes, repRes, healthRes, jobRes] = await Promise.all([
           fetch("/diagnostics"),
@@ -8045,6 +8092,7 @@ Style & Localization Guidelines:
         const h = await healthRes.json().catch(() => ({}));
         const job = await jobRes.json().catch(() => ({}));
 
+        if (seq !== diagnosticsSeq) return;
         const uptimeSec = Math.round((Number(d.uptime_ms) || 0) / 1000);
         const startupMs = Number(d.startup_ms) || 0;
         const sq = d.sqlite || {};
@@ -8066,7 +8114,7 @@ Style & Localization Guidelines:
             `<div style="background:#110e1c; padding:10px 12px; border-radius:10px; border:1px solid rgba(255,255,255,0.08);">` +
               `<b style="color:var(--mint);">🎮 GPU и ONNX-движки:</b><br>` +
               `Ускорение: <b>${escapeHtml(gpuName)}</b> (CUDA EP: <b>${d.cuda_ep_compiled ? "Да" : "CPU"}</b>)<br>` +
-              `Нейросети ONNX: <b>${onnxCnt} / 6 готовы</b> · Клинер: <b>Harmonic + Seg</b>` +
+              `Нейросети ONNX: <b>${onnxCnt} / 6 готовы</b><br>${escapeHtml(deviceQueueText(d.device))}` +
             `</div>` +
             `<div style="background:#110e1c; padding:10px 12px; border-radius:10px; border:1px solid rgba(255,255,255,0.08);">` +
               `<b style="color:var(--indigo);">☁️ Активный переводчик и промпт:</b><br>` +
@@ -8106,30 +8154,27 @@ Style & Localization Guidelines:
           repTa.scrollTop = repTa.scrollHeight;
         }
       } catch (e) {
+        if (seq !== diagnosticsSeq) return;
         const repTa = document.getElementById("diag-report-textarea");
         if (repTa) repTa.value = "Ошибка загрузки диагностики: " + e.message;
       }
     }
 
-    async function copyDiagnosticsReportToClipboard() {
-      await loadDiagnosticsPanel();
-      const repTa = document.getElementById("diag-report-textarea");
-      const text = repTa ? repTa.value : "";
-      if (!text) return;
+    async function copyDiagnosticsReportToClipboard(chapter = false) {
       try {
-        await navigator.clipboard.writeText(text);
-      } catch (e) {
-        if (repTa) {
-          repTa.select();
-          document.execCommand("copy");
+        let text;
+        if (chapter) {
+          if (!chapterReport || chapterReport.folder !== currentFolder || chapterReport.lang !== targetLang)
+            return sayMiko("Сначала откройте отчёт этой главы.");
+          text = chapterReport.text;
+        } else {
+          const res = await fetch("/diagnostics/report");
+          if (res.ok) text = (await res.json()).anonymous_text;
         }
-      }
-      const badge = document.getElementById("diag-copy-badge");
-      if (badge) {
-        badge.style.display = "inline";
-        setTimeout(() => { badge.style.display = "none"; }, 4500);
-      }
-      sayMiko("📋 Диагностический отчет скопирован в буфер обмена! Просто вставь его в наш чат (Ctrl+V), и мы сразу увидим всю картину~ 🩺🌸");
+        if (!text?.trim()) return sayMiko("Отчёт пуст. Буфер обмена сохранён.");
+        await navigator.clipboard.writeText(text);
+        sayMiko(chapter ? "Скопирован отчёт главы с локальными путями и журналом." : "Скопирована обезличенная диагностика.");
+      } catch (e) { sayMiko("Не удалось скопировать отчёт. " + e.message); }
     }
 
     async function openLogsFolderInStudio() {
@@ -8143,53 +8188,85 @@ Style & Localization Guidelines:
       sayMiko("Диагностические счетчики и буфер логов очищены! 🧹✨");
     }
 
-    async function loadChapterBookPanel() {
-      const folderParam = currentFolder || (selectedPage && selectedPage.source_path ? selectedPage.source_path.replace(/[\\/][^\\/]+$/, "") : "");
-      const ta = document.getElementById("chapter-book-textarea");
-      const badge = document.getElementById("chapter-book-status-badge");
-      if (!folderParam) {
-        if (ta) ta.value = "Сначала выберите папку с главой манги слева (или переведите папку), чтобы открыть Книгу главы (_chapter_book.md).";
-        return;
-      }
-      if (badge) badge.textContent = "⏳ Загрузка книги...";
+    let bookSeq = 0;
+    const bookArea = () => document.getElementById("chapter-book-textarea");
+    const bookBadge = text => { document.getElementById("chapter-book-status-badge").textContent = text; };
+    function bookChanged() {
+      return currentChapterBookData.reviewed || bookArea().value !== (currentChapterBookData.baseline || "");
+    }
+    function showBook(data, mode, reviewed = false) {
+      const text = mode === "bilingual" ? data.bilingual_txt : data.book_md;
+      currentChapterBookData = { ...data, view_mode: mode, baseline: text, reviewed, folder: currentFolder, lang: targetLang };
+      bookArea().value = text;
+      document.getElementById("btn-book-view-md").classList.toggle("active", mode === "md");
+      document.getElementById("btn-book-view-bilingual").classList.toggle("active", mode === "bilingual");
+      bookBadge("Страниц " + data.bilingual_json.total_pages + " · Реплик " + data.bilingual_json.total_blocks);
+    }
+    async function bookRequest(endpoint, body, save = false) {
+      const folder = currentFolder, lang = targetLang, seq = ++bookSeq;
+      const text = bookArea().value, mode = currentChapterBookData.view_mode;
+      const active = () => seq === bookSeq && folder === currentFolder && lang === targetLang &&
+        text === bookArea().value && mode === currentChapterBookData.view_mode;
+      if (!folder) return bookBadge("Сначала откройте главу");
+      if (!(await flushPendingPageSaveBeforeLeave()) || !active()) return;
+      const edit = clientEditRevision;
+      const context = { folder_path: folder, target_lang: lang };
       try {
-        const q = new URLSearchParams({ folder_path: folderParam, target_lang: targetLang });
-        const res = await fetch("/chapter_book?" + q.toString());
+        bookBadge(endpoint === "proofread" ? "Идёт локальная вычитка…" : "Загрузка…");
+        const res = body ? await fetch("/chapter_book/" + endpoint, {
+          method:"POST", headers:{"Content-Type":"application/json"},
+          body: JSON.stringify({ ...context, book_text:text, ...body })
+        }) : await fetch("/chapter_book?" + new URLSearchParams({ ...context, save_files:save }));
         const data = await res.json();
-        if (!res.ok) {
-          if (ta) ta.value = data.detail || "Ошибка загрузки книги главы.";
-          if (badge) badge.textContent = "⚠️ Ошибка";
+        if (!active() || edit !== clientEditRevision) {
+          if (seq === bookSeq) bookBadge("Редактор изменился. Перед продолжением обновите книгу.");
           return;
         }
-        currentChapterBookData.book_md = data.book_md || "";
-        currentChapterBookData.bilingual_txt = data.bilingual_txt || "";
-        currentChapterBookData.bilingual_json = data.bilingual_json || null;
-        if (ta) {
-          ta.value = currentChapterBookData.view_mode === "bilingual"
-            ? currentChapterBookData.bilingual_txt
-            : currentChapterBookData.book_md;
-        }
-        const totalBlocks = data.bilingual_json?.total_blocks || 0;
-        const totalPages = data.bilingual_json?.total_pages || 0;
-        if (badge) badge.textContent = `✅ Страниц: ${totalPages} · Реплик: ${totalBlocks}`;
-      } catch (e) {
-        if (ta) ta.value = "Не удалось загрузить книгу главы: " + e.message;
-      }
+        if (!res.ok || data.status === "error") throw Error(data.detail || "Не удалось выполнить операцию");
+        return data;
+      } catch (e) { if (active()) bookBadge(e.message); }
     }
-
+    async function loadChapterBookPanel(save = false, explicit = false) {
+      if (bookChanged()) {
+        if (save) return bookBadge("Импортируйте изменения или скачайте черновик.");
+        if (!explicit || !confirm("Заменить несохранённый текст данными главы?"))
+          return bookBadge("Сохранён черновик в редакторе. Для загрузки главы нажмите «Обновить».");
+      }
+      const data = await bookRequest("", null, save);
+      if (!data) return;
+      showBook(data, currentChapterBookData.view_mode);
+      if (save) sayMiko([data.book_md_path, data.bilingual_txt_path, data.bilingual_json_path].join("\n"));
+    }
     function switchChapterBookViewMode(mode) {
-      currentChapterBookData.view_mode = mode === "bilingual" ? "bilingual" : "md";
-      document.getElementById("btn-book-view-md")?.classList.toggle("active", currentChapterBookData.view_mode === "md");
-      document.getElementById("btn-book-view-bilingual")?.classList.toggle("active", currentChapterBookData.view_mode === "bilingual");
-      const ta = document.getElementById("chapter-book-textarea");
-      if (ta && (currentChapterBookData.book_md || currentChapterBookData.bilingual_txt)) {
-        ta.value = currentChapterBookData.view_mode === "bilingual"
-          ? currentChapterBookData.bilingual_txt
-          : currentChapterBookData.book_md;
-      }
+      const b = currentChapterBookData;
+      if (!b.bilingual_json || mode === b.view_mode) return;
+      if (bookArea().value !== b.baseline) return bookBadge("Сначала импортируйте текст или скачайте черновик.");
+      if (b.folder !== currentFolder || b.lang !== targetLang) return bookBadge("Обновите книгу этой главы.");
+      showBook(b, mode, b.reviewed);
     }
 
+    async function loadBookFile(input) {
+      const file = input.files[0], b = currentChapterBookData;
+      input.value = "";
+      if (!file || !checkBookChapter()) return;
+      if (file.size > 16 * 1024 * 1024) return bookBadge("Файл больше 16 МиБ.");
+      const previous = bookArea().value;
+      if (bookChanged() && !confirm("Заменить черновик текстом из файла?")) return;
+      try {
+        const text = (await file.text()).replace(/\r\n?/g, "\n");
+        if (b !== currentChapterBookData || previous !== bookArea().value || !checkBookChapter()) return;
+        if (text.split("\n", 1)[0] !== b.bilingual_json.version)
+          return bookBadge("Файл относится к другой главе, языку или версии.");
+        ++bookSeq;
+        showBook(b, /\.txt$/i.test(file.name) ? "bilingual" : "md");
+        bookArea().value = text;
+        bookBadge("Открыт черновик из файла. Проверьте изменения.");
+      } catch (e) { bookBadge(e.message); }
+    }
     function downloadChapterBookFile(fmt) {
+      if (!bookArea().value.trim()) return bookBadge("Книга пуста.");
+      if (fmt === "json" && bookArea().value !== currentChapterBookData.baseline)
+        return bookBadge("Для черновика выберите «Скачать текст». JSON обновится после импорта.");
       let content = "";
       let filename = "_chapter_book.md";
       if (fmt === "json") {
@@ -8211,185 +8288,83 @@ Style & Localization Guidelines:
       setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
     }
 
-    async function saveChapterBookToMetaFolder() {
-      const folderParam = currentFolder || (selectedPage && selectedPage.source_path ? selectedPage.source_path.replace(/[\\/][^\\/]+$/, "") : "");
-      const badge = document.getElementById("chapter-book-status-badge");
-      if (!folderParam) {
-        sayMiko("Сначала выбери папку с главой манги слева~ 🌸");
-        return;
-      }
-      if (badge) badge.textContent = "⏳ Сохранение в .miko/...";
-      try {
-        const q = new URLSearchParams({
-          folder_path: folderParam,
-          target_lang: targetLang,
-          save_files: "true"
-        });
-        const res = await fetch("/chapter_book?" + q.toString());
-        const data = await res.json();
-        if (!res.ok) {
-          if (badge) badge.textContent = "⚠️ Ошибка";
-          sayMiko(`Не удалось сохранить Книгу главы: ${data.detail || "ошибка"}`);
-          return;
-        }
-        if (badge) badge.textContent = "✅ Сохранено в .miko/";
-        sayMiko(`Файлы Книги главы сохранены в «${data.book_md_path || ".miko/_chapter_book.md"}» 📁✨`);
-      } catch (e) {
-        if (badge) badge.textContent = "⚠️ Ошибка";
-        sayMiko("Ошибка сохранения Книги главы: " + e.message);
-      }
-    }
+    function saveChapterBookToMetaFolder() { return loadChapterBookPanel(true); }
 
+    function checkBookChapter() {
+      const b = currentChapterBookData;
+      if (b.folder === currentFolder && b.lang === targetLang && bookArea().value.trim()) return true;
+      bookBadge("Скачайте черновик и обновите книгу для текущей папки и языка.");
+      return false;
+    }
+    function failedPageSummary(data) {
+      return (data.failed_pages || []).map(f => f.page + " — " + f.detail).join("\n");
+    }
+    function confirmBookPreview(preview) {
+      const panel = document.createElement("dialog");
+      panel.style.cssText = "width:min(760px,90vw);background:#151126;color:#ebe6ff;border:1px solid #67558b;border-radius:16px;padding:22px";
+      panel.innerHTML = '<h3>Проверка правок</h3><div style="max-height:58vh;overflow:auto;margin:16px 0;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text"></div>' +
+        '<form method="dialog" style="display:flex;gap:12px;justify-content:flex-end"><button class="soft-btn" value="cancel" autofocus>Вернуться</button>' +
+        '<button class="cta-main" value="apply">Применить и перерисовать</button></form>';
+      panel.querySelector("h3").textContent += " · Реплик " + preview.matches_count + " · Страниц " + preview.affected_pages_count;
+      const list = panel.querySelector("div");
+      for (const m of preview.matches) {
+        const row = document.createElement("p");
+        row.style.cssText = "border-bottom:1px solid #423758;padding:10px 0";
+        row.textContent = m.page_rel_path + "   #" + m.block_id + "\n";
+        for (const [text,color] of [[m.before_text,"#fda4af"],[m.after_text,"#6ee7b7"]]) {
+          const line = document.createElement("span");
+          line.style.color = color;
+          line.textContent = (text || "∅") + "\n";
+          row.append(line);
+        }
+        list.append(row);
+      }
+      document.body.append(panel);
+      return new Promise(resolve => {
+        panel.onclose = () => { panel.remove(); resolve(panel.returnValue === "apply"); };
+        panel.showModal();
+      });
+    }
     async function importEditedChapterBookAndRerender() {
-      const folderParam = currentFolder || (selectedPage && selectedPage.source_path ? selectedPage.source_path.replace(/[\\/][^\\/]+$/, "") : "");
-      if (!folderParam) {
-        sayMiko("Сначала выбери папку с главой манги слева~ 🌸");
-        return;
-      }
-      const ta = document.getElementById("chapter-book-textarea");
-      const bookText = (ta?.value || "").trim();
-      if (!bookText) {
-        sayMiko("Поле текста книги пустое!");
-        return;
-      }
-      const btn = document.getElementById("btn-import-chapter-book");
-      const badge = document.getElementById("chapter-book-status-badge");
-      if (btn) {
-        btn.disabled = true;
-        btn.textContent = "⏳ Обновляю бабблы и перерисовываю...";
-      }
-      if (badge) badge.textContent = "⏳ Импорт и рендер...";
-      try {
-        const res = await fetch("/chapter_book/import", {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({
-            folder_path: folderParam,
-            target_lang: targetLang,
-            book_text: bookText,
-            uppercase: document.getElementById("chk-uppercase").checked,
-            min_font_size: parseInt(document.getElementById("inp-min-font").value, 10) || 12,
-            max_font_size: parseInt(document.getElementById("inp-max-font").value, 10) || 32,
-            overflow_mode: overflowMode
-          })
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          sayMiko(`Ошибка импорта книги: ${data.detail || "неизвестная ошибка"}`);
-          if (badge) badge.textContent = "⚠️ Ошибка импорта";
-          return;
-        }
-        currentChapterBookData.book_md = data.book_md || currentChapterBookData.book_md;
-        currentChapterBookData.bilingual_txt = data.bilingual_txt || currentChapterBookData.bilingual_txt;
-        currentChapterBookData.bilingual_json = data.bilingual_json || currentChapterBookData.bilingual_json;
-        if (badge) {
-          badge.textContent = `✅ Обновлено бабблов: ${data.updated_blocks_count} · Перерисовано стр.: ${data.rerendered_pages_count} (${data.processing_time_sec}с)`;
-        }
-        sayMiko(`Книга импортирована за ${data.processing_time_sec}с! Обновлено реплик: ${data.updated_blocks_count}, перерисовано страниц из кэша: ${data.rerendered_pages_count} (0 токенов ИИ!) 📖✨`);
-        await inspectCurrentFolder({ preserveCurrentSelection: false });
-      } catch (e) {
-        sayMiko("Ошибка при импорте книги: " + e.message);
-      } finally {
-        if (btn) {
-          btn.disabled = false;
-          btn.textContent = "📥 Импортировать правки текста и мгновенно перерисовать страницы (0 токенов)";
-        }
-      }
+      if (!checkBookChapter()) return;
+      const body = { reviewed:currentChapterBookData.reviewed, dry_run:true };
+      const preview = await bookRequest("import", body);
+      if (!preview) return;
+      if (!preview.matches_count) return bookBadge("Нет изменений");
+      const seq = bookSeq, text = bookArea().value;
+      bookBadge("На проверке реплик " + preview.matches_count);
+      if (!(await confirmBookPreview(preview)) || seq !== bookSeq || text !== bookArea().value || !checkBookChapter()) return;
+      const data = await bookRequest("import", { ...body, dry_run:false, preview_id:preview.preview_id });
+      if (!data) return;
+      if (data.book) showBook(data.book, currentChapterBookData.view_mode);
+      const msg = "Изменено реплик " + data.updated_blocks_count + " · Страниц " + data.rerendered_pages_count;
+      bookBadge(msg + (data.book ? "" : " · Требуется обновление"));
+      if (data.failed_pages?.length) alert(msg + "\nОшибки записи\n" + failedPageSummary(data));
+      await inspectCurrentFolder({ preserveCurrentSelection:true });
     }
-
-    async function proofreadEntireChapterBookInOneRequest() {
-      const folderParam = currentFolder || (selectedPage && selectedPage.source_path ? selectedPage.source_path.replace(/[\\/][^\\/]+$/, "") : "");
-      if (!folderParam) {
-        sayMiko("Сначала выбери переведенную папку с главой манги слева~ 🌸");
-        return;
-      }
-      const btn = document.getElementById("btn-proofread-chapter-book");
-      const badge = document.getElementById("chapter-book-status-badge");
-      if (btn) {
-        btn.disabled = true;
-        btn.textContent = "⏳ ИИ вычитывает стиль всей главы за 1 запрос...";
-      }
-      if (badge) badge.textContent = "⏳ Литературная вычитка ИИ (1 запрос)...";
-      sayMiko("Отправляю весь сценарий главы одним запросом на литературную вычитку стиля, местоимений и имен... ✨📖");
-      try {
-        const res = await fetch("/chapter_book/proofread", {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({
-            folder_path: folderParam,
-            target_lang: targetLang,
-            ollama_model: document.getElementById("sel-model").value,
-            uppercase: document.getElementById("chk-uppercase").checked,
-            min_font_size: parseInt(document.getElementById("inp-min-font").value, 10) || 12,
-            max_font_size: parseInt(document.getElementById("inp-max-font").value, 10) || 32,
-            overflow_mode: overflowMode
-          })
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          sayMiko(`Ошибка литературной вычитки: ${data.detail || "проверьте соединение с ИИ"}`);
-          if (badge) badge.textContent = "⚠️ Ошибка вычитки";
-          return;
-        }
-        currentChapterBookData.book_md = data.book_md || "";
-        currentChapterBookData.bilingual_txt = data.bilingual_txt || "";
-        currentChapterBookData.bilingual_json = data.bilingual_json || null;
-        const ta = document.getElementById("chapter-book-textarea");
-        if (ta) {
-          ta.value = currentChapterBookData.view_mode === "bilingual"
-            ? currentChapterBookData.bilingual_txt
-            : currentChapterBookData.book_md;
-        }
-        if (badge) {
-          badge.textContent = `✨ Вычитано: ${data.updated_blocks_count} реплик · Перерисовано: ${data.rerendered_pages_count} стр. (${data.processing_time_sec}с)`;
-        }
-        sayMiko(`Литературная вычитка всей главы за 1 запрос завершена за ${data.processing_time_sec}с! Улучшено реплик: ${data.updated_blocks_count}, перерисовано страниц: ${data.rerendered_pages_count}~ ✨🌸`);
-        await inspectCurrentFolder({ preserveCurrentSelection: false });
-      } catch (e) {
-        sayMiko("Ошибка вычитки главы: " + e.message);
-      } finally {
-        if (btn) {
-          btn.disabled = false;
-          btn.textContent = "✨ Вычитать стиль всей главы за 1 запрос (ИИ + перерисовка из кэша)";
-        }
-      }
+    async function proofreadChapterDraft() {
+      if (!checkBookChapter()) return;
+      const data = await bookRequest("proofread", { ollama_model:document.getElementById("sel-model").value });
+      if (!data) return;
+      if (data.suggested_count) showBook(data, currentChapterBookData.view_mode, true);
+      bookBadge("Проверено " + data.checked_count + " · Предложено правок " + data.suggested_count + " · Без записи");
     }
-
     async function viewChapterTranslationReport(openModalFirst = false) {
-      if (openModalFirst) {
-        openSettingsOnTab("tab-diag");
-      }
-      const folderParam = currentFolder || (selectedPage && selectedPage.source_path ? selectedPage.source_path.replace(/[\\/][^\\/]+$/, "") : "");
-      if (!folderParam) {
-        sayMiko("Сначала выбери папку с мангой слева, чтобы я сформировала диагностический отчет главы TRANSLATION_REPORT.txt~ 📋🌸");
-        return;
-      }
+      if (openModalFirst) openSettingsOnTab("tab-diag");
+      const folder = currentFolder, lang = targetLang, seq = ++diagnosticsSeq;
+      chapterReport = null;
+      if (!folder) return sayMiko("Сначала откройте главу.");
       try {
-        const q = new URLSearchParams({ folder_path: folderParam, target_lang: targetLang });
-        const res = await fetch("/folder_report?" + q.toString());
+        const res = await fetch("/folder_report?" + new URLSearchParams({folder_path:folder, target_lang:lang}));
         const data = await res.json();
-        if (!res.ok) {
-          sayMiko(`Не удалось загрузить отчет главы: ${data.detail || "ошибка"}`);
-          return;
-        }
-        const repTa = document.getElementById("diag-report-textarea");
-        if (repTa && data.report_text) {
-          repTa.value = data.report_text;
-          repTa.scrollTop = 0;
-        }
-        try {
-          await navigator.clipboard.writeText(data.report_text || "");
-          const badge = document.getElementById("diag-copy-badge");
-          if (badge) {
-            badge.textContent = "✅ Отчет главы (TRANSLATION_REPORT.txt) загружен и скопирован!";
-            badge.style.display = "inline";
-            setTimeout(() => { badge.style.display = "none"; }, 4500);
-          }
-        } catch (e) {}
-        sayMiko(`📑 Подробный отчет главы сохранен в «${data.report_path}» и показан в окне ниже (также скопирован в буфер обмена)! ✨`);
-      } catch (e) {
-        sayMiko(`Ошибка чтения отчета главы: ${e.message}`);
-      }
+        if (seq !== diagnosticsSeq || folder !== currentFolder || lang !== targetLang) return;
+        if (!res.ok || !data.report_text?.trim()) return sayMiko(data.detail || "Отчёт этой главы ещё не сформирован.");
+        const area = document.getElementById("diag-report-textarea");
+        area.value = data.report_text;
+        area.scrollTop = 0;
+        chapterReport = { folder, lang, text: data.report_text };
+        sayMiko("Открыт отчёт " + data.report_path);
+      } catch (e) { if (seq === diagnosticsSeq) sayMiko("Ошибка чтения отчёта. " + e.message); }
     }
 
     async function openChapterReportInNotepad() {
@@ -8645,83 +8620,59 @@ Style & Localization Guidelines:
       sayMiko(`Глоссарий экспортирован в файл miko_glossary_${targetLang}.${ext}! 📤✨`);
     }
 
+    let findSeq = 0, findPreview = null, findResultKey = "";
+    function findParams() {
+      return { folder_path:currentFolder, target_lang:targetLang,
+        find_text:document.getElementById("inp-find-text").value,
+        replace_text:document.getElementById("inp-replace-text").value,
+        search_in:document.getElementById("sel-find-search-in").value || "translated",
+        match_case:document.getElementById("chk-find-match-case").checked };
+    }
     async function runFolderFindReplace(dryRun = true) {
-      const findText = (document.getElementById("inp-find-text").value || "").trim();
-      const replaceText = document.getElementById("inp-replace-text").value || "";
-      const searchIn = document.getElementById("sel-find-search-in").value || "translated";
-      const matchCase = Boolean(document.getElementById("chk-find-match-case").checked);
+      const params = findParams(), key = JSON.stringify(params);
       const badge = document.getElementById("find-replace-badge");
       const listEl = document.getElementById("find-replace-results-list");
       const execBtn = document.getElementById("btn-exec-find-replace");
-
-      if (!currentFolder) {
-        sayMiko("Сначала открой папку с главой манги слева, чтобы искать и заменять текст по всей главе~ 📁🌸");
-        if (listEl) {
-          listEl.innerHTML = `<div style="padding:10px; color:var(--amber); text-align:center;">Сначала выберите папку с главой манги в левой панели.</div>`;
-        }
-        return;
+      if (!params.folder_path || !params.find_text) return sayMiko("Откройте главу и введите текст для поиска.");
+      if (!dryRun && findPreview?.key !== key) {
+        sayMiko("Сначала проверьте список изменений. Для применения снова нажмите «Заменить».");
+        return runFolderFindReplace(true);
       }
-      if (!findText) {
-        sayMiko("Введи слово или имя для поиска в поле «Найти текст»~ 🔎");
-        return;
-      }
-
-      if (!dryRun && execBtn) {
-        execBtn.disabled = true;
-        execBtn.textContent = "⏳ Заменяю и перерисовываю страницы...";
-      }
-      if (badge) {
-        badge.textContent = dryRun ? "🔎 Поиск по главе..." : "⚡ Замена и перерисовка...";
-      }
-
+      if (!dryRun && !confirm((params.replace_text ? "Подтвердить замену" : "Удалить найденный текст") +
+        " в " + findPreview.count + " репликах?")) return;
+      const seq = ++findSeq;
+      const active = () => seq === findSeq && key === JSON.stringify(findParams());
+      if (!(await flushPendingPageSaveBeforeLeave()) || !active()) return;
+      const preview_id = findPreview?.id;
+      findPreview = null;
+      execBtn.disabled = true;
+      badge.textContent = dryRun ? "Поиск…" : "Замена и перерисовка…";
+      listEl.replaceChildren();
       try {
         const res = await fetch("/folder_find_replace", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            folder_path: currentFolder,
-            target_lang: targetLang,
-            find_text: findText,
-            replace_text: replaceText,
-            match_case: matchCase,
-            search_in: searchIn,
-            dry_run: Boolean(dryRun),
-            uppercase: document.getElementById("chk-uppercase").checked,
-            min_font_size: parseInt(document.getElementById("inp-min-font").value, 10) || 12,
-            max_font_size: parseInt(document.getElementById("inp-max-font").value, 10) || 32,
-            overflow_mode: overflowMode,
-            overflow_mode: overflowMode
-          })
+          method:"POST", headers:{"Content-Type":"application/json"},
+          body: JSON.stringify({ ...params, dry_run:dryRun, preview_id })
         });
         const data = await res.json();
-        if (!res.ok) {
-          sayMiko(`Ошибка поиска/замены: ${data.detail || "неизвестная ошибка"}`);
-          return;
-        }
-
-        const matches = data.matches || [];
-        if (badge) {
-          badge.textContent = dryRun
-            ? `Найдено: ${data.matches_count} совп. на ${data.affected_pages_count} стр. (${data.processing_time_sec}с)`
-            : `✅ Заменено: ${data.matches_count} реплик, перерисовано: ${data.rerendered_pages_count} стр. (${data.processing_time_sec}с)`;
-        }
-
-        if (matches.length === 0) {
-          listEl.innerHTML = `<div style="padding:12px; color:var(--text-muted); text-align:center;">Совпадений по запросу «<b>${escapeHtml(findText)}</b>» в переведенных страницах главы не найдено.</div>`;
-          sayMiko(`По запросу «${findText}» совпадений в главе не найдено~ 🔎`);
-          return;
-        }
-
+        if (!active()) return;
+        if (!res.ok) throw Error([data.detail, failedPageSummary(data)].filter(Boolean).join("\n"));
+        const matches = data.matches;
+        findResultKey = key;
+        if (dryRun && matches.length) findPreview = { key, id:data.preview_id, count:matches.length };
+        badge.textContent = dryRun
+          ? "Изменится реплик " + matches.length + " · Страниц " + data.affected_pages_count
+          : "Заменено " + data.updated_blocks_count + " · Страниц " + data.rerendered_pages_count + " · Ошибок " + data.failed_pages.length;
+        if (!matches.length) { listEl.textContent = "Нет изменений"; return; }
         listEl.innerHTML = matches.map(m => {
           const eRel = escapeHtml(m.page_rel_path || "");
           const eOrig = escapeHtml(m.original_text || "—");
           const eBefore = escapeHtml(m.before_text || "");
-          const eAfter = escapeHtml(m.after_text || "");
-          const diffHtml = (m.before_text !== m.after_text && replaceText !== "")
+          const eAfter = escapeHtml(m.after_text || "∅");
+          const diffHtml = (m.before_text !== m.after_text)
             ? `<span style="color:var(--rose); text-decoration:line-through;">${eBefore}</span> ➔ <b style="color:var(--mint);">${eAfter}</b>`
             : `<b style="color:var(--text-primary);">${eBefore}</b>`;
           return (
-            `<div class="find-result-row" onclick="jumpToFindMatch('${escapeJsAttr(m.page_rel_path || "")}', ${Number(m.block_id) || 1})" title="Кликните, чтобы открыть страницу ${eRel} и перейти к кружку #${Number(m.block_id) || 0}">` +
+            `<div class="find-result-row" onclick="jumpToFindMatch(${seq}, '${escapeJsAttr(m.page_rel_path || "")}', ${Number(m.block_id) || 0})" title="Кликните, чтобы открыть страницу ${eRel} и перейти к кружку #${Number(m.block_id) || 0}">` +
               `<div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">` +
                 `<span style="font-weight:700; color:var(--sakura);">📄 Стр. #${escapeHtml(m.page_index ?? "?")} (${eRel}) · Кружок #${Number(m.block_id) || 0}</span>` +
                 `<span style="font-size:11px; color:var(--indigo);">🇯🇵 ${eOrig}</span>` +
@@ -8732,32 +8683,27 @@ Style & Localization Guidelines:
         }).join("");
 
         if (!dryRun) {
-          await inspectCurrentFolder();
-          sayMiko(
-            `⚡ Глобальная автозамена завершена за ${data.processing_time_sec}с (0 токенов ИИ)! Обновлено реплик: ${data.matches_count}, перерисовано страниц: ${data.rerendered_pages_count}~ 🌸✨`
-          );
-        } else {
-          sayMiko(
-            `🔎 Найдено совпадений: ${data.matches_count} на ${data.affected_pages_count} стр.! Кликни по любой строке для перехода к кружку или нажми «⚡ Заменить везде»~`
-          );
+          if (data.failed_pages.length) alert(failedPageSummary(data));
+          await inspectCurrentFolder({ preserveCurrentSelection:true });
         }
       } catch (e) {
-        sayMiko(`Ошибка при поиске и замене: ${e.message}`);
+        if (active()) badge.textContent = e.message;
       } finally {
-        if (execBtn) {
+        if (seq === findSeq) {
           execBtn.disabled = false;
-          execBtn.textContent = "⚡ Заменить везде и перерисовать затронутые страницы";
+          if (!active()) badge.textContent = "Повторите поиск с текущими параметрами";
         }
       }
     }
-
-    function jumpToFindMatch(relPath, blockId) {
+    async function jumpToFindMatch(seq, relPath, blockId) {
+      if (seq !== findSeq || findResultKey !== JSON.stringify(findParams())) return;
       toggleSettingsModal(false);
       if (!folderPages || folderPages.length === 0) return;
       const targetPage = folderPages.find(p => p.rel_path === relPath);
       if (!targetPage) return;
-      selectPage(targetPage);
+      await selectPage(targetPage);
       setTimeout(() => {
+        if (selectedPage !== targetPage) return;
         highlightBlock(blockId, true, true);
         if (uiSettings.inline_bubble_popup) {
           const pinEl = document.querySelector(`.bbox-pin[data-block-id="${blockId}"]`);
@@ -8778,9 +8724,47 @@ Style & Localization Guidelines:
       if (inp) inp.type = inp.type === "password" ? "text" : "password";
     }
 
-    function updateApiKeyStatusUi(hasKey, maskedKey) {
-      window._serverHasApiKey = Boolean(hasKey);
+    function providerOrigin(raw) {
+      try {
+        const u = new URL(raw);
+        if (!["http:", "https:"].includes(u.protocol) || u.username || u.password || u.search || u.hash) return "";
+        return u.origin;
+      } catch { return ""; }
+    }
+
+    function bindKeyDraft(field) {
+      field.dataset.provider = providerOrigin(document.getElementById("inp-unsloth-url").value);
+    }
+
+    function syncProviderDraft() {
+      const origin = providerOrigin(document.getElementById("inp-unsloth-url").value);
+      const changed = window._savedProviderOrigin && window._savedProviderOrigin !== origin;
+      for (const id of ["inp-api-key", "rs-quick-api-key"]) {
+        const field = document.getElementById(id);
+        if (field?.value && (!origin || field.dataset.provider !== origin)) field.value = "";
+      }
+      const quickLabel = document.getElementById("quick-key-provider");
+      if (quickLabel) quickLabel.textContent = origin ? "Ключ для " + origin : "Сначала укажите адрес API в настройках";
+      window._serverHasApiKey = Boolean(window._savedProviderHasKey && !changed && origin);
+      const status = document.getElementById("api-key-saved-status");
+      renderApiKeyStatus();
+      if (status && (!origin || (changed && window._savedProviderHasKey))) {
+        status.style.color = "var(--amber)";
+        status.textContent = !origin
+          ? "Укажите адрес API с http:// или https:// без логина, пароля и параметров."
+          : "Выбран другой сервер. При сохранении или проверке API прежний ключ удалится. Введите ключ для " + origin + ".";
+      }
+      return origin;
+    }
+
+    function updateApiKeyStatusUi(hasKey, maskedKey, savedUrl) {
+      window._savedProviderOrigin = providerOrigin(savedUrl);
+      window._savedProviderHasKey = Boolean(hasKey);
       window._serverMaskedApiKey = maskedKey || "";
+      syncProviderDraft();
+    }
+
+    function renderApiKeyStatus() {
       const apiKeyInp = document.getElementById("inp-api-key");
       const statusEl = document.getElementById("api-key-saved-status");
       const clearBtn = document.getElementById("btn-clear-api-key");
@@ -8915,7 +8899,7 @@ Style & Localization Guidelines:
         }
         const apiInp = document.getElementById("inp-api-key");
         if (apiInp) apiInp.value = "";
-        updateApiKeyStatusUi(Boolean(data.has_unsloth_key), data.masked_api_key || "");
+        updateApiKeyStatusUi(Boolean(data.has_unsloth_key), data.masked_api_key || "", data.unsloth_url);
         if (banner) {
           banner.dataset.bannerState = "cleared";
           banner.style.color = "var(--amber)";
@@ -9429,6 +9413,7 @@ Style & Localization Guidelines:
       const cleanUrl = String(baseUrl || "").trim().replace(/\/+$/, "");
       if (urlInp && cleanUrl) {
         urlInp.value = cleanUrl;
+        syncProviderDraft();
       }
       const fullId = `unsloth::${modelName}`;
       const custInp = document.getElementById("inp-custom-model");
@@ -10120,6 +10105,38 @@ Style & Localization Guidelines:
       }
     }
 
+    let ocrInventory = null;
+    function syncOcrChoice(changed = false) {
+      const source = document.getElementById("sel-source-lang");
+      const order = document.getElementById("sel-reading-direction");
+      const rtl = order.value === "auto" ? !["ko","zh"].includes(source.value) : order.value === "rtl";
+      const cap = ocrInventory;
+      const info = document.getElementById("ocr-choice");
+      const tip = source.value === "ko" ? "Нет корейского OCR. Японская модель может пропустить или исказить хангыль." :
+        source.value === "zh" ? "Китайский OCR экспериментальный. Японская модель знает только часть иероглифов." :
+        "Для распознавания используется японский NAR.";
+      const warning = cap && !cap.japanese ? "Проверьте файлы модели и словарь OCR. " : "";
+      info.textContent = (warning ? "⚠ " : "") + "OCR " + (rtl ? "←" : "→");
+      info.title = source.title = warning + tip + " Порядок реплик и возможности OCR";
+      document.getElementById("ocr-advice").textContent = warning + tip;
+      if (cap) {
+        document.getElementById("ocr-inventory").textContent = cap.recognizer + " · " +
+          (cap.vocabulary === "invalid" ? "Ошибка словаря" : "Словарь " + cap.vocabulary + " · " + cap.tokens + " элементов");
+        document.getElementById("ocr-ja").textContent = cap.japanese ? "Кана " + cap.kana + " · Иероглифы " + cap.han : "Модель или словарь недоступны";
+        document.getElementById("ocr-ko").textContent = cap.hangul ? "Нет проверенного OCR" : "В словаре нет хангыля";
+      }
+      if (changed) {
+        try { localStorage.setItem("miko_ocr_preferences",JSON.stringify([source.value,order.value])); } catch (_) {}
+        sayMiko(warning + tip + (rtl ? " Чтение справа налево." : " Чтение слева направо."));
+      }
+    }
+    try {
+      const [lang,order] = JSON.parse(localStorage.getItem("miko_ocr_preferences") || "[]");
+      if (["auto","ja","ko","zh"].includes(lang)) document.getElementById("sel-source-lang").value = lang;
+      if (["auto","rtl","ltr"].includes(order)) document.getElementById("sel-reading-direction").value = order;
+    } catch (_) {}
+    syncOcrChoice();
+
     async function loadHealth(force = false, options = {}) {
       try {
         const opts = (options && typeof options === "object") ? options : {};
@@ -10133,6 +10150,8 @@ Style & Localization Guidelines:
         );
         const res = await fetch("/health");
         const data = await res.json();
+        ocrInventory = data.ocr_capabilities || null;
+        syncOcrChoice();
         const act = (data.active_model || "auto").replace(/^.*?::/, "");
         activeModelLabel = act;
         document.getElementById("gpu-badge").textContent = data.gpu?.device_name || "CPU";
@@ -10154,7 +10173,7 @@ Style & Localization Guidelines:
           if (urlInpEl && data.unsloth_url && document.activeElement?.id !== "inp-unsloth-url") {
             urlInpEl.value = data.unsloth_url;
           }
-          updateApiKeyStatusUi(Boolean(data.has_unsloth_key), data.masked_api_key || "");
+          updateApiKeyStatusUi(Boolean(data.has_unsloth_key), data.masked_api_key || "", data.unsloth_url);
           updateHfTokenStatusUi(Boolean(data.has_hf_token), data.masked_hf_token || "");
           if (typeof data.local_num_ctx === "number" && data.local_num_ctx >= 1024) {
             const ctxSel = document.getElementById("sel-local-num-ctx");
@@ -10390,7 +10409,8 @@ Style & Localization Guidelines:
         }
         let models = data.models || [];
         if (force) {
-          const mRes = await fetch("/models?refresh=true");
+          const offline = data.translation_profile === "local_only" || /^(ollama|llamacpp)::/.test(data.selected_model || "");
+          const mRes = await fetch(offline ? "/models" : "/models?refresh=true");
           const mData = await mRes.json();
           models = mData.models || models;
         }
@@ -10892,11 +10912,12 @@ Style & Localization Guidelines:
         });
         const data = await res.json();
         if (!res.ok) {
+          await loadModelStorageAndStacks(false);
           throw new Error(data.detail || "Ошибка удаления модели");
         }
         await loadHealth(true);
         await loadModelStorageAndStacks(false);
-        sayMiko(`Готово! Модель «${displayTitle}» успешно удалена, память освобождена~ 🧹✨`);
+        sayMiko(data.files?.length ? `Удалены файлы: ${data.files.map(f => f.name).join(", ")}` : `Модель «${displayTitle}» удалена`);
       } catch (e) {
         sayMiko(`Не удалось удалить модель: ${e.message}`);
       }
@@ -10915,11 +10936,7 @@ Style & Localization Guidelines:
         updateSummaryChip();
         return;
       }
-      const uUrl = document.getElementById("inp-unsloth-url").value.trim();
-      const apiKey = document.getElementById("inp-api-key").value.trim();
       const payload = { selected_model: mod };
-      if (uUrl) payload.unsloth_url = uUrl;
-      if (apiKey) payload.unsloth_api_key = apiKey;
       await fetch("/settings", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
@@ -10929,6 +10946,7 @@ Style & Localization Guidelines:
     }
 
     async function testAndRefreshApi() {
+      if (!syncProviderDraft()) return;
       let customMod = document.getElementById("inp-custom-model").value.trim();
       const uUrl = document.getElementById("inp-unsloth-url").value.trim();
       const apiKey = document.getElementById("inp-api-key").value.trim();
@@ -10976,7 +10994,7 @@ Style & Localization Guidelines:
         document.getElementById("inp-unsloth-url").value = postData.unsloth_url;
       }
       if (apiKey) document.getElementById("inp-api-key").value = "";
-      updateApiKeyStatusUi(Boolean(postData.has_unsloth_key), postData.masked_api_key || "");
+      updateApiKeyStatusUi(Boolean(postData.has_unsloth_key), postData.masked_api_key || "", postData.unsloth_url);
 
       const mRes = await fetch("/models?refresh=true");
       const data = await mRes.json().catch(() => ({}));
@@ -11045,6 +11063,10 @@ Style & Localization Guidelines:
         }
         let customMod = document.getElementById("inp-custom-model").value.trim();
         const uUrl = document.getElementById("inp-unsloth-url").value.trim();
+        if (!syncProviderDraft() && uUrl) {
+          sayMiko("Проверьте адрес API в настройках.");
+          return;
+        }
         const apiKey = document.getElementById("inp-api-key").value.trim();
 
         if (customMod && !customMod.includes("::")) {
@@ -11087,7 +11109,7 @@ Style & Localization Guidelines:
           llamacpp_n_cpu_moe: llamaMoeVal,
           translation_profile: translationProfile,
           pipeline_mode: pipelineMode,
-          ...(uUrl ? { unsloth_url: uUrl } : {}),
+          unsloth_url: uUrl,
           ...(apiKey ? { unsloth_api_key: apiKey } : {}),
           auto_save_web_pages: autoSaveWeb,
           auto_export_chapter_book: Boolean(document.getElementById("chk-auto-export-chapter-book")?.checked),
@@ -11144,7 +11166,7 @@ Style & Localization Guidelines:
         if (savedData.unsloth_url) {
           document.getElementById("inp-unsloth-url").value = savedData.unsloth_url;
         }
-        updateApiKeyStatusUi(Boolean(savedData.has_unsloth_key), savedData.masked_api_key || "");
+        updateApiKeyStatusUi(Boolean(savedData.has_unsloth_key), savedData.masked_api_key || "", savedData.unsloth_url);
         setSettingsDirty(false);
         const okBanner = document.getElementById("api-status-banner");
         if (okBanner) okBanner.dataset.bannerState = "idle";
@@ -11306,7 +11328,7 @@ Style & Localization Guidelines:
         const res = await fetch("/open_folder_path", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ folder_path: raw, target_lang: targetLang })
+          body: JSON.stringify({ folder_path: raw, target_lang: targetLang, summary_only: true })
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data.source_dir) {
@@ -11352,7 +11374,7 @@ Style & Localization Guidelines:
       setPickerInlineHint("📂 Открыто окно Проводника Windows — выберите папку...", { showReset: true });
       sayMiko("📂 Открываю окно выбора папки Windows (проверь окно проводника)... 🌸");
       try {
-        const qs = new URLSearchParams({ target_lang: targetLang });
+        const qs = new URLSearchParams({ target_lang: targetLang, summary_only: "true" });
         if (forceReset) qs.set("reset", "true");
         if (currentFolder) qs.set("initial_dir", currentFolder);
         const res = await fetch("/pick_folder?" + qs.toString(), { method: "POST" });
@@ -11424,7 +11446,7 @@ Style & Localization Guidelines:
       const res = await fetch("/folder_inspect", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ folder_path: currentFolder, target_lang: targetLang })
+        body: JSON.stringify({ folder_path: currentFolder, target_lang: targetLang, summary_only: true })
       });
       const data = await res.json();
       if (seq !== folderInspectSeq || folder !== currentFolder || lang !== targetLang) return;
@@ -11460,7 +11482,7 @@ Style & Localization Guidelines:
 
       filtered.forEach(p => {
         const item = document.createElement("div");
-        const isSel = selectedPage && selectedPage.rel_path === p.rel_path;
+        const isSel = samePage(p, selectedPage);
         const isNow = Boolean(isJobRunning && activeJobRelPath && activeJobRelPath === p.rel_path && !p.is_translated);
         item.className = "page-row" + (isSel ? " selected" : "") + (isNow ? " translating-now" : "");
         item.dataset.relPath = p.rel_path;
@@ -11576,7 +11598,7 @@ Style & Localization Guidelines:
         nextBtn.disabled = true;
         return;
       }
-      const idx = folderPages.findIndex(x => x.rel_path === selectedPage.rel_path);
+      const idx = folderPages.findIndex(x => samePage(x, selectedPage));
       const curNum = idx >= 0 ? idx + 1 : (selectedPage.index || 1);
       ind.textContent = `Стр. ${curNum} / ${folderPages.length}`;
       prevBtn.disabled = idx <= 0;
@@ -11585,7 +11607,7 @@ Style & Localization Guidelines:
 
     function stepFolderPage(delta) {
       if (!folderPages || folderPages.length === 0 || !selectedPage) return;
-      const idx = folderPages.findIndex(x => x.rel_path === selectedPage.rel_path);
+      const idx = folderPages.findIndex(x => samePage(x, selectedPage));
       if (idx < 0) return;
       const nextIdx = idx + delta;
       if (nextIdx >= 0 && nextIdx < folderPages.length) {
@@ -11675,7 +11697,7 @@ Style & Localization Guidelines:
         } else {
           renderBlocksEditor();
         }
-        sayMiko("Открыла редактор с подсветкой 🔤 Ромадзи! Теперь видно японское произношение каждой фразы латиницей~ 🌸");
+        sayMiko("Кана показана латиницей. Для непрочитанных знаков нажмите «Чтение кандзи».");
       } else {
         toggleRomajiDisplay();
       }
@@ -11824,8 +11846,38 @@ Style & Localization Guidelines:
       if (btn && page === selectedPage) btn.textContent = "Версии (" + version.history.length + ")";
     }
 
-    function acceptPageResponse(page, edit, data) {
-      if (page !== selectedPage || edit !== clientEditRevision) return false;
+    const latestPageRequest = new WeakMap();
+    const translatingPages = new WeakSet();
+    function capturePageRequest(register = true) {
+      const page = selectedPage;
+      const req = { page, source:page.source_path, dest:page.dest_path, folder:currentFolder,
+        lang:targetLang, rev:page.version?.revision, edit:clientEditRevision, navigation:navigationSeq };
+      if (register) latestPageRequest.set(page, req);
+      return req;
+    }
+    function pageMatches(req) {
+      return selectedPage === req.page && currentFolder === req.folder && targetLang === req.lang &&
+        req.source === req.page.source_path && req.dest === req.page.dest_path;
+    }
+    function pageRequestCurrent(req) {
+      return pageMatches(req) && req.navigation === navigationSeq && req.edit === clientEditRevision &&
+        req.rev === req.page.version?.revision;
+    }
+    function acceptPageResponse(req, data) {
+      const page = req.page;
+      if (latestPageRequest.get(page) !== req || req.rev !== page.version?.revision ||
+          req.source !== page.source_path || req.dest !== page.dest_path ||
+          (data.version && data.version.revision < (req.rev || 0))) return false;
+      if (selectedPage !== page) {
+        if (data.version && Array.isArray(data.blocks)) {
+          rememberVersion(page, data.version);
+          page.blocks = data.blocks;
+          page.has_saved_blocks = true;
+          page.dest_path = data.saved_output_path || page.dest_path;
+        }
+        return false;
+      }
+      if (!pageRequestCurrent(req)) return false;
       rememberVersion(page, data.version);
       if (data.version && !data.version.needs_render) hasPendingUnsavedPageEdits = false;
       return true;
@@ -11867,13 +11919,13 @@ Style & Localization Guidelines:
       link.click();
       setTimeout(() => URL.revokeObjectURL(link.href), 30000);
       if (!currentFolder || !confirm("Проверьте загрузку черновика. Перечитать сохранённую версию страницы с диска?")) return;
-      const page = selectedPage, edit = clientEditRevision;
+      const page = selectedPage, request = capturePageRequest(false);
       try {
         const res = await fetch("/folder_inspect", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({folder_path:currentFolder, target_lang:targetLang})});
         const data = await res.json();
         const fresh = data.pages?.find(p => samePage(p, page));
         if (!res.ok || !fresh) throw new Error(data.detail || "Страница не найдена");
-        if (page !== selectedPage || edit !== clientEditRevision) return;
+        if (!pageRequestCurrent(request)) return;
         hasPendingUnsavedPageEdits = false;
         cancelPageScopedTimers();
         folderPages = data.pages;
@@ -11892,11 +11944,49 @@ Style & Localization Guidelines:
       return await saveEditedPageTranslation({ isAuto: true }) && !hasPendingUnsavedPageEdits;
     }
 
+    let savedPageLoad = null;
+    async function loadSavedPage(p, seq) {
+      if (!p.has_saved_blocks || Array.isArray(p.blocks)) return true;
+      const folder = currentFolder, lang = targetLang, edit = clientEditRevision;
+      const revision = p.version?.revision;
+      savedPageLoad = seq;
+      try {
+        const res = await fetch("/page_blocks", {
+          method:"POST", headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({source_path:p.source_path, source_dir:folder, target_lang:lang, saved_only:true})
+        });
+        const data = await res.json();
+        if (seq !== navigationSeq || lang !== targetLang || folder !== currentFolder ||
+            edit !== clientEditRevision || hasPendingUnsavedPageEdits || revision !== p.version?.revision) return false;
+        const latest = folderPages.find(row => samePage(row,p));
+        if (!res.ok || !Array.isArray(data.blocks) ||
+            !(data.version?.revision >= Math.max(revision || 0, latest?.version?.revision || 0))) {
+          throw new Error(data.detail || "Версия страницы изменилась. Обновите список.");
+        }
+        p.blocks = data.blocks;
+        p.blocks_count = p.blocks.length;
+        p.applied = data.applied;
+        p.ocr = data.ocr;
+        const wasReady = p.is_translated;
+        rememberVersion(p, data.version);
+        p.is_translated = wasReady && p.is_translated && p.dest_exists;
+        return true;
+      } catch (error) {
+        if (seq === navigationSeq && folder === currentFolder && lang === targetLang) sayMiko(error.message);
+        return false;
+      } finally {
+        if (savedPageLoad === seq) savedPageLoad = null;
+      }
+    }
+
     async function selectPage(p) {
       const seq = ++navigationSeq;
       if (selectedPage && (hasPendingUnsavedPageEdits || saveInFlight || idleAutoSaveTimer || textHistoryDebounceTimer || bgPadSettleTimer || angleSettleTimer || dilateLiveTimer || wheelSettleTimer)) {
         if (!(await flushPendingPageSaveBeforeLeave()) || seq !== navigationSeq) return;
         if (samePage(p, selectedPage) && p.version?.revision < selectedPage.version?.revision) return;
+      }
+      if (p.has_saved_blocks && !Array.isArray(p.blocks)) {
+        if (!(await loadSavedPage(p, seq)) || seq !== navigationSeq || hasPendingUnsavedPageEdits) return;
       }
       cancelPageScopedTimers();
       pendingAutoSaveAfterCurrent = false;
@@ -11917,6 +12007,7 @@ Style & Localization Guidelines:
       const editBtn = document.getElementById("btn-edit-page");
       if (subRow) subRow.style.display = "grid";
       subBtn.style.display = "block";
+      subBtn.disabled = translatingPages.has(p);
       editBtn.style.display = "block";
 
       if (p.is_translated) {
@@ -11931,6 +12022,7 @@ Style & Localization Guidelines:
         editBtn.title = `Открыть блоки и Ромадзи страницы #${p.index} (${p.filename || p.rel_path})`;
       }
 
+      document.getElementById("editor-title-lbl").title = translationSummary(p.applied).replace(/^ · /, "");
       document.getElementById("editor-title-lbl").textContent =
         `✏️ Редактор: стр. #${p.index} (${p.rel_path})`;
 
@@ -12007,10 +12099,10 @@ Style & Localization Guidelines:
     }
 
     async function ensurePageBlocksLoaded(forceRescan = false) {
-      if (!selectedPage || isLoadingBlocks) return;
-      if (forceRescan && !(await flushPendingPageSaveBeforeLeave())) return;
-      isLoadingBlocks = true;
-      const requestPage = selectedPage, requestEdit = clientEditRevision;
+      if (!selectedPage || (loadingBlocks && pageRequestCurrent(loadingBlocks))) return;
+      const initial = selectedPage;
+      if (forceRescan && (!(await flushPendingPageSaveBeforeLeave()) || initial !== selectedPage)) return;
+      const pageRequest = loadingBlocks = capturePageRequest();
       const container = document.getElementById("blocks-container");
       if (forceRescan || currentBlocks.length === 0) {
         container.innerHTML = `<div style="padding:14px; color:var(--sakura);">🔍 Читаю текстовые блоки и формирую Ромадзи для «${escapeHtml(selectedPage.rel_path)}»...</div>`;
@@ -12026,6 +12118,7 @@ Style & Localization Guidelines:
             source_dir: currentFolder || null,
             dest_path: selectedPage.dest_path || null,
             lang: document.getElementById("sel-source-lang").value,
+            reading_direction: document.getElementById("sel-reading-direction").value,
             target_lang: targetLang,
             detect_free_text: document.getElementById("chk-free-text").checked,
             text_filter_mode: document.getElementById("sel-text-filter-mode").value,
@@ -12039,10 +12132,11 @@ Style & Localization Guidelines:
         });
         const data = await res.json();
         if (!res.ok) {
+          if (!pageRequestCurrent(pageRequest)) return;
           container.innerHTML = `<div style="padding:10px; color:var(--rose);">Ошибка чтения блоков: ${escapeHtml(data.detail || "неизвестная ошибка")}</div>`;
           return;
         }
-        if (acceptPageResponse(requestPage, requestEdit, data)) {
+        if (acceptPageResponse(pageRequest, data)) {
           selectedPage.has_saved_blocks = true;
           currentBlocks = (data.blocks || []).map(b => ({ ...b }));
           selectedPage.blocks = currentBlocks;
@@ -12054,63 +12148,72 @@ Style & Localization Guidelines:
           renderBboxPinsOnStage();
         }
       } catch (e) {
+        if (!pageRequestCurrent(pageRequest)) return;
         container.innerHTML = `<div style="padding:10px; color:var(--rose);">Не удалось загрузить блоки страницы: ${escapeHtml(e.message)}</div>`;
       } finally {
-        isLoadingBlocks = false;
+        if (loadingBlocks === pageRequest) loadingBlocks = null;
       }
     }
 
-    async function requestAiRomajiForPage() {
+    function unreadRomaji(text) {
+      return /[\p{Script=Han}\p{Script=Katakana}\p{Script=Hiragana}\p{Script=Hangul}々〇]/u.test(text || "");
+    }
+    function romajiCaption(block) {
+      const source = ({kana:"Кана",glossary:"Глоссарий",local:"Локальная модель","glossary+local":"Глоссарий и модель",cache:"Кэш",cloud:"Облачная модель"})[block.romaji_source] || "Ромадзи";
+      return unreadRomaji(block.romaji_text) ? "⚠ Остались знаки · " + source : source;
+    }
+    async function requestAiRomajiForPage(useModel = true) {
       if (!selectedPage) return;
-      if (!currentBlocks || currentBlocks.length === 0) {
+      if (!currentBlocks?.length) {
+        const initial = selectedPage;
         await ensurePageBlocksLoaded(false);
+        if (selectedPage !== initial) return;
       }
-      if (!currentBlocks || currentBlocks.length === 0) {
-        sayMiko("На этой странице не найдено текстовых блоков~");
-        return;
-      }
-
+      if (!currentBlocks?.length) return sayMiko("На странице нет текстовых блоков.");
       syncInputsToCurrentBlocks();
       const btn = document.getElementById("btn-ai-romaji");
-      btn.disabled = true;
-      btn.textContent = "⏳ Читаю...";
-      sayMiko("Запрашиваю у ИИ точное контекстное чтение всех японских кандзи в Ромадзи... 🔤✨");
-
+      const kana = document.getElementById("btn-kana-romaji");
+      if (btn.disabled || kana.disabled) return;
+      btn.disabled = kana.disabled = true;
+      const page = capturePageRequest(false);
+      sayMiko(useModel ? "Проверяю чтение по контексту на локальной модели…" : "Перевожу кану в латиницу…");
       try {
         const res = await fetch("/page_romaji", {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({
-            source_path: selectedPage.source_path,
-            source_dir: currentFolder || null,
-            target_lang: targetLang,
-            use_llm: true,
-            ollama_model: document.getElementById("sel-model").value,
-            blocks: currentBlocks
-          })
+          method: "POST", headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({source_path:selectedPage.source_path,source_dir:currentFolder || null,
+            target_lang:targetLang,use_llm:useModel,ollama_model:document.getElementById("sel-model").value,blocks:currentBlocks})
         });
         const data = await res.json();
-        if (res.ok && Array.isArray(data.blocks)) {
-          const romMap = {};
-          data.blocks.forEach(b => { romMap[b.id] = b.romaji_text; });
-          currentBlocks.forEach(b => {
-            if (romMap[b.id]) b.romaji_text = romMap[b.id];
-          });
+        if (!pageRequestCurrent(page)) return;
+        if (!res.ok || !Array.isArray(data.blocks)) throw Error(data.detail || "Проверьте ответ студии.");
+        const rows = new Map(data.blocks.map(b=>[b.id,b]));
+        const updates = currentBlocks.filter(b=>{
+          const row=rows.get(b.id);
+          return !b.is_deleted && row && row.original_text===b.original_text &&
+            (b.romaji_text!==row.romaji_text || b.romaji_source!==row.romaji_source);
+        });
+        if (updates.length) {
+          pushPageHistorySnapshot();
+          for (const b of updates) {
+            const row=rows.get(b.id);
+            b.romaji_text=row.romaji_text;
+            b.romaji_source=row.romaji_source;
+          }
+          clientEditRevision++;
+          hasPendingUnsavedPageEdits = true;
           selectedPage.blocks = currentBlocks;
-          showRomaji = true;
-          updateRomajiButtonState();
-          renderBlocksEditor();
-          if (popupBlockId) populateInlinePopup(popupBlockId);
-          sayMiko("Готово! Ромадзи для всех японских фраз на странице обновлено с учетом контекста кандзи~ 🔤🌸");
-        } else {
-          sayMiko(`Не удалось уточнить Ромадзи через ИИ: ${data.detail || "используется встроенный словарь"}`);
         }
+        showRomaji = true;
+        updateRomajiButtonState();
+        renderBlocksEditor();
+        if (popupBlockId) populateInlinePopup(popupBlockId);
+        const missing = data.unread?.length ?? data.blocks.filter(b=>!b.is_deleted && unreadRomaji(b.romaji_text)).length;
+        const count = data.total ?? data.blocks.length;
+        sayMiko("Прочитано " + (count-missing) + " из " + count + (missing ? ". Осталось " + missing + ". " +
+          (data.warning || "Проверьте кандзи.") : ".") + (data.active_model ? " · " + data.active_model : ""));
       } catch (e) {
-        sayMiko("ИИ сейчас недоступен, поэтому используется встроенный конвертер Ромадзи~");
-      } finally {
-        btn.disabled = false;
-        btn.textContent = "✨ Ромадзи (ИИ)";
-      }
+        if (pageRequestCurrent(page)) sayMiko("Не удалось обновить чтение. " + e.message);
+      } finally { btn.disabled = kana.disabled = false; }
     }
 
     /* ==================== STEP 2: UNIVERSAL PAGE HISTORY (UNDO / REDO) & MULTI-SELECT (MERGE / SPLIT) ==================== */
@@ -13740,6 +13843,7 @@ Style & Localization Guidelines:
       syncInputsToCurrentBlocks();
       const blk = currentBlocks.find(x => x.id === blockId);
       if (!blk || !blk.romaji_text) return;
+      if (unreadRomaji(blk.romaji_text)) return sayMiko("Чтение неполное. Уточните кандзи или добавьте имя в глоссарий.");
       pushPageHistorySnapshot();
       blk.is_deleted = false;
       blk.translated_text = blk.romaji_text;
@@ -14179,7 +14283,7 @@ Style & Localization Guidelines:
         qaEl.innerHTML = qh;
       }
       document.getElementById("popup-orig-text").textContent = `🇯🇵 ${blk.original_text || "—"}`;
-      document.getElementById("popup-romaji-text").textContent = `🔤 ${blk.romaji_text || "—"}`;
+      document.getElementById("popup-romaji-text").textContent = `${romajiCaption(blk)} · ${blk.romaji_text || "—"}`;
       document.getElementById("popup-romaji-row").style.display = blk.romaji_text ? "flex" : "none";
 
       const ta = document.getElementById("popup-textarea");
@@ -14420,7 +14524,7 @@ Style & Localization Guidelines:
         ev.preventDefault();
         ev.stopPropagation();
       }
-      if (!currentBlocks || !blockId) return;
+      if (!selectedPage || !currentBlocks || blockId == null) return;
       syncInputsToCurrentBlocks();
       const blk = currentBlocks.find(x => x.id === blockId);
       if (!blk || !(blk.translated_text || "").trim()) {
@@ -14429,57 +14533,26 @@ Style & Localization Guidelines:
       }
       pushPageHistorySnapshot();
       sayMiko(`💎 Рассчитываю 2D-DP алмазную разбивку строк по профилю суперэллипса для бабла #${blockId}... ✨`);
+      const request = capturePageRequest(false);
+      const box = blk.safe_bbox || blk.bbox;
+      let text;
       try {
         const res = await fetch("/auto_diamond_wrap", {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({
-            block_id: blockId,
-            text: blk.translated_text,
-            bbox: blk.safe_bbox || blk.bbox,
-            style_preset: blk.style_preset || "dialogue",
-            font_family: blk.font_family || null,
-            font_size: blk.font_size || blk.rendered_font_size || null,
-            uppercase: Boolean(document.getElementById("chk-uppercase")?.checked),
-            source_path: selectedPage ? selectedPage.source_path : null,
-            dest_path: selectedPage ? (selectedPage.dest_path || null) : null,
-            source_dir: currentFolder || null,
-            target_lang: targetLang,
-            min_font_size: parseInt(document.getElementById("inp-min-font")?.value, 10) || 12,
-            max_font_size: parseInt(document.getElementById("inp-max-font")?.value, 10) || 32,
-            overflow_mode: overflowMode,
-            return_image: true,
-            prefer_url: true,
-            image_format: "webp",
-            blocks: currentBlocks
-          })
+          method:"POST", headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({ text:blk.translated_text, max_width_px:box[2] - box[0],
+            font_family:blk.font_family || null, font_size:blk.font_size || blk.rendered_font_size || null })
         });
-        const data = await res.json();
-        if (res.ok && data.diamond_text) {
-          if (Array.isArray(data.blocks) && data.blocks.length > 0) {
-            currentBlocks = data.blocks.map(b => ({ ...b, _dirtyPreview: false }));
-            if (selectedPage) selectedPage.blocks = currentBlocks;
-          } else {
-            blk.translated_text = data.diamond_text;
-          }
-          renderBlocksEditor();
-          if (popupBlockId === blockId) populateInlinePopup(blockId);
-          if (data.translated_image_url || data.translated_image) {
-            updateTranslatedImageSmoothly(data.translated_image_url || data.translated_image);
-          } else {
-            renderBboxPinsOnStage();
-          }
-          sayMiko(`💎 Готово! Алмазная разбивка для #${blockId} вставлена в поле редактора (переносы строк можно подправить вручную)~ ✨`);
-          return;
-        }
-      } catch (e) {}
-
-      // Fallback на клиентский расчет, если сервер недоступен
-      blk.translated_text = clientSideDiamondBreak(blk.translated_text, blk.bbox);
+        if (res.ok) text = (await res.json()).wrapped_text;
+      } catch (_) {}
+      if (!pageRequestCurrent(request) || !currentBlocks.includes(blk)) return;
+      blk.translated_text = text || clientSideDiamondBreak(blk.translated_text, blk.bbox);
       blk._dirtyPreview = true;
+      clientEditRevision++;
+      hasPendingUnsavedPageEdits = true;
       renderBlocksEditor();
       if (popupBlockId === blockId) populateInlinePopup(blockId);
       updatePinDomForBlock(blockId);
+      scheduleIdleAutoSave();
     }
 
     async function applyDiamondWrapFromPopup(ev) {
@@ -14510,7 +14583,7 @@ Style & Localization Guidelines:
       }
       sayMiko(`✂️ Прошу ИИ сократить фразу в бабле #${blockId} на 25–35% с сохранением смысла и тона персонажа... ✨`);
       try {
-        const requestPage = selectedPage, requestEdit = clientEditRevision;
+        const pageRequest = capturePageRequest();
         const res = await fetch("/shorten_block_text", {
           method: "POST",
           headers: {"Content-Type": "application/json"},
@@ -14537,12 +14610,13 @@ Style & Localization Guidelines:
           sayMiko(`Не удалось сократить фразу #${blockId}: ${data.detail || "ошибка сервера"}`);
           return;
         }
-        if (!acceptPageResponse(requestPage, requestEdit, data)) return;
+        if (!acceptPageResponse(pageRequest, data)) return;
         if (Array.isArray(data.blocks) && data.blocks.length > 0) {
           currentBlocks = data.blocks.map(b => ({ ...b, _dirtyPreview: false }));
           if (selectedPage) selectedPage.blocks = currentBlocks;
         } else if (data.shortened_text) {
           blk.translated_text = data.shortened_text;
+          blk.translation_local = Boolean(data.translation_local);
         }
         renderBlocksEditor();
         if (popupBlockId === blockId) populateInlinePopup(blockId);
@@ -14693,7 +14767,7 @@ Style & Localization Guidelines:
 
         const romajiSection = showRomaji
           ? `<div class="block-romaji-box">` +
-            `<div><b style="color:#a5b4fc;">🔤 Ромадзи:</b> ${romHtml}</div>` +
+            `<div><b style="color:${unreadRomaji(b.romaji_text) ? "#fbbf24" : "#a5b4fc"};">${escapeHtml(romajiCaption(b))}</b> · ${romHtml}</div>` +
             `<button class="romaji-copy-btn" onclick="copyRomajiToTranslation(${bid})" title="Подставить этот Ромадзи в поле перевода">➔ В перевод</button>` +
             `</div>`
           : "";
@@ -14921,6 +14995,7 @@ Style & Localization Guidelines:
       isSavingEdits = true;
       const wasDirty = hasPendingUnsavedPageEdits;
       hasPendingUnsavedPageEdits = !restoring || wasDirty;
+      const saveRequest = capturePageRequest(false);
       const saveRevision = clientEditRevision;
       const snapshotBlocks = currentBlocks.map(b => ({
         ...b,
@@ -14971,9 +15046,11 @@ Style & Localization Guidelines:
         if (!res.ok || !data.saved_output_path) {
           throw new Error(data.detail || "Сохранение не подтверждено");
         }
-        const stillOnTargetPage = selectedPage === targetPage;
+        if (targetPage.version?.revision !== saveRequest.rev || targetPage.source_path !== saveRequest.source ||
+            targetPage.dest_path !== saveRequest.dest) return false;
+        const stillOnTargetPage = pageMatches(saveRequest);
         rememberVersion(targetPage, data.version);
-        document.getElementById("page-conflict").hidden = true;
+        if (stillOnTargetPage) document.getElementById("page-conflict").hidden = true;
 
         targetPage.dest_path = data.saved_output_path || targetPage.dest_path;
         targetPage.dest_exists = true;
@@ -15022,7 +15099,7 @@ Style & Localization Guidelines:
           targetPage.blocks = savedCleanBlocks;
         }
 
-        if (stillOnTargetPage) {
+        if (stillOnTargetPage && clientEditRevision === saveRevision) {
           // Обновляем картинку на сцене через легковесный URL без тяжелого Base64, без сброса скролла и без моргания!
           updateTranslatedImageSmoothly(data.translated_image_url || data.translated_image);
         }
@@ -15030,7 +15107,7 @@ Style & Localization Guidelines:
         // Синхронизируем счетчик в списке страниц слева без повторного вызова selectPage()
         if (folderPages) {
           const fp = folderPages.find(x => samePage(x, targetPage));
-          if (fp && clientEditRevision === saveRevision) {
+          if (fp && currentFolder === saveRequest.folder && targetLang === saveRequest.lang && clientEditRevision === saveRevision && (fp.version?.revision || 0) <= (data.version?.revision || 0)) {
             rememberVersion(fp, data.version);
             fp.is_translated = targetPage.is_translated;
             fp.dest_exists = true;
@@ -15052,7 +15129,7 @@ Style & Localization Guidelines:
         }
         return true;
       } catch (e) {
-        if (selectedPage === targetPage) {
+        if (pageMatches(saveRequest)) {
           if (restoring) hasPendingUnsavedPageEdits = wasDirty || clientEditRevision !== saveRevision;
           document.getElementById("page-conflict").hidden = false;
         }
@@ -15112,7 +15189,7 @@ Style & Localization Guidelines:
       const modeNames = {
         shrink: "📐 В рамку (стандартное вписывание внутри баббла)",
         overflow: "🔓 Вариант Б: Выход текста за рамки баббла (крупный шрифт + плотная белая обводка)",
-        expand_bubble: "💬 Вариант В: Авто-перерисовка и расширение баббла под размер текста"
+        expand_bubble: "💬 Расширение рамки на свободном белом фоне"
       };
       if (persistAndRerender) {
         try {
@@ -15275,12 +15352,12 @@ Style & Localization Guidelines:
       const btn = document.getElementById("btn-vlm-draw-toggle");
       if (btn) {
         btn.classList.toggle("subtle-active", useVlmForManualDraw);
-        btn.textContent = useVlmForManualDraw ? "👁 VLM: ВКЛ" : "👁 VLM: АВТО";
+        btn.textContent = useVlmForManualDraw ? "👁 OCR · VLM" : "OCR · NAR";
       }
       sayMiko(
         useVlmForManualDraw
-          ? "👁 Снайперский режим VLM-OCR включен! При выделении «➕ Обвести» сложные рукописные SFX, шрифты и обложки сразу читаются через Vision-модель~ ✨"
-          : "Режим «➕ Обвести» использует быстрый каскадный OCR с автоматическим фоллбэком на 👁 VLM-OCR."
+          ? "👁 Выделенную область прочитает локальная модель llama.cpp с mmproj. Распознанный текст переведёт выбранная модель."
+          : "Для выделенной области включено локальное распознавание NAR."
       );
     }
 
@@ -15536,6 +15613,15 @@ Style & Localization Guidelines:
       await translateManualRegionOnPage([x1, y1, x2, y2]);
     });
 
+    function translationOptions() {
+      return { pipeline_mode:pipelineMode, use_image_context:useImageContext,
+        translation_profile:translationProfile, ultra_proofread_mode:document.getElementById("sel-ultra-proofread-mode")?.value };
+    }
+    function translationSummary(applied) {
+      if (!applied) return "";
+      return " · " + applied.active_model + " · Терминов в словаре " + applied.glossary_count +
+        (applied.image_used ? " · С изображением" : " · Только текст");
+    }
     async function translateManualRegionOnPage(bbox) {
       if (!selectedPage) return;
       syncInputsToCurrentBlocks();
@@ -15547,7 +15633,7 @@ Style & Localization Guidelines:
       );
 
       try {
-        const requestPage = selectedPage, requestEdit = clientEditRevision;
+        const pageRequest = capturePageRequest();
         const res = await fetch("/translate_manual_region", {
           method: "POST",
           headers: {"Content-Type": "application/json"},
@@ -15558,8 +15644,10 @@ Style & Localization Guidelines:
             source_dir: currentFolder || null,
             bbox: bbox,
             lang: document.getElementById("sel-source-lang").value,
+            reading_direction: document.getElementById("sel-reading-direction").value,
             target_lang: targetLang,
             ollama_model: document.getElementById("sel-model").value,
+            ...translationOptions(),
             use_vlm_ocr: Boolean(useVlmForManualDraw),
             uppercase: document.getElementById("chk-uppercase").checked,
             min_font_size: parseInt(document.getElementById("inp-min-font").value, 10) || 12,
@@ -15576,9 +15664,9 @@ Style & Localization Guidelines:
           return;
         }
 
-        if (!acceptPageResponse(requestPage, requestEdit, data)) return;
+        if (!acceptPageResponse(pageRequest, data)) return;
         selectedPage.dest_path = data.saved_output_path || selectedPage.dest_path;
-        selectedPage.is_translated = !data.version?.missing_blocks;
+        selectedPage.is_translated = !(data.version?.missing_blocks || data.missing_blocks);
         if (Array.isArray(data.blocks)) {
           currentBlocks = data.blocks.map(b => ({ ...b }));
           selectedPage.blocks = currentBlocks;
@@ -15601,7 +15689,7 @@ Style & Localization Guidelines:
 
         const newTr = data.new_block?.translated_text || "";
         if (newTr) {
-          sayMiko(`Готово! Добавлен блок #${newId}: «${data.new_block.original_text}» ➔ «${newTr}»! Страница сразу обновлена~ 🌸✨`);
+          sayMiko(`Добавлен блок #${newId} · «${newTr}»` + translationSummary(data.applied));
         } else {
           sayMiko(`Область #${newId} добавлена! Введи нужный текст перевода для #${newId} и нажми «Сохранить»~ ✏️`);
         }
@@ -15623,7 +15711,7 @@ Style & Localization Guidelines:
       );
 
       try {
-        const requestPage = selectedPage, requestEdit = clientEditRevision;
+        const pageRequest = capturePageRequest();
         const res = await fetch("/retranslate_single_block", {
           method: "POST",
           headers: {"Content-Type": "application/json"},
@@ -15634,8 +15722,10 @@ Style & Localization Guidelines:
             source_dir: currentFolder || null,
             block_id: blockId,
             lang: document.getElementById("sel-source-lang").value,
+            reading_direction: document.getElementById("sel-reading-direction").value,
             target_lang: targetLang,
             ollama_model: document.getElementById("sel-model").value,
+            ...translationOptions(),
             use_vlm_ocr: Boolean(useVlmOcr),
             uppercase: document.getElementById("chk-uppercase").checked,
             min_font_size: parseInt(document.getElementById("inp-min-font").value, 10) || 12,
@@ -15651,9 +15741,9 @@ Style & Localization Guidelines:
           sayMiko(`Ошибка доперевода блока #${blockId}: ${data.detail || "ошибка"}`);
           return;
         }
-        if (!acceptPageResponse(requestPage, requestEdit, data)) return;
+        if (!acceptPageResponse(pageRequest, data)) return;
         selectedPage.dest_path = data.saved_output_path || selectedPage.dest_path;
-        selectedPage.is_translated = !data.version?.missing_blocks;
+        selectedPage.is_translated = !(data.version?.missing_blocks || data.missing_blocks);
         if (Array.isArray(data.blocks)) {
           currentBlocks = data.blocks.map(b => ({ ...b }));
           selectedPage.blocks = currentBlocks;
@@ -15664,7 +15754,7 @@ Style & Localization Guidelines:
         if (popupBlockId === blockId) populateInlinePopup(blockId);
         const updOrig = data.updated_block?.original_text || "";
         const updTr = data.updated_block?.translated_text || "";
-        sayMiko(`Блок #${blockId} переведен заново: «${updOrig}» ➔ «${updTr}»! 🌸`);
+        sayMiko(`Блок #${blockId} · «${updOrig}» ➔ «${updTr}»` + translationSummary(data.applied));
       } catch (e) {
         sayMiko(`Ошибка связи при переводе блока #${blockId}: ${e.message}`);
       } finally {
@@ -15681,8 +15771,10 @@ Style & Localization Guidelines:
       const transWrap = document.getElementById("pin-wrap-trans");
       const transImg = transWrap ? transWrap.querySelector("img") : null;
       if (transImg && url && (viewMode === "split" || viewMode === "translated")) {
+        const request = capturePageRequest(false);
         const preImg = new Image();
         preImg.onload = () => {
+          if (!pageRequestCurrent(request)) return;
           transImg.src = preImg.src;
           if (!activeMaskStrokeState) {
             clearLiveRetouchCanvases();
@@ -15692,6 +15784,7 @@ Style & Localization Guidelines:
           }
         };
         preImg.onerror = () => {
+          if (!pageRequestCurrent(request)) return;
           transImg.src = url;
           if (!isFrameEraserDragging) {
             renderBboxPinsOnStage();
@@ -16624,24 +16717,28 @@ Style & Localization Guidelines:
 
     async function translateSelectedPage() {
       if (!selectedPage) return;
-      if (!(await flushPendingPageSaveBeforeLeave())) return;
+      const initial = selectedPage, lang = targetLang, folder = currentFolder;
+      if (!(await flushPendingPageSaveBeforeLeave()) || initial !== selectedPage || lang !== targetLang || folder !== currentFolder) return;
       if (currentBlocks && currentBlocks.length > 0) {
         syncInputsToCurrentBlocks();
         pushPageHistorySnapshot();
       }
       const subBtn = document.getElementById("btn-contextual-page");
+      if (translatingPages.has(initial)) return;
+      translatingPages.add(initial);
       subBtn.disabled = true;
       sayMiko(`Перевожу страницу «${selectedPage.rel_path}»... Секундочку~ ✍️✨`);
       if (typeof window.triggerKitsuneAppEvent === "function") {
         window.triggerKitsuneAppEvent("cook", "Колдую над страничкой, сейчас всё переведём~ 🍲✨", 6000);
       }
 
-      const requestPage = selectedPage, requestEdit = clientEditRevision;
+      const pageRequest = capturePageRequest();
       const payload = {
         expected_revision: selectedPage?.version?.revision,
         file_path: selectedPage.source_path,
         source_dir: currentFolder || null,
         lang: document.getElementById("sel-source-lang").value,
+        reading_direction: document.getElementById("sel-reading-direction").value,
         target_lang: targetLang,
         ollama_model: document.getElementById("sel-model").value,
         uppercase: document.getElementById("chk-uppercase").checked,
@@ -16656,8 +16753,8 @@ Style & Localization Guidelines:
         force_retranslate: true,
         return_image: true,
         image_format: "webp",
-        pipeline_mode: pipelineMode,
-        use_image_context: useImageContext
+        anti_censorship_prompt: Boolean(document.getElementById("chk-anti-censorship-prompt")?.checked),
+        ...translationOptions()
       };
 
       try {
@@ -16668,13 +16765,14 @@ Style & Localization Guidelines:
         });
         const data = await res.json();
         if (!res.ok) {
+          if (!pageRequestCurrent(pageRequest)) return;
           sayMiko(`Ой, ошибка при переводе: ${data.detail || "Проверь сервер ИИ"}`);
           return;
         }
 
-        if (!acceptPageResponse(requestPage, requestEdit, data)) return;
+        if (!acceptPageResponse(pageRequest, data)) return;
         selectedPage.dest_path = data.saved_output_path || selectedPage.dest_path;
-        selectedPage.is_translated = !data.version?.missing_blocks;
+        selectedPage.is_translated = !(data.version?.missing_blocks || data.missing_blocks);
         if (Array.isArray(data.blocks)) {
           currentBlocks = data.blocks.map(b => ({ ...b }));
           selectedPage.blocks = currentBlocks;
@@ -16683,13 +16781,16 @@ Style & Localization Guidelines:
         renderViewer(data.translated_image);
         renderBlocksEditor();
 
-        sayMiko(`Готово за ${data.processing_time_sec}с! Найдено блоков: ${data.blocks_count}. Кликни по любому кружку #N на картинке или открой «✏️ Редактор», чтобы подправить текст~ ✨`);
-        if (typeof window.triggerKitsuneAppEvent === "function") {
+        selectedPage.applied = data.applied;
+        if (data.missing_blocks) sayMiko("Перевод неполный. Сохранён оригинал для реплик без перевода · " + data.missing_blocks);
+        else sayMiko(`Готово за ${data.processing_time_sec} с · Блоков ${data.blocks_count}` + translationSummary(data.applied));
+        if (!data.missing_blocks && typeof window.triggerKitsuneAppEvent === "function") {
           window.triggerKitsuneAppEvent("celebrate", `Готово за ${data.processing_time_sec}с! Красота получилась~ 🦊🌸`);
         }
         if (currentFolder) inspectCurrentFolder({ preserveCurrentSelection: true });
       } finally {
-        subBtn.disabled = false;
+        translatingPages.delete(initial);
+        if (selectedPage === initial) subBtn.disabled = false;
       }
     }
 
@@ -16770,6 +16871,7 @@ Style & Localization Guidelines:
         selected_files: resume && retry.files?.length ? retry.files : undefined,
         folder_path: currentFolder,
         lang: document.getElementById("sel-source-lang").value,
+        reading_direction: document.getElementById("sel-reading-direction").value,
         target_lang: targetLang,
         ollama_model: document.getElementById("sel-model").value,
         uppercase: document.getElementById("chk-uppercase").checked,
@@ -16783,9 +16885,7 @@ Style & Localization Guidelines:
         min_text_length: parseInt(document.getElementById("inp-min-text-len").value, 10) || 2,
         skip_existing: effectiveSkipExisting,
         batch_pages: parseInt(document.getElementById("inp-batch-pages")?.value, 10) || 15,
-        translation_profile: translationProfile || document.getElementById("sel-settings-translation-profile")?.value || "balanced",
-        pipeline_mode: pipelineMode,
-        use_image_context: useImageContext,
+        ...translationOptions(),
         anti_censorship_prompt: Boolean(document.getElementById("chk-anti-censorship-prompt")?.checked),
         force_retranslate: shouldForceRetranslate,
         open_when_done: false
@@ -16806,6 +16906,8 @@ Style & Localization Guidelines:
         return;
       }
 
+      const started = await res.json();
+      if (started.batch_pages) document.getElementById("inp-batch-pages").value = started.batch_pages;
       isJobRunning = true;
       lmUserHidden = false;
       lmDetailsExpanded = true;
@@ -16829,11 +16931,10 @@ Style & Localization Guidelines:
       const mainBtn = document.getElementById("btn-primary-folder");
       mainBtn.classList.add("stopping");
       mainBtn.textContent = "⏸ Пауза (остановить и сохранить прогресс)";
-      connectFolderLiveStream();
+      connectFolderLiveStream(started.run_id);
     }
 
-    let lastFolderPollCurrent = -1;
-    let isFolderPollInspecting = false;
+    let folderMonitor = null;
     let folderEventSource = null;
     let lmUserHidden = false;
     let lmDetailsExpanded = true;
@@ -16841,7 +16942,7 @@ Style & Localization Guidelines:
     let jobStartedClientTs = 0;
     let activeJobRelPath = "";
     let activeJobStageBadge = "";
-    const LM_STAGE_ORDER = ["prepass", "ocr", "pass0", "llm", "micro_retry", "proofread", "render"];
+    const LM_STAGE_ORDER = ["prepass", "ocr", "pass0", "llm", "micro_retry", "proofread", "render", "saving"];
     const LM_STAGE_SHORT_NAMES = {
       prepass: "Прескан",
       ocr: "OCR",
@@ -16850,8 +16951,23 @@ Style & Localization Guidelines:
       micro_retry: "Доперевод",
       proofread: "Вычитка",
       clean: "Вёрстка",
-      render: "Вёрстка"
+      render: "Вёрстка",
+      queued: "В очереди локальных запросов",
+      loading_model: "Подготовка модели",
+      awaiting_response: "Ожидание ответа модели",
+      received: "Ответ получен",
+      saving: "Сохранение страниц",
+      saved: "Запись завершена"
     };
+
+    function monitorActivity(live, active) {
+      const activity = live.activity || live.stage || "idle";
+      const local = ["queued","loading_model","awaiting_response","received","saving","saved"].includes(activity)
+        || live.stage === "proofread" || /^(llamacpp::|ollama::)|\.gguf$/i.test(live.model || "");
+      const waiting = ["llm","micro_retry","pass0"].includes(live.stage);
+      const delay = live.last_token_age_sec == null ? Number(live.step_elapsed_sec) >= 90 : Number(live.last_token_age_sec) >= 30;
+      return { activity, delayed: Boolean(active && waiting && !local && delay) };
+    }
 
     function syncLiveMonitorExpandUi(hasActiveFlag = false) {
       const card = document.getElementById("live-monitor-card");
@@ -16925,13 +17041,11 @@ Style & Localization Guidelines:
 
       const stepElSec = Number(live.step_elapsed_sec || 0);
       const tokAge = live.last_token_age_sec;
+      const { activity, delayed } = monitorActivity(live, isActive);
       const curStage = String(live.stage || "idle");
       const isRateWait = curStage === "rate_limit_wait" || Number(live.rate_limit_remaining_sec || 0) > 0;
       const isRatePaused = Boolean(live.rate_limit_paused) || curStage === "paused_429";
-      const localRequest = curStage === "proofread" || /^(llamacpp::|ollama::)|\.gguf$/i.test(live.model || "");
-      const hasTokenAge = tokAge !== null && tokAge !== undefined;
-      const isStalled = isActive && !isRateWait && !isRatePaused &&
-        (hasTokenAge ? Number(tokAge) >= 30 : stepElSec >= (localRequest ? 780 : 90));
+      const isStalled = delayed && !isRateWait && !isRatePaused;
       card.classList.toggle("stalled", isStalled);
       if (isStalled && !lmAutoExpandedForStall) {
         lmDetailsExpanded = true;
@@ -16962,7 +17076,7 @@ Style & Localization Guidelines:
       if (badgeEl) {
         const bIdx = Number(live.batch_index || 0);
         const bTot = Number(live.batches_total || 0);
-        const stShort = LM_STAGE_SHORT_NAMES[curStage] ? ` · ${LM_STAGE_SHORT_NAMES[curStage]}` : "";
+        const stShort = LM_STAGE_SHORT_NAMES[activity] ? ` · ${LM_STAGE_SHORT_NAMES[activity]}` : "";
         if (isStopping) {
           badgeEl.textContent = bTot > 0 ? `⏸ Пачка ${bIdx}/${bTot} · Пауза…` : "⏸ Остановка и сохранение…";
         } else if (isActive) {
@@ -16983,11 +17097,12 @@ Style & Localization Guidelines:
         totEl.textContent = `${formatLiveDuration(st.elapsed_sec)} · ${st.current ?? st.done ?? 0}/${st.total || 0}`;
       }
 
-      const curOrderIdx = LM_STAGE_ORDER.indexOf(curStage);
+      const shownStage = curStage === "saved" ? "saving" : curStage;
+      const curOrderIdx = LM_STAGE_ORDER.indexOf(shownStage);
       document.querySelectorAll("#lm-stages .lm-pill").forEach(pill => {
         const pSt = pill.dataset.stage || "";
         const pIdx = LM_STAGE_ORDER.indexOf(pSt);
-        pill.classList.toggle("active", isActive && pSt === curStage);
+        pill.classList.toggle("active", isActive && pSt === shownStage);
         pill.classList.toggle("done", (status === "completed") || (curOrderIdx > pIdx && pIdx >= 0));
       });
 
@@ -17063,7 +17178,7 @@ Style & Localization Guidelines:
           const tokTxt = (tokAge !== null && tokAge !== undefined) ? ` · токен ${Math.round(Number(tokAge))}с назад` : "";
           keysEl.textContent = curStage === "proofread"
             ? `Вычитка · стр. ${Math.min(recK + 1, expK)}/${expK} · ${stepTxt}`
-            : `SSE: ${recK}/${expK} фраз · ${stepTxt}${ttftTxt}${tokTxt}`;
+            : `Получено ${recK}/${expK} фраз · ${stepTxt}${ttftTxt}${tokTxt}`;
         } else {
           keysEl.textContent = `Таймер шага: ${stepTxt}`;
         }
@@ -17145,15 +17260,17 @@ Style & Localization Guidelines:
         else if (stg === "ocr") activeJobStageBadge = `🔍 OCR${secSuffix}`;
         else if (stg === "llm" || stg === "micro_retry" || stg === "proofread") activeJobStageBadge = `🤖 ИИ${secSuffix}`;
         else if (stg === "render" || stg === "clean") activeJobStageBadge = `🎨 Вёрстка${secSuffix}`;
+        else if (stg === "saving") activeJobStageBadge = "Запись";
         else if (st.phase === "paused") activeJobStageBadge = "⏸ Пауза";
         else activeJobStageBadge = `⚡ В работе${secSuffix}`;
       }
 
       const listEl = document.getElementById("pages-list");
       if (!listEl) return;
+      const pagesByName = new Map(folderPages.map(page => [page.rel_path, page]));
       listEl.querySelectorAll(".page-row").forEach(row => {
         const rp = row.dataset.relPath || "";
-        const pageObj = folderPages.find(x => x.rel_path === rp);
+        const pageObj = pagesByName.get(rp);
         const isDone = Boolean(pageObj && pageObj.is_translated);
         const isNow = Boolean(activeJobRelPath && rp === activeJobRelPath && !isDone);
         row.classList.toggle("translating-now", isNow);
@@ -17208,6 +17325,27 @@ Style & Localization Guidelines:
       }
     }
 
+    function applyPublishedPages(st) {
+      if (!st.published?.length || st.source_dir !== currentFolder || st.target_lang !== targetLang) return;
+      const recent = new Map(st.published.map(item => [item.filename, item]));
+      let refresh = null;
+      let changed = false;
+      for (let i = 0; i < folderPages.length; i++) {
+        const page = folderPages[i], update = recent.get(page.rel_path);
+        if (!update || update.revision <= (page.version?.revision || 0)) continue;
+        const next = {...page, has_saved_blocks:true, dest_exists:true, source_changed:false,
+          unverified:false, is_translated:!update.missing_blocks, missing_blocks:update.missing_blocks,
+          version:{revision:update.revision, history:[], missing_blocks:update.missing_blocks}, blocks:undefined};
+        folderPages[i] = next;
+        changed = true;
+        if (selectedPage && samePage(selectedPage, page)) refresh = next;
+      }
+      if (changed) renderPagesListItems();
+      if (refresh && savedPageLoad === null && !hasPendingUnsavedPageEdits && !isSavingEdits && !isUserTypingInTextEditor()) {
+        selectPage(refresh);
+      }
+    }
+
     async function handleFolderStatusSnapshot(st) {
       if (!st) return;
       const status = st.status || "idle";
@@ -17242,20 +17380,7 @@ Style & Localization Guidelines:
             mainBtn.textContent = "⏸ Пауза (остановить и сохранить прогресс)";
           }
         }
-        if (cur !== lastFolderPollCurrent && (cur > 0 || lastFolderPollCurrent > cur)) {
-          lastFolderPollCurrent = cur;
-          if (!isFolderPollInspecting) {
-            isFolderPollInspecting = true;
-            try {
-              await inspectCurrentFolder({ preserveCurrentSelection: true });
-              syncActivePageRowInList(st, true);
-            } finally {
-              isFolderPollInspecting = false;
-            }
-          }
-        } else if (lastFolderPollCurrent < 0) {
-          lastFolderPollCurrent = cur;
-        }
+        applyPublishedPages(st);
         const stepEl = Number(st.live?.step_elapsed_sec || 0);
         const stepHint = stepEl > 0 ? `, шаг ${stepEl}с` : "";
         sayMiko(`${st.message || `Перевожу [${cur}/${total}]: ${st.current_file}`} (${st.elapsed_sec || 0}с${stepHint}) ✍️`);
@@ -17274,7 +17399,7 @@ Style & Localization Guidelines:
         const wasRunning = isJobRunning;
         isJobRunning = false;
         jobStartedClientTs = 0;
-        lastFolderPollCurrent = -1;
+        folderMonitor = null;
         syncActivePageRowInList(null, false);
         updatePrimaryFolderButtonState();
         if (wasRunning && typeof window.syncKitsuneJobStage === "function") {
@@ -17585,40 +17710,44 @@ Style & Localization Guidelines:
     }
 
     async function applyToolbarFontToWholeChapter() {
-      await onToolbarGlobalFontFieldChange();
+      const folder = currentFolder, lang = targetLang;
+      if (!folder) return sayMiko("Сначала выберите папку главы.");
+      if (isJobRunning) return sayMiko("Дождитесь завершения обработки папки.");
+      if (!(await flushPendingPageSaveBeforeLeave()) || currentFolder !== folder || targetLang !== lang) return;
       document.getElementById("toolbar-font-details").open = false;
-      if (!currentFolder) {
-        sayMiko("Настройки шрифта сохранены для будущих глав! Сначала выберите папку с мангой слева 📁");
-        return;
-      }
-      if (isJobRunning) {
-        sayMiko("Дождитесь завершения текущего перевода или поставьте на паузу.");
-        return;
-      }
-      const sbSkip = document.getElementById("chk-sidebar-skip-existing");
-      const forceChk = document.getElementById("chk-force-retranslate");
-      const prevSkip = sbSkip ? sbSkip.checked : true;
-      const prevForce = forceChk ? forceChk.checked : false;
-      if (sbSkip) sbSkip.checked = false;
-      if (forceChk) forceChk.checked = false;
+      const min = Number(document.getElementById("tb-min-font").value) || 12;
+      const style = {
+        default_font:document.getElementById("tb-global-font-sel").value,
+        min_font_size:min, max_font_size:Math.max(min,Number(document.getElementById("tb-max-font").value) || 32),
+        uppercase:document.getElementById("tb-chk-uppercase").checked,
+        font_scale_pct:Number(document.getElementById("tb-font-scale-rng").value) || 100,
+        overflow_mode:overflowMode
+      };
+      sayMiko("Перерисовываю сохранённые переводы без вызова языковой модели…");
       try {
-        sayMiko("⚡ Быстро перерисовываю всю главу новым шрифтом (из кэша, 0 токенов ИИ)...");
-        await onPrimaryFolderButtonClick();
-      } finally {
-        if (sbSkip) sbSkip.checked = prevSkip;
-        if (forceChk) forceChk.checked = prevForce;
-      }
+        const res = await fetch("/folder_render", {method:"POST", headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({folder_path:folder,target_lang:lang,...style})});
+        const data = await res.json();
+        if (folder !== currentFolder || lang !== targetLang) return;
+        if (!res.ok) throw Error(data.detail || failedPageSummary(data));
+        await inspectCurrentFolder({preserveCurrentSelection:true});
+        if (folder !== currentFolder || lang !== targetLang) return;
+        if (data.failed_pages.length) alert(failedPageSummary(data));
+        sayMiko("Перерисовано страниц " + data.rerendered_pages_count + " · Пропущено " + data.skipped_pages_count + " · Ошибок " + data.failed_pages.length);
+      } catch(e) { sayMiko("Ошибка перерисовки. " + e.message); }
     }
 
     function closeChapterQaModal() {
       document.getElementById("qa-inspector-modal")?.classList.remove("open");
     }
 
+    let qaSeq = 0;
     async function openChapterQaInspector(silentBadgeOnly = false) {
       if (!currentFolder) {
         if (!silentBadgeOnly) sayMiko("Сначала выберите папку с переведённой мангой слева 📁");
         return;
       }
+      const folder = currentFolder, lang = targetLang, seq = ++qaSeq;
       const thr = parseInt(document.getElementById("qa-threshold-sel")?.value, 10) || 14;
       const modal = document.getElementById("qa-inspector-modal");
       const listEl = document.getElementById("qa-issues-container");
@@ -17640,7 +17769,8 @@ Style & Localization Guidelines:
         });
         if (!res.ok) return;
         const data = await res.json();
-        lastQaIssues = Array.isArray(data.issues) ? data.issues : [];
+        if (folder !== currentFolder || lang !== targetLang || seq !== qaSeq) return;
+        lastQaIssues = (data.issues || []).map(issue => ({ ...issue, folder, lang }));
 
         const qaBtn = document.getElementById("btn-chapter-qa");
         if (qaBtn) {
@@ -17725,23 +17855,30 @@ Style & Localization Guidelines:
     async function jumpToQaIssue(idx) {
       const iss = lastQaIssues[idx];
       if (!iss) return;
+      if (iss.folder !== currentFolder || iss.lang !== targetLang) return;
       closeChapterQaModal();
-      const targetPage = (folderPages || []).find(p => p.rel_path === iss.page || p.index === iss.page_index);
+      const targetPage = (folderPages || []).find(p => iss.page ? p.rel_path === iss.page : p.index === iss.page_index);
       if (targetPage) {
-        selectPage(targetPage);
+        await selectPage(targetPage);
+        if (targetPage !== selectedPage || iss.folder !== currentFolder || iss.lang !== targetLang) return;
+        const request = capturePageRequest(false);
         setTimeout(() => {
+          if (!pageRequestCurrent(request)) return;
           highlightBlock(iss.block_id, true, true);
           const pinEl = document.querySelector(`.bbox-pin[data-block-id="${iss.block_id}"]`);
           if (pinEl) openInlineBubblePopup(iss.block_id, pinEl);
         }, 180);
+        return request;
       }
     }
 
     async function fixSingleQaIssue(idx) {
       const iss = lastQaIssues[idx];
       if (!iss) return;
-      await jumpToQaIssue(idx);
+      const request = await jumpToQaIssue(idx);
+      if (!request) return;
       setTimeout(async () => {
+        if (!pageRequestCurrent(request)) return;
         const blk = (currentBlocks || []).find(b => b.id === iss.block_id);
         if (blk) {
           pushPageHistorySnapshot();
@@ -17756,8 +17893,10 @@ Style & Localization Guidelines:
     async function fixSingleTextQaIssue(idx) {
       const iss = lastQaIssues[idx];
       if (!iss) return;
-      await jumpToQaIssue(idx);
+      const request = await jumpToQaIssue(idx);
+      if (!request) return;
       setTimeout(async () => {
+        if (!pageRequestCurrent(request)) return;
         const blk = (currentBlocks || []).find(b => b.id === iss.block_id);
         if (!blk) return;
         pushPageHistorySnapshot();
@@ -17776,11 +17915,14 @@ Style & Localization Guidelines:
               })
             });
             const data = await res.json().catch(() => ({}));
-            if (res.ok && data.translated_text) {
+            if (!pageRequestCurrent(request) || !res.ok || !data.translated_text) return;
+            {
               blk.translated_text = data.translated_text;
+              blk.translation_local = Boolean(data.translation_local);
             }
           } catch (e) {
             console.warn("fixSingleTextQaIssue retranslate error:", e);
+            return;
           }
         }
         await saveEditedPageTranslation();
@@ -17791,8 +17933,10 @@ Style & Localization Guidelines:
     async function shortenSingleQaIssue(idx) {
       const iss = lastQaIssues[idx];
       if (!iss) return;
-      await jumpToQaIssue(idx);
+      const request = await jumpToQaIssue(idx);
+      if (!request) return;
       setTimeout(async () => {
+        if (!pageRequestCurrent(request)) return;
         const blk = (currentBlocks || []).find(b => b.id === iss.block_id);
         if (!blk) return;
         try {
@@ -17803,13 +17947,16 @@ Style & Localization Guidelines:
             body: JSON.stringify({
               text: blk.translated_text || "",
               original_text: blk.original_text || "",
+              translation_local: Boolean(blk.translation_local),
               target_lang: targetLang
             })
           });
           const data = await res.json().catch(() => ({}));
           pushPageHistorySnapshot();
-          if (res.ok && data.shortened_text) {
+          if (!pageRequestCurrent(request) || !res.ok || !data.shortened_text) return;
+          {
             blk.translated_text = data.shortened_text;
+            blk.translation_local = Boolean(data.translation_local);
           }
           blk.font_size = null; // пересчитать крупный авто-кегль на короткой фразе
           await saveEditedPageTranslation();
@@ -17953,7 +18100,8 @@ Style & Localization Guidelines:
     }
 
     async function autofixChapterQa(useAiShorten = false) {
-      if (!currentFolder) return;
+      const folder = currentFolder, lang = targetLang;
+      if (!folder || !(await flushPendingPageSaveBeforeLeave()) || folder !== currentFolder || lang !== targetLang) return;
       const thr = parseInt(document.getElementById("qa-threshold-sel")?.value, 10) || 14;
       const btnAll = document.getElementById("btn-qa-autofix-all");
       const btnAi = document.getElementById("btn-qa-autofix-ai");
@@ -17975,12 +18123,10 @@ Style & Localization Guidelines:
           })
         });
         const data = await res.json();
+        if (folder !== currentFolder || lang !== targetLang) return;
         if (res.ok) {
           await inspectCurrentFolder({ preserveCurrentSelection: true });
-          if (selectedPage) {
-            const refreshed = (folderPages || []).find(x => x.rel_path === selectedPage.rel_path);
-            if (refreshed) selectPage(refreshed);
-          }
+          if (folder !== currentFolder || lang !== targetLang) return;
           await openChapterQaInspector(false);
           sayMiko(`✅ Авто-ревизор исправил ${data.fixed_blocks || 0} бабблов на ${data.fixed_pages || 0} стр.! ✨`);
         }
@@ -17992,49 +18138,44 @@ Style & Localization Guidelines:
       }
     }
 
-    function connectFolderLiveStream() {
-      if (pollTimer) {
-        clearInterval(pollTimer);
-        pollTimer = null;
+    function acceptsSnapshot(monitor, st) {
+      if (!monitor || !st || (monitor.runId && monitor.runId !== st.live?.run_id)) return false;
+      if (Number.isSafeInteger(st.sequence)) {
+        if (st.sequence <= monitor.sequence) return false;
+        monitor.sequence = st.sequence;
       }
-      if (folderEventSource) {
-        folderEventSource.close();
-        folderEventSource = null;
-      }
-      lastFolderPollCurrent = -1;
+      return true;
+    }
 
-      // Всегда держим резервный опрос раз в 2 сек параллельно с SSE (на случай буферизации SSE антивирусом/VPN)
-      startFolderPolling(2000);
+    function needsFolderPoll(monitor, now) {
+      return !monitor.pending && (!monitor.connected || now - monitor.lastEvent >= 4500);
+    }
 
-      if (typeof EventSource === "undefined") {
-        return;
-      }
-      let sseFailures = 0;
+    function connectFolderLiveStream(runId) {
+      if (pollTimer) clearInterval(pollTimer);
+      if (folderEventSource) folderEventSource.close();
+      folderEventSource = null;
+      const monitor = folderMonitor = { runId, sequence:-1, connected:false, pending:false, lastEvent:0 };
+      startFolderPolling(monitor);
+      if (typeof EventSource === "undefined") return;
       try {
-        folderEventSource = new EventSource("/folder_stream");
-        folderEventSource.addEventListener("status", async (ev) => {
-          sseFailures = 0;
+        const source = folderEventSource = new EventSource("/folder_stream");
+        source.addEventListener("status", async ev => {
+          if (folderMonitor !== monitor || folderEventSource !== source) return;
           try {
             const st = JSON.parse(ev.data);
-            await handleFolderStatusSnapshot(st);
-          } catch (parseErr) {
-            console.warn("Ошибка разбора /folder_stream:", parseErr);
+            if (monitor.runId && st.live?.run_id !== monitor.runId) return;
+            monitor.connected = true;
+            monitor.lastEvent = Date.now();
+            if (acceptsSnapshot(monitor, st)) await handleFolderStatusSnapshot(st);
+          } catch (error) {
+            monitor.connected = false;
+            console.warn("Ошибка /folder_stream", error);
           }
         });
-        folderEventSource.onerror = () => {
-          sseFailures += 1;
-          if (sseFailures >= 4) {
-            if (folderEventSource) {
-              folderEventSource.close();
-              folderEventSource = null;
-            }
-            if (isJobRunning && !pollTimer) {
-              startFolderPolling(1200);
-            }
-          }
-        };
-      } catch (esErr) {
-        console.warn("SSE недоступен, откат на polling:", esErr);
+        source.onerror = () => { monitor.connected = false; };
+      } catch (error) {
+        console.warn("SSE недоступен, включён резервный опрос", error);
       }
     }
 
@@ -18058,7 +18199,7 @@ Style & Localization Guidelines:
             mainBtn.textContent = "⏸ Пауза (остановить и сохранить прогресс)";
           }
           renderLiveMonitor(st);
-          connectFolderLiveStream();
+          connectFolderLiveStream(st.live?.run_id);
         } else if (["partial","completed","stopped","error"].includes(st.status) && st.live?.run_id) {
           renderLiveMonitor(st);
         }
@@ -18067,18 +18208,25 @@ Style & Localization Guidelines:
       }
     }
 
-    function startFolderPolling(intervalMs = 1200) {
+    function startFolderPolling(monitor) {
       if (pollTimer) clearInterval(pollTimer);
       pollTimer = setInterval(async () => {
+        if (monitor !== folderMonitor || !needsFolderPoll(monitor, Date.now())) return;
+        monitor.pending = true;
+        const controller = new AbortController();
+        const deadline = setTimeout(() => controller.abort(), 8000);
         try {
-          const res = await fetch("/folder_status");
+          const res = await fetch("/folder_status", { signal:controller.signal, cache:"no-store" });
           if (!res.ok) return;
           const st = await res.json();
-          await handleFolderStatusSnapshot(st);
-        } catch (err) {
-          console.warn("Ошибка опроса статуса папки:", err);
+          if (monitor === folderMonitor && acceptsSnapshot(monitor, st)) await handleFolderStatusSnapshot(st);
+        } catch (error) {
+          console.warn("Ошибка опроса статуса папки", error);
+        } finally {
+          clearTimeout(deadline);
+          monitor.pending = false;
         }
-      }, intervalMs);
+      }, 1500);
     }
 
     async function pickWebSaveDirInStudio() {
@@ -18479,366 +18627,7 @@ Style & Localization Guidelines:
     });
 
 
-    /* ==================== 📊 МОДУЛЬ UX-ТЕЛЕМЕТРИИ И АНАЛИТИКИ КЛИКОВ ПОЛЬЗОВАТЕЛЯ ==================== */
-    let uxEventQueue = [];
-    let uxLastInteractionTs = Date.now();
-    let uxActiveBatchSec = 0;
-    let uxTotalLocalEvents = 0;
-    let uxTextEditDebounceMap = {};
-
-    function detectUxZone(el) {
-      if (!el || !el.closest) return "other";
-      if (el.closest("#inline-bubble-popup")) return "inline_popup";
-      if (el.closest("#floating-brush-toolbar")) return "floating_brush_bar";
-      if (el.closest("#settings-modal")) return "settings_modal";
-      if (el.closest(".bbox-pin")) return "viewer_stage_pin";
-      if (el.closest("#viewer-stage")) return "viewer_stage_pin";
-      if (el.closest(".viewer-toolbar")) return "viewer_toolbar";
-      if (el.closest(".editor-header-row")) return "editor_drawer_header";
-      if (el.closest(".editor-sub-toolbar")) return "editor_drawer_subbar";
-      if (el.closest(".block-edit-card") || el.closest("#blocks-container")) return "editor_drawer_card";
-      if (el.closest("#text-drawer")) return "editor_drawer_header";
-      if (el.closest("#bento-left")) return "left_sidebar";
-      if (el.closest(".topbar")) return "topbar";
-      return "other";
-    }
-
-    function inferFeatureKey(actionId, el) {
-      const id = String(actionId || "").toLowerCase();
-      if (id.includes("save-page") || id.includes("savefrominlinepopup") || id.includes("pin-save") || id === "hotkey:ctrl+s") return "act:save_page";
-      if (id.includes("undo")) return "act:undo";
-      if (id.includes("redo")) return "act:redo";
-      if (id.includes("prev-page") || id.includes("next-page") || id.includes("nav_page")) return "act:nav_prev_next";
-      if (id.includes("vmode-")) return "act:view_mode_switch";
-      if (id.includes("hold_compare")) return "act:hold_compare_space";
-      if (id.includes("zmode-") || id.includes("zoom")) return "act:zoom_controls";
-      if (id === "canvas:pin_click") return "act:pin_click";
-      if (id === "canvas:pin_move") return "act:pin_move";
-      if (id === "canvas:pin_resize") return "act:pin_resize";
-      if (id === "canvas:pin_wheel_font" || id.includes("fs-select") || id.startsWith("edit-fs-")) return "act:pin_wheel_font";
-      if (id.includes("draw-region") || id === "canvas:manual_draw_region") return "act:manual_draw_region";
-      if (id.includes("vlm")) return "act:vlm_ocr_sniper";
-      if (id.includes("merge")) return "act:merge_blocks";
-      if (id.includes("split")) return "act:split_block";
-      if (id.includes("del-btn") || id.includes("removeblockframe") || id.includes("delete-block") || id === "hotkey:delete") return "act:delete_block_frame";
-      if (id.includes("clear-btn") || id.includes("clearblocktext")) return "act:clear_block_text";
-      if (id.includes("retranslate")) return "act:retranslate_single_block";
-      if (id.includes("page-all-bg")) return "act:page_all_bg";
-      if (id.includes("bg-style") || id.includes("edit-bg-") || id.includes("popup-bg-")) return "act:bg_style_backing";
-      if (id.includes("preset-")) return "act:style_preset";
-      if (id.includes("font-family")) return "act:font_family_change";
-      if (id.includes("align-")) return "act:text_align_change";
-      if (id.includes("text-color") || id.includes("stroke-color") || id.includes("stroke-width")) return "act:text_color_stroke";
-      if (id.includes("angle")) return "act:text_angle_rotate";
-      if (id.includes("symbol")) return "act:special_symbols_insert";
-      if (id.includes("mask-brush") || id.includes("fbrush-") || id.includes("edit-brush-") || id.startsWith("canvas:live_brush")) return "act:live_mask_brush";
-      if (id.includes("dilate")) return "act:mask_dilate_slider";
-      if (id.includes("romaji")) return "act:romaji_toggle_or_ai";
-      if (id.includes("gloss")) return "act:glossary_manage";
-      if (id.includes("find-replace") || id.includes("find_replace") || id === "hotkey:ctrl+f") return "act:folder_find_replace";
-      if (id.includes("dock-")) return "act:dock_mode_switch";
-      if (id.includes("toggle-sidebar") || id.includes("wide-mode") || id === "hotkey:bracket_sidebar") return "act:toggle_left_sidebar";
-      return null;
-    }
-
-    function recordUxEvent(eventType, actionId, label, zone = "other", extra = {}) {
-      uxLastInteractionTs = Date.now();
-      uxTotalLocalEvents++;
-      const badge = document.getElementById("ux-mini-counter-badge");
-      if (badge) {
-        badge.textContent = `Записано действий в сессии: ${uxTotalLocalEvents}`;
-      }
-      const featKey = extra.feature_key || inferFeatureKey(actionId, null);
-      uxEventQueue.push({
-        event_type: eventType,
-        action_id: String(actionId || "action").slice(0, 80),
-        label: String(label || actionId || "Действие").replace(/\s+/g, " ").trim().slice(0, 110),
-        zone: zone || "other",
-        feature_key: featKey,
-        hotkey: extra.hotkey || null,
-        meta: extra.meta || null,
-        timestamp_ms: Date.now()
-      });
-      if (uxEventQueue.length >= 18) {
-        flushUxTelemetryQueue();
-      }
-    }
-
-    async function flushUxTelemetryQueue(useBeacon = false) {
-      if (uxEventQueue.length === 0 && uxActiveBatchSec < 2) return;
-      const batchEvents = uxEventQueue.splice(0, uxEventQueue.length);
-      const elapsedSec = Math.round(uxActiveBatchSec * 10) / 10;
-      uxActiveBatchSec = 0;
-
-      const payloadObj = {
-        events: batchEvents,
-        active_dock_mode: uiSettings.editor_dock_mode || "right",
-        active_view_mode: viewMode || "split",
-        elapsed_active_sec: elapsedSec
-      };
-
-      if (useBeacon && navigator.sendBeacon) {
-        try {
-          const blob = new Blob([JSON.stringify(payloadObj)], { type: "application/json" });
-          navigator.sendBeacon("/ux_telemetry/record", blob);
-          return;
-        } catch (e) {}
-      }
-
-      try {
-        await fetch("/ux_telemetry/record", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payloadObj)
-        });
-      } catch (e) {}
-    }
-
-    // Периодический тик активного времени (раз в 1 сек проверяет, работал ли пользователь последние 20 сек, и раз в 4 сек отправляет батч)
-    setInterval(() => {
-      if (!document.hidden && Date.now() - uxLastInteractionTs <= 20000) {
-        uxActiveBatchSec += 1.0;
-      }
-    }, 1000);
-
-    setInterval(() => {
-      if (!document.hidden) {
-        flushUxTelemetryQueue(false);
-      }
-    }, 4000);
-
-    document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "hidden") {
-        flushUxTelemetryQueue(true);
-      }
-    });
-    window.addEventListener("beforeunload", (event) => {
-      if (isSavingEdits || hasPendingUnsavedPageEdits) {
-        event.preventDefault();
-        event.returnValue = "";
-      }
-      flushUxTelemetryQueue(true);
-    });
-
-    // Глобальный перехватчик кликов по всем кнопкам, карточкам, переключателям, пресетам и символам
-    document.addEventListener("click", (e) => {
-      const target = e.target;
-      if (!target || !target.closest) return;
-
-      const clickable = target.closest(
-        "button, .choice-card, .page-row, .settings-tab-btn, .block-id-badge, .find-result-row, summary"
-      );
-      if (!clickable) return;
-
-      const zone = detectUxZone(clickable);
-      let actId = clickable.id || "";
-      let label = (clickable.textContent || "").replace(/\s+/g, " ").trim();
-      const titleAttr = (clickable.getAttribute("title") || "").trim();
-      const onclickAttr = (clickable.getAttribute("onclick") || "").trim();
-
-      if (clickable.classList.contains("page-row")) {
-        actId = "page-row-select";
-        label = "Выбор страницы в списке главы слева";
-      } else if (clickable.classList.contains("block-id-badge")) {
-        actId = "block-badge-focus";
-        label = "Клик по бейджу #N для центровки на кружке";
-      } else if (clickable.classList.contains("bbox-pin-save")) {
-        actId = "bbox-pin-save";
-        label = "💾 Сохранить прямо на рамке #N";
-      } else if (clickable.classList.contains("bbox-pin-reset")) {
-        actId = "bbox-pin-reset";
-        label = "↺ Сбросить положение рамки #N на холсте";
-      } else if (clickable.classList.contains("bbox-pin-del")) {
-        actId = "bbox-pin-del";
-        label = "🗑 Удалить рамку #N кнопкой на самой рамке";
-      } else if (onclickAttr.includes("insertSymbolIntoBlock")) {
-        actId = `insert-symbol-${label}`;
-        label = `Вставка спецсимвола «${label}»`;
-      } else if (onclickAttr.includes("setBlockBgStyle")) {
-        const bgArg = clickable.dataset.bg || label;
-        actId = `bg-style-${bgArg}`;
-        label = `Подложка под текстом: ${label}`;
-      } else if (onclickAttr.includes("applyBlockStylePreset")) {
-        const prArg = clickable.dataset.preset || label;
-        actId = `preset-${prArg}`;
-        label = `Пресет стиля: ${label}`;
-      } else if (!actId) {
-        if (onclickAttr) {
-          actId = onclickAttr.split("(")[0].replace(/[^a-zA-Z0-9_-]/g, "");
-        } else {
-          actId = "btn:" + label.slice(0, 28);
-        }
-      }
-
-      // Нормализуем динамические ID карточек блоков (например edit-bg-3-bubble -> edit-bg-bubble)
-      actId = actId.replace(/-(?:\d+)-/g, "-").replace(/-(?:\d+)$/, "");
-
-      if (!label && titleAttr) {
-        label = titleAttr.slice(0, 60);
-      }
-      if (titleAttr && label.length <= 4) {
-        label = `${label} (${titleAttr.split("(")[0].trim().slice(0, 48)})`;
-      }
-
-      recordUxEvent("button_click", actId, label, zone);
-    }, true);
-
-    // Глобальный перехватчик изменений <select>, <input type="checkbox">, <input type="range">, <input type="color">
-    document.addEventListener("change", (e) => {
-      const el = e.target;
-      if (!el || !el.tagName) return;
-      const tag = el.tagName.toUpperCase();
-      if (tag !== "SELECT" && tag !== "INPUT") return;
-      if (tag === "INPUT" && ["text", "password"].includes(el.type)) return;
-
-      const zone = detectUxZone(el);
-      let actId = (el.id || el.className || "control").replace(/-(?:\d+)$/, "");
-      let label = "";
-
-      if (tag === "SELECT") {
-        const selOpt = el.options && el.options[el.selectedIndex] ? el.options[el.selectedIndex].textContent.trim() : el.value;
-        if (actId.includes("edit-fs") || actId.includes("popup-fs")) {
-          actId = "select:font-size-override";
-          label = `Выбор размера шрифта из списка (${selOpt})`;
-        } else if (actId.includes("font-family")) {
-          actId = "select:font-family";
-          label = `Смена шрифта блока (${selOpt})`;
-        } else {
-          label = `Выбор в списке [${actId}]: ${selOpt}`;
-        }
-      } else if (el.type === "checkbox") {
-        const rowTitle = el.closest(".toggle-row")?.querySelector(".toggle-row-title")?.textContent?.trim();
-        label = `Переключатель: ${rowTitle || actId} -> ${el.checked ? "ВКЛ" : "ВЫКЛ"}`;
-      } else if (el.type === "range") {
-        if (actId.includes("dilate")) {
-          actId = "slider:mask-dilate";
-          label = `Ползунок толщины замазки (dilate = ${el.value}px)`;
-        } else if (actId.includes("angle")) {
-          actId = "slider:text-angle";
-          label = `Ползунок поворота текста (${el.value}°)`;
-        } else if (actId.includes("bg-pad")) {
-          actId = "slider:bg-padding";
-          label = `Ползунок запаса подложки (${el.value}px)`;
-        } else if (actId.includes("radius")) {
-          actId = "slider:brush-radius";
-          label = `Ползунок радиуса живой кисти (${el.value}px)`;
-        } else {
-          label = `Ползунок [${actId}]: ${el.value}`;
-        }
-      } else if (el.type === "color") {
-        label = `Выбор цвета [${actId}]: ${el.value}`;
-      }
-
-      if (label) {
-        recordUxEvent("control_change", actId, label, zone);
-      }
-    }, true);
-
-    // Отслеживание ввода текста в попапе vs в карточке боковой панели (с дебаунсом 2.5 сек на блок)
-    document.addEventListener("input", (e) => {
-      const el = e.target;
-      if (!el || el.tagName !== "TEXTAREA") return;
-      if (el.id !== "popup-textarea" && !el.id?.startsWith("edit-ta-")) return;
-      const isPopup = el.id === "popup-textarea";
-      const key = isPopup ? "popup" : "drawer";
-      const now = Date.now();
-      if (!uxTextEditDebounceMap[key] || (now - uxTextEditDebounceMap[key]) > 2500) {
-        uxTextEditDebounceMap[key] = now;
-        recordUxEvent(
-          "text_edit",
-          isPopup ? "text_edit:inline_popup" : "text_edit:drawer_card",
-          isPopup ? "✍️ Ввод текста перевода во всплывающем попапе у кружка" : "✍️ Ввод текста перевода в карточке боковой панели",
-          isPopup ? "inline_popup" : "editor_drawer_card"
-        );
-      }
-    }, true);
-
-    // Отслеживание использования горячих клавиш (Hotkeys)
-    document.addEventListener("keydown", (e) => {
-      const activeEl = document.activeElement;
-      const inInput = ["INPUT", "TEXTAREA", "SELECT"].includes(activeEl?.tagName);
-      const modalOpen = document.getElementById("settings-modal")?.classList.contains("open");
-      if (modalOpen) return;
-
-      if ((e.ctrlKey || e.metaKey) && (e.key === "s" || e.key === "S" || e.key === "ы" || e.key === "Ы")) {
-        recordUxEvent("hotkey_use", "hotkey:ctrl+s", "Горячая клавиша Ctrl+S (Сохранить страницу)", "keyboard_hotkey", { hotkey: "Ctrl+S", feature_key: "act:save_page" });
-      } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === "z" || e.key === "Z" || e.key === "я" || e.key === "Я")) {
-        recordUxEvent("hotkey_use", "hotkey:ctrl+z", "Горячая клавиша Ctrl+Z (Отменить действие)", "keyboard_hotkey", { hotkey: "Ctrl+Z", feature_key: "act:undo" });
-      } else if ((e.ctrlKey || e.metaKey) && (e.key === "y" || e.key === "Y" || e.key === "н" || e.key === "Н" || (e.shiftKey && (e.key === "z" || e.key === "Z")))) {
-        recordUxEvent("hotkey_use", "hotkey:ctrl+y", "Горячая клавиша Ctrl+Y (Повторить действие)", "keyboard_hotkey", { hotkey: "Ctrl+Y", feature_key: "act:redo" });
-      } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && ["f", "F", "h", "H", "а", "А", "р", "Р"].includes(e.key)) {
-        recordUxEvent("hotkey_use", "hotkey:ctrl+f", "Горячая клавиша Ctrl+F / Ctrl+H (Поиск и замена)", "keyboard_hotkey", { hotkey: "Ctrl+F/H", feature_key: "act:folder_find_replace" });
-      } else if (e.key === "Tab" && selectedPage && currentBlocks && currentBlocks.length > 0) {
-        recordUxEvent("hotkey_use", "hotkey:tab_cycle", e.shiftKey ? "Горячая клавиша Shift+Tab (Предыдущий кружок)" : "Горячая клавиша Tab (Следующий кружок)", "keyboard_hotkey", { hotkey: e.shiftKey ? "Shift+Tab" : "Tab" });
-      } else if (!inInput && !e.ctrlKey && !e.altKey && !e.metaKey) {
-        if ((e.code === "Space" || e.key === " " || ["v", "V", "м", "М"].includes(e.key)) && !e.repeat && selectedPage) {
-          recordUxEvent("hotkey_use", "hotkey:hold_compare", "Зажатие клавиши Space / V (Сверка с оригиналом)", "keyboard_hotkey", { hotkey: "Space / V", feature_key: "act:hold_compare_space" });
-        } else if (["b", "B", "и", "И"].includes(e.key) && selectedPage) {
-          recordUxEvent("hotkey_use", "hotkey:b_brush", "Клавиша B (Живая кисть маски)", "keyboard_hotkey", { hotkey: "B", feature_key: "act:live_mask_brush" });
-        } else if (["m", "M", "ь", "Ь"].includes(e.key) && selectedBlockIds && selectedBlockIds.size >= 2) {
-          recordUxEvent("hotkey_use", "hotkey:m_merge", "Клавиша M (Объединить выделенные рамки)", "keyboard_hotkey", { hotkey: "M", feature_key: "act:merge_blocks" });
-        } else if (e.key === "Delete" && activeBlockId !== null) {
-          recordUxEvent("hotkey_use", "hotkey:delete", "Клавиша Delete (Удалить выбранную рамку)", "keyboard_hotkey", { hotkey: "Delete", feature_key: "act:delete_block_frame" });
-        } else if (["ArrowLeft", "PageUp", "a", "A", "ф", "Ф"].includes(e.key) && selectedPage) {
-          recordUxEvent("hotkey_use", "hotkey:nav_page_prev", "Клавиша A / ← (Предыдущая страница)", "keyboard_hotkey", { hotkey: "A / ←", feature_key: "act:nav_prev_next" });
-        } else if (["ArrowRight", "PageDown", "d", "D", "в", "В"].includes(e.key) && selectedPage) {
-          recordUxEvent("hotkey_use", "hotkey:nav_page_next", "Клавиша D / → (Следующая страница)", "keyboard_hotkey", { hotkey: "D / →", feature_key: "act:nav_prev_next" });
-        } else if (e.key === "[" && !isMaskBrushMode) {
-          recordUxEvent("hotkey_use", "hotkey:bracket_sidebar", "Клавиша [ (Свернуть/развернуть левую панель)", "keyboard_hotkey", { hotkey: "[", feature_key: "act:toggle_left_sidebar" });
-        }
-      }
-    }, true);
-
-    async function viewUxTelemetryReport(openModalFirst = false) {
-      await flushUxTelemetryQueue(false);
-      if (openModalFirst) {
-        openSettingsOnTab("tab-diag");
-      }
-      try {
-        const res = await fetch("/ux_telemetry/report");
-        const data = await res.json();
-        if (!res.ok) {
-          sayMiko(`Не удалось загрузить UX-отчет: ${data.detail || "ошибка"}`);
-          return;
-        }
-        const repTa = document.getElementById("diag-report-textarea");
-        if (repTa && data.report_text) {
-          repTa.value = data.report_text;
-          repTa.scrollTop = 0;
-        }
-        try {
-          await navigator.clipboard.writeText(data.report_text || "");
-          const badge = document.getElementById("diag-copy-badge");
-          if (badge) {
-            badge.textContent = "✅ Отчет UX-кликов (UX_USAGE_REPORT.txt) загружен и скопирован в буфер обмена!";
-            badge.style.display = "inline";
-            setTimeout(() => { badge.style.display = "none"; }, 5000);
-          }
-        } catch (e) {}
-        sayMiko("📊 Отчет твоих кликов и привычек (UX_USAGE_REPORT.txt) сформирован, открыт ниже и скопирован в буфер обмена! Просто вставь его в наш чат (Ctrl+V), и мы сделаем идеальный интерфейс под твою руку~ 🌸✨");
-      } catch (e) {
-        sayMiko(`Ошибка при формировании UX-отчета: ${e.message}`);
-      }
-    }
-
-    async function openUxReportInNotepad() {
-      await flushUxTelemetryQueue(false);
-      const res = await fetch("/ux_telemetry/open_report", { method: "POST" });
-      const data = await res.json();
-      if (res.ok) {
-        sayMiko(`Открыла файл отчета твоих кликов «${data.report_path}» в Блокноте Windows! 📝🌸`);
-      }
-    }
-
-    async function clearUxTelemetryInStudio() {
-      uxEventQueue = [];
-      uxTotalLocalEvents = 0;
-      const badge = document.getElementById("ux-mini-counter-badge");
-      if (badge) badge.textContent = "Записано действий в сессии: 0";
-      await fetch("/ux_telemetry/clear", { method: "POST" });
-      await viewUxTelemetryReport(false);
-      sayMiko("Статистика кликов UX-телеметрии сброшена! Теперь записываем твои действия с чистого листа~ 🧹✨");
-    }
+    function recordUxEvent() {}
 
     // ==================== PIXEL-ART KITSUNE SHIMEJI ENGINE ====================
     const KITSUNE_SPRITES_URI = "data:image/png;base64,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";
@@ -19915,12 +19704,18 @@ Style & Localization Guidelines:
           <span>🧠 Нейросети распознавания и чистки бабблов (HuggingFace + Anime-LaMa)</span>
           <span id="rs-chk-models" class="rust-badge-todo">0 / 6</span>
         </div>
+        <div id="rs-model-checks" style="white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65;font-size:12px;max-height:195px;overflow:auto" aria-live="polite"></div>
+        <div class="rust-check-row">
+          <span id="rs-device"></span>
+          <button id="rs-verify" type="button" class="pmode-btn" onclick="startRustAutoSetup(true)">Проверить без загрузки</button>
+        </div>
       </div>
 
       <div class="rust-llm-row">
         <div style="font-weight:700; margin-bottom:6px;">🌐 Переводчик текста (выберите удобный вариант):</div>
         <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:8px;">
-          <input type="password" id="rs-quick-api-key" placeholder="Облачный API-ключ (ModuleAPI / DeepSeek / OpenRouter)..." style="flex:1; min-width:210px; padding:6px 10px; border-radius:8px; border:1px solid rgba(255,255,255,0.16); background:rgba(0,0,0,0.35); color:#fff; font-size:12px;" />
+          <label id="quick-key-provider" for="rs-quick-api-key">Адрес API из настроек</label>
+          <input type="password" id="rs-quick-api-key" autocomplete="off" oninput="bindKeyDraft(this)" placeholder="Облачный API-ключ..." style="flex:1; min-width:210px; padding:6px 10px; border-radius:8px; border:1px solid rgba(255,255,255,0.16); background:rgba(0,0,0,0.35); color:#fff; font-size:12px;" />
           <button type="button" class="pmode-btn" onclick="saveQuickRustApiKey()">💾 Сохранить ключ</button>
           <span id="rs-key-status" style="font-size:11.5px; color:#94a3b8;"></span>
         </div>
@@ -19971,7 +19766,7 @@ Style & Localization Guidelines:
       const fullReady = Boolean(healthData?.engines_ready);
       const onnxHint = document.getElementById("topbar-ai-onnx-hint");
       if (onnxHint) {
-        onnxHint.textContent = fullReady ? `ONNX: ${readyCnt}/6 готовы` : `Установить ONNX (${readyCnt}/6)`;
+        onnxHint.textContent = fullReady ? `ONNX: ${readyCnt}/6 готовы` : `Проверить ONNX (${readyCnt}/6)`;
         onnxHint.style.color = fullReady ? "var(--text-muted)" : "var(--amber)";
       }
       if (btn) {
@@ -19994,13 +19789,41 @@ Style & Localization Guidelines:
       document.getElementById("rs-card-cpu")?.classList.toggle("selected", _rustSetupProfile === "cpu");
     }
 
+    let _deviceRefresh = null;
+    function watchDeviceQueue() {
+      if (_deviceRefresh) return;
+      _deviceRefresh = setInterval(() => {
+        if (!document.getElementById("rust-setup-modal")?.classList.contains("open")) {
+          clearInterval(_deviceRefresh);
+          _deviceRefresh = null;
+        } else if (!_rustSetupPollTimer) {
+          refreshRustSetupStatus(false);
+        }
+      }, 3000);
+    }
+
     function openRustSetupModal() {
+      watchDeviceQueue();
       document.getElementById("rust-setup-modal")?.classList.add("open");
       refreshRustSetupStatus(false);
     }
 
     function closeRustSetupModal() {
       document.getElementById("rust-setup-modal")?.classList.remove("open");
+    }
+
+    function deviceQueueText(device) {
+      const queue = device?.queued || [];
+      const current = device?.owner ? "Сейчас — " + device.owner : "Локальный движок свободен";
+      return queue.length ? current + ". После текущего шага — " + queue[0] + " (в очереди " + queue.length + ")" : current;
+    }
+
+    function modelCheckText(model) {
+      const result = flag => flag === true ? "✓" : flag === false ? "ошибка" : "—";
+      const details = model.error || model.fallback_reason || "";
+      const provider = (model.provider || "").replace("ExecutionProvider", "");
+      return [model.filename, model.present ? "найден" : "нет файла", "SHA-256 " + result(model.checksum_ok),
+        "запуск " + result(model.inference_ok), provider, details].filter(Boolean).join(" · ");
     }
 
     function renderRustSetupData(st, isAutoCheck) {
@@ -20024,10 +19847,10 @@ Style & Localization Guidelines:
 
       const oEl = document.getElementById("rs-chk-ort");
       if (st.cuda_dlls_ready) {
-        oEl.textContent = "✓ Готов (CUDA 13 + cuDNN)";
+        oEl.textContent = "Обнаружены библиотеки CUDA";
         oEl.className = "rust-badge-ok";
       } else if (st.ort_dll_ready) {
-        oEl.textContent = "✓ Готов (CPU / базовый)";
+        oEl.textContent = "Обнаружен ONNX Runtime";
         oEl.className = "rust-badge-ok";
       } else {
         oEl.textContent = "⬇ Требуется загрузка";
@@ -20037,15 +19860,20 @@ Style & Localization Guidelines:
       const mCnt = st.models_ready_count ?? 0;
       const mTot = st.models_total_count ?? 6;
       const mEl = document.getElementById("rs-chk-models");
-      mEl.textContent = mCnt >= mTot ? `✓ Все готовы (${mCnt}/${mTot})` : `⬇ Установлено ${mCnt} из ${mTot}`;
+      mEl.textContent = `Найдено ${st.models_present_count ?? 0} · готово ${mCnt}/${mTot}`;
+      document.getElementById("rs-model-checks").textContent = [
+        ...(st.models || []).map(modelCheckText), ...(st.cleaner_warnings || []).map(w => "⚠ " + w)
+      ].join("\n");
+      document.getElementById("rs-device").textContent = deviceQueueText(st.device);
+      document.getElementById("rs-verify").disabled = st.progress?.status === "running";
       mEl.className = mCnt >= mTot ? "rust-badge-ok" : "rust-badge-todo";
 
       const ovEl = document.getElementById("rs-overall-badge");
       if (!st.needs_setup) {
-        ovEl.textContent = st.cuda_dlls_ready ? "✓ Всё готово (CUDA GPU)" : "✓ Всё готово";
+        ovEl.textContent = "✓ Проверено · " + [...new Set(st.models.map(m => m.provider.replace("ExecutionProvider", "")))].join(", ");
         ovEl.className = "rust-badge-ok";
       } else {
-        ovEl.textContent = "Требуется первичная загрузка моделей";
+        ovEl.textContent = st.needs_verification ? "Файлы найдены, требуется проверка" : "Проверьте комплект моделей";
         ovEl.className = "rust-badge-todo";
       }
 
@@ -20086,24 +19914,28 @@ Style & Localization Guidelines:
 
       if (prog.status === "running") {
         startBtn.disabled = true;
-        startBtn.textContent = "⏳ Идёт автоматическая загрузка и настройка...";
+        startBtn.textContent = prog.phase || "Выполняется настройка…";
         cancelBtn.style.display = "inline-flex";
         ensureRustSetupPolling();
       } else {
         startBtn.disabled = false;
         cancelBtn.style.display = "none";
-        if (!st.needs_setup && (_rustSetupProfile !== "cuda" || st.cuda_dlls_ready)) {
+        if (st.needs_verification) {
+          startBtn.textContent = "Проверить шесть моделей без загрузки";
+          startBtn.onclick = () => startRustAutoSetup(true);
+        } else if (!st.needs_setup && (_rustSetupProfile !== "cuda" || st.cuda_dlls_ready)) {
           startBtn.textContent = "✨ Всё установлено — закрыть и начать работу";
           startBtn.onclick = closeRustSetupModal;
         } else {
           startBtn.textContent = prog.status === "cancelled" || prog.status === "error"
             ? "🔄 Продолжить докачку с того же места"
             : "🚀 Скачать и настроить всё автоматически (в 1 клик)";
-          startBtn.onclick = startRustAutoSetup;
+          startBtn.onclick = () => startRustAutoSetup();
         }
       }
 
       if (isAutoCheck && (st.needs_setup || prog.status === "running")) {
+        watchDeviceQueue();
         document.getElementById("rust-setup-modal")?.classList.add("open");
       }
     }
@@ -20128,17 +19960,17 @@ Style & Localization Guidelines:
         if (!st || (pStatus !== "running")) {
           clearInterval(_rustSetupPollTimer);
           _rustSetupPollTimer = null;
+          if (pStatus === "completed" || pStatus === "error") await loadHealth(true);
           if (pStatus === "completed") {
-            await loadHealth(true);
             if (typeof sayMiko === "function") {
-              sayMiko("Ура-а! Все нейросети и ускорение видеокарты установлены! Можешь открывать мангу~ 🦊✨");
+              sayMiko("Все шесть моделей прошли проверку. " + (st.progress.active_ep || ""));
             }
           }
         }
       }, 800);
     }
 
-    async function startRustAutoSetup() {
+    async function startRustAutoSetup(verifyOnly = false) {
       const startBtn = document.getElementById("rs-btn-start");
       if (startBtn) startBtn.disabled = true;
       document.getElementById("rs-progress-box")?.classList.add("visible");
@@ -20146,7 +19978,7 @@ Style & Localization Guidelines:
         const res = await fetch("/setup/install", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ profile: _rustSetupProfile })
+          body: JSON.stringify({ profile: _rustSetupProfile, verify_only: verifyOnly === true })
         });
         if (!res.ok) {
           const err = await res.json().catch(() => ({}));
@@ -20170,6 +20002,8 @@ Style & Localization Guidelines:
     }
 
     async function saveQuickRustApiKey() {
+      if (!syncProviderDraft()) return;
+      const url = document.getElementById("inp-unsloth-url").value.trim();
       const inp = document.getElementById("rs-quick-api-key");
       const key = (inp?.value || "").trim();
       if (!key) return;
@@ -20177,7 +20011,7 @@ Style & Localization Guidelines:
         const res = await fetch("/settings", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ unsloth_api_key: key })
+          body: JSON.stringify({ unsloth_url: url, unsloth_api_key: key })
         });
         if (res.ok) {
           inp.value = "";

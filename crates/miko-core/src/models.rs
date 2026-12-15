@@ -33,8 +33,13 @@ pub struct TextBlock {
     pub original_text: String,
     #[serde(default)]
     pub romaji_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub romaji_source: Option<String>,
     #[serde(default)]
     pub translated_text: String,
+    /// A local model produced the draft. Keep it out of future hybrid cloud context.
+    #[serde(default)]
+    pub translation_local: bool,
     #[serde(default)]
     pub is_free_text: bool,
     #[serde(default)]
@@ -110,7 +115,9 @@ impl Default for TextBlock {
             confidence: 1.0,
             original_text: String::new(),
             romaji_text: String::new(),
+            romaji_source: None,
             translated_text: String::new(),
+            translation_local: false,
             is_free_text: false,
             is_deleted: false,
             font_size: None,
@@ -427,6 +434,51 @@ fn default_prompt_preset_id() -> String {
 }
 
 impl AppConfig {
+    pub const MAX_BATCH_PAGES: u32 = 100;
+    pub fn batch_size(value: u32) -> u32 {
+        value.clamp(1, Self::MAX_BATCH_PAGES)
+    }
+
+    pub fn update_provider(
+        &mut self,
+        url: Option<&str>,
+        key: Option<&str>,
+        clear: bool,
+    ) -> Result<(), &'static str> {
+        use crate::security::provider_origin;
+        let next = url.unwrap_or(&self.unsloth_url).trim();
+        let origin = provider_origin(next);
+        let replacement = key.map(str::trim).filter(|s| !s.is_empty());
+        if origin.is_none() && (!next.is_empty() || (!clear && replacement.is_some())) {
+            return Err("Укажите адрес API с http:// или https:// без логина, пароля, параметров и фрагмента");
+        }
+        if clear || origin.is_none() || origin != provider_origin(&self.unsloth_url) {
+            self.unsloth_api_key.clear();
+        }
+        if let Some(secret) = replacement.filter(|_| !clear) {
+            self.unsloth_api_key = secret.to_owned();
+        }
+        self.unsloth_url = next.to_owned();
+        Ok(())
+    }
+
+    /// A stale cloud model or a per-request override must not bypass the offline profile.
+    pub fn translation_snapshot(&self) -> Self {
+        let mut cfg = self.clone();
+        if cfg
+            .translation_profile
+            .trim()
+            .eq_ignore_ascii_case("local_only")
+        {
+            cfg.unsloth_url.clear();
+            cfg.unsloth_api_key.clear();
+            cfg.cloud_only_no_local_fallback = false;
+        } else if cfg.cloud_only_no_local_fallback {
+            cfg.preflight_nsfw_split = false;
+        }
+        cfg
+    }
+
     pub fn resolve_default_font_path(&self, base_dir: &Path) -> Option<std::path::PathBuf> {
         let f = self.default_font.trim();
         if f.is_empty() || f.eq_ignore_ascii_case("auto") {
@@ -507,6 +559,14 @@ impl AppConfig {
                 serde_json::json!(self.selected_model),
             );
             obj.insert("unsloth_url".into(), serde_json::json!(self.unsloth_url));
+            if self.unsloth_api_key.is_empty() {
+                obj.remove("unsloth_api_key_origin");
+            } else {
+                obj.insert(
+                    "unsloth_api_key_origin".into(),
+                    serde_json::json!(crate::security::provider_origin(&self.unsloth_url)),
+                );
+            }
             obj.insert(
                 "unsloth_api_key".into(),
                 serde_json::json!(self.unsloth_api_key),
@@ -693,11 +753,18 @@ impl AppConfig {
         if let Some(v) = pick_str("selected_model") {
             cfg.selected_model = v;
         }
-        if let Some(v) = pick_str("unsloth_url") {
-            cfg.unsloth_url = v;
-        }
-        if let Some(v) = pick_str("unsloth_api_key") {
-            cfg.unsloth_api_key = v;
+        if let Some(url) = pick_str("unsloth_url") {
+            if let Some(origin) = crate::security::provider_origin(&url) {
+                cfg.unsloth_url = url.trim().to_owned();
+                // Legacy files store the pair without an origin. Bind that pair
+                // on the next save. Reject a changed URL in already bound files.
+                if obj
+                    .get("unsloth_api_key_origin")
+                    .is_none_or(|saved| saved.as_str() == Some(origin.as_str()))
+                {
+                    cfg.unsloth_api_key = pick_str("unsloth_api_key").unwrap_or_default();
+                }
+            }
         }
         if let Some(v) = pick_bool("auto_save_web_pages") {
             cfg.auto_save_web_pages = v;
@@ -744,7 +811,7 @@ impl AppConfig {
             cfg.overflow_mode = v;
         }
         if let Some(v) = pick_u32("batch_pages") {
-            cfg.batch_pages = v.clamp(1, 200);
+            cfg.batch_pages = Self::batch_size(v);
         }
         if let Some(v) = pick_str("translation_profile") {
             cfg.translation_profile = v;
@@ -856,6 +923,10 @@ impl AppConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FolderJobState {
+    #[serde(default)]
+    pub sequence: u64,
+    #[serde(default)]
+    pub published: Vec<PublishedPage>,
     pub status: String,
     pub total: usize,
     pub done: usize,
@@ -879,9 +950,18 @@ pub struct FolderJobState {
     pub live: serde_json::Value,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublishedPage {
+    pub filename: String,
+    pub revision: u64,
+    pub missing_blocks: usize,
+}
+
 impl Default for FolderJobState {
     fn default() -> Self {
         Self {
+            sequence: 0,
+            published: Vec::new(),
             status: "idle".to_string(),
             total: 0,
             done: 0,
@@ -905,7 +985,7 @@ impl Default for FolderJobState {
 }
 
 #[inline]
-fn is_cjk_kana_or_hangul_char(ch: char) -> bool {
+pub fn is_cjk_kana_or_hangul_char(ch: char) -> bool {
     let cp = ch as u32;
     (0x3040..=0x30FF).contains(&cp)
         || (0x31F0..=0x31FF).contains(&cp)
@@ -913,6 +993,8 @@ fn is_cjk_kana_or_hangul_char(ch: char) -> bool {
         || (0x4E00..=0x9FFF).contains(&cp)
         || (0x3400..=0x4DBF).contains(&cp)
         || (0xF900..=0xFAFF).contains(&cp)
+        || (0x20000..=0x323af).contains(&cp)
+        || (0x3005..=0x3007).contains(&cp)
         || (0xAC00..=0xD7AF).contains(&cp)
         || (0x1100..=0x11FF).contains(&cp)
         || (0x3130..=0x318F).contains(&cp)
@@ -921,6 +1003,17 @@ fn is_cjk_kana_or_hangul_char(ch: char) -> bool {
 /// Возвращает `true`, если в строке присутствует хотя бы один японский, китайский или корейский символ.
 pub fn has_cjk_kana_or_hangul(text: &str) -> bool {
     text.chars().any(is_cjk_kana_or_hangul_char)
+}
+
+/// A partial transcription must never count as a translated page.
+pub fn complete_romaji(text: &str) -> bool {
+    !has_cjk_kana_or_hangul(text)
+        && text
+            .chars()
+            .any(|c| c.is_ascii_alphabetic() || "ĀāĪīŪūĒēŌō".contains(c))
+        && text
+            .chars()
+            .all(|c| !c.is_alphabetic() || c.is_ascii_alphabetic() || "ĀāĪīŪūĒēŌō".contains(c))
 }
 
 /// Проверяет, написан ли исходный текст блока уже на целевом языке (или состоит только из цифр),

@@ -1,0 +1,36 @@
+name: Windows checks
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20.20.2'
+      - run: rustup toolchain install 1.100.0 --profile minimal --component clippy
+      - run: ./tools/prepare_ci_fonts.ps1
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: node crates/miko-server/tests/reliability-ui.cjs
+      - run: cargo build --locked --release -p miko-server
+      - name: Check embedded studio
+        run: |
+          node -e "const fs=require('node:fs'); if (!fs.readFileSync('target/release/miko-studio-rs.exe').includes(fs.readFileSync('web_studio.html'))) throw Error('embedded UI mismatch')"
+      - name: Process, edit and resume an offline chapter
+        run: cargo run --locked --release -p miko-server --example chapter_bench -- 25
+      - name: Unpack and verify the portable studio
+        run: ./tools/package_release.ps1 -Mode Lite -SkipBuild -OutputDir target/ci-lite

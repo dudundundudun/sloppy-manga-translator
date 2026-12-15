@@ -1,10 +1,19 @@
+mod batch_plan;
 pub mod bootstrap;
+mod chapter_book;
 pub mod compat;
+mod folder_index;
 pub mod folder_job;
 pub mod fonts;
+mod job_progress;
 pub mod llm_hub;
 mod page_store;
+mod readings;
 pub mod studio;
+mod translation;
+mod updates;
+pub mod verification;
+mod web_jobs;
 pub mod win_dialog;
 
 pub const EMBEDDED_WEB_STUDIO_HTML: &str = include_str!("../../../web_studio.html");
@@ -56,7 +65,9 @@ pub struct AppState {
     pub db: StudioDb,
     pub config: RwLock<AppConfig>,
     pub folder_job: RwLock<FolderJobState>,
+    pub download_slot: Arc<tokio::sync::Mutex<()>>,
     pub folder_slot: Arc<tokio::sync::Mutex<()>>,
+    web_jobs: web_jobs::Registry,
     pub folder_tx: watch::Sender<u64>,
     pub allowed_roots: AllowedRoots,
     pub available_fonts: RwLock<Vec<FontInfo>>,
@@ -86,7 +97,9 @@ impl AppState {
         let t0 = Instant::now();
         let db_path = base_dir.join(".miko").join("miko_studio.db");
         let db = StudioDb::open(&db_path)?;
-        let _ = db.purge_refusal_cache(is_refusal_response);
+        if let Err(err) = db.purge_refusal_cache(is_refusal_response) {
+            tracing::warn!("Не удалось обновить кэш переводов: {err}");
+        }
         let cfg = AppConfig::load_defaults_from_config_json(&base_dir);
         if !cfg.glossary.is_empty() && db.load_glossary("global")?.is_empty() {
             let _ = db.replace_glossary("global", &cfg.glossary);
@@ -113,7 +126,9 @@ impl AppState {
             db,
             config: RwLock::new(cfg),
             folder_job: RwLock::new(FolderJobState::default()),
+            download_slot: Default::default(),
             folder_slot: Arc::new(tokio::sync::Mutex::new(())),
+            web_jobs: Default::default(),
             folder_tx,
             allowed_roots,
             available_fonts: RwLock::new(fonts),
@@ -162,7 +177,9 @@ impl AppState {
             db,
             config: RwLock::new(cfg),
             folder_job: RwLock::new(FolderJobState::default()),
+            download_slot: Default::default(),
             folder_slot: Arc::new(tokio::sync::Mutex::new(())),
+            web_jobs: Default::default(),
             folder_tx,
             allowed_roots,
             available_fonts: RwLock::new(fonts),
@@ -235,6 +252,7 @@ impl AppState {
 
 pub fn prompt_config_from_app(cfg: &AppConfig) -> PromptConfig {
     PromptConfig {
+        split_nsfw_phrases_to_local: cfg.preflight_nsfw_split,
         anti_censorship: cfg.anti_censorship_prompt,
         anti_censorship_custom_prompt: cfg.anti_censorship_custom_prompt.clone(),
         custom_system_prompt: cfg.custom_system_prompt.clone(),
@@ -393,7 +411,8 @@ struct HealthResponse {
     ui_settings: Value,
     glossary: Vec<GlossaryEntry>,
     glossary_count: usize,
-    supported_source_langs: [&'static str; 4],
+    supported_source_langs: Vec<&'static str>,
+    ocr_capabilities: miko_ocr::OcrCapabilities,
     default_target_lang: &'static str,
     supported_target_langs: [&'static str; 3],
     easyocr_installed: bool,
@@ -534,9 +553,11 @@ async fn health_check(State(state): State<Arc<AppState>>) -> Json<HealthResponse
     let gguf_models = state.translator.llamacpp().list_local_gguf_models();
     let ui_models = build_ui_model_entries(&cfg, &[], &gguf_models);
 
+    let ocr_capabilities = miko_ocr::OcrCapabilities::inspect(&state.base_dir);
+    let ready = verification::ready_count(&state.base_dir);
     Json(HealthResponse {
         status: "ready",
-        engines_ready: inv.models.len() >= bootstrap::REQUIRED_ONNX_MODELS.len()
+        engines_ready: ready >= bootstrap::REQUIRED_ONNX_MODELS.len()
             && inv.ort_dylib_path.is_some(),
         runtime: "rust",
         version: APP_VERSION_RS,
@@ -544,7 +565,7 @@ async fn health_check(State(state): State<Arc<AppState>>) -> Json<HealthResponse
             cuda_available: inv.cuda_ep_compiled,
             cuda_ep_compiled: inv.cuda_ep_compiled,
             directml_ep_compiled: inv.directml_ep_compiled,
-            onnx_ready_count: inv.models.len(),
+            onnx_ready_count: ready,
             device_name: dev_badge,
             runtime_note: "Phase 5 Full Rust Studio (Batch Folder + SSE + OCR + Cleaner + Translator + Renderer)",
         },
@@ -607,7 +628,8 @@ async fn health_check(State(state): State<Arc<AppState>>) -> Json<HealthResponse
         ui_settings: cfg.ui_settings,
         glossary: global_glossary,
         glossary_count,
-        supported_source_langs: ["auto", "ja", "ko", "zh"],
+        supported_source_langs: if ocr_capabilities.japanese{vec!["auto","ja"]}else{vec![]},
+        ocr_capabilities,
         default_target_lang: "en",
         supported_target_langs: ["en", "ru", "romaji"],
         easyocr_installed: false,
@@ -649,12 +671,15 @@ async fn get_models(
     if q.refresh == Some(true) && !cloud_url.is_empty() {
         let endpoint = format!("{cloud_url}/models");
         let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(7))
             .connect_timeout(Duration::from_secs(5));
         if miko_core::security::is_loopback_http_url(&endpoint) {
             builder = builder.no_proxy();
         }
-        let client = builder.build().unwrap_or_default();
+        let Ok(client) = builder.build() else {
+            return Json(json!({"status":"error","detail":"Не удалось создать клиент API"}));
+        };
         let mut req = client.get(&endpoint);
         if !cfg.unsloth_api_key.trim().is_empty() {
             req = req.bearer_auth(cfg.unsloth_api_key.trim());
@@ -667,7 +692,8 @@ async fn get_models(
                         for item in arr {
                             if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
                                 let clean = id.trim();
-                                if !clean.is_empty() {
+                                let key = cfg.unsloth_api_key.trim();
+                                if !clean.is_empty() && (key.is_empty() || !clean.contains(key)) {
                                     det.push(clean.to_string());
                                 }
                             }
@@ -693,12 +719,11 @@ async fn get_models(
             }
             Ok(resp) => {
                 let code = resp.status().as_u16();
-                let body = resp.text().await.unwrap_or_default();
-                let snippet: String = body.chars().take(120).collect();
-                unsloth_status["error"] = json!(format!("HTTP {code}: {}", snippet.trim()));
+                // Gateways can reflect credentials or user data in error bodies.
+                unsloth_status["error"] = json!(format!("HTTP {code}"));
             }
-            Err(e) => {
-                unsloth_status["error"] = json!(format!("Нет ответа шлюза: {e}"));
+            Err(_) => {
+                unsloth_status["error"] = json!("Нет ответа шлюза");
             }
         }
     }
@@ -930,21 +955,18 @@ async fn update_settings(
                 .into_response();
         }
     }
-    let mut cfg = state.config.write().unwrap_or_else(|e| e.into_inner());
+    let mut stored = state.config.write().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = stored.clone();
+    if let Err(detail) = cfg.update_provider(
+        payload.unsloth_url.as_deref(),
+        payload.unsloth_api_key.as_deref(),
+        payload.clear_api_key == Some(true),
+    ) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "detail": detail }))).into_response();
+    }
     if let Some(m) = payload.selected_model.or(payload.model) {
         if !m.trim().is_empty() {
             cfg.selected_model = m.trim().to_string();
-        }
-    }
-    if let Some(u) = payload.unsloth_url {
-        cfg.unsloth_url = u.trim().to_string();
-    }
-    if payload.clear_api_key == Some(true) {
-        cfg.unsloth_api_key.clear();
-    } else if let Some(k) = payload.unsloth_api_key {
-        let trimmed = k.trim();
-        if !trimmed.is_empty() {
-            cfg.unsloth_api_key = trimmed.to_string();
         }
     }
     if let Some(pm) = payload.pipeline_mode {
@@ -1019,9 +1041,6 @@ async fn update_settings(
             cfg.hf_token = trimmed.to_string();
         }
     }
-    state
-        .translator
-        .set_local_runtime_options(cfg.local_num_ctx, cfg.llamacpp_n_cpu_moe);
     if let Some(tfm) = payload.text_filter_mode {
         cfg.text_filter_mode = tfm;
     }
@@ -1056,7 +1075,7 @@ async fn update_settings(
         cfg.overflow_mode = v;
     }
     if let Some(v) = payload.batch_pages {
-        cfg.batch_pages = v.clamp(1, 200);
+        cfg.batch_pages = AppConfig::batch_size(v);
     }
     if let Some(v) = payload.auto_save_web_pages {
         cfg.auto_save_web_pages = v;
@@ -1080,7 +1099,18 @@ async fn update_settings(
         }
     }
 
-    state.persist_config_if_enabled(&cfg);
+    if state.persist_config && cfg.save_to_config_json(&state.base_dir).is_err() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"detail":"Настройки не сохранены. Проверьте доступ к config.json."})),
+        )
+            .into_response();
+    }
+    state
+        .translator
+        .set_local_runtime_options(cfg.local_num_ctx, cfg.llamacpp_n_cpu_moe);
+    *stored = cfg;
+    let cfg = &*stored;
 
     Json(json!({
         "status": "ok",
@@ -1284,7 +1314,7 @@ async fn post_test_prompt(
         .config
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .clone();
+        .translation_snapshot();
     let global_g = state
         .db
         .load_glossary("global")
@@ -1313,6 +1343,7 @@ async fn post_test_prompt(
         .unwrap_or_else(|| cfg.selected_model.clone());
     let canon_overrides = state.db.load_canon_overrides("en").unwrap_or_default();
     let prompt_cfg = PromptConfig {
+        split_nsfw_phrases_to_local: cfg.preflight_nsfw_split,
         anti_censorship: payload
             .anti_censorship_prompt
             .unwrap_or(cfg.anti_censorship_prompt),
@@ -1456,8 +1487,9 @@ async fn get_diagnostics(State(state): State<Arc<AppState>>) -> Json<Value> {
         "startup_ms": state.startup_ms,
         "uptime_ms": state.started_at.elapsed().as_millis(),
         "fonts_count": state.get_available_fonts().len(),
-        "onnx_ready_count": inv.models.len(),
+        "onnx_ready_count": verification::ready_count(&state.base_dir),
         "onnx_models": inv.models,
+        "device": state.translator.llamacpp().device_status(),
         "cuda_ep_compiled": inv.cuda_ep_compiled,
         "directml_ep_compiled": inv.directml_ep_compiled,
         "sqlite": {
@@ -1617,7 +1649,8 @@ struct OcrRustPayload {
     image_path: String,
     detect_free_text: Option<bool>,
     text_filter_mode: Option<String>,
-    rtl: Option<bool>,
+    #[serde(flatten)]
+    source: miko_ocr::SourceOptions,
     skip_sfx: Option<bool>,
     skip_sighs: Option<bool>,
     min_text_length: Option<usize>,
@@ -1663,7 +1696,7 @@ async fn run_ocr_rust(
         min_text_length: payload
             .min_text_length
             .unwrap_or((cfg.min_text_length as usize).max(1)),
-        rtl: payload.rtl.unwrap_or(true),
+        rtl: payload.source.resolve().rtl,
         skip_sfx: payload.skip_sfx.unwrap_or(cfg.skip_sfx),
         skip_sighs: payload.skip_sighs.unwrap_or(cfg.skip_sighs),
         ..Default::default()
@@ -1672,6 +1705,10 @@ async fn run_ocr_rust(
     let st_clone = state.clone();
 
     let res = tokio::task::spawn_blocking(move || {
+        let _device = st_clone
+            .translator
+            .llamacpp()
+            .acquire_device_blocking("Студия · OCR");
         let mut guard = st_clone
             .ocr_engine
             .lock()
@@ -1694,6 +1731,7 @@ async fn run_ocr_rust(
             "width": page.width,
             "height": page.height,
             "timings": page.timings,
+            "ocr": payload.source.resolve(),
             "blocks": page.blocks,
         }))
         .into_response(),
@@ -1795,6 +1833,10 @@ async fn run_clean_rust(
         let blocks = match supplied_blocks {
             Some(b) if !b.is_empty() => b,
             _ => {
+                let _device = st_clone
+                    .translator
+                    .llamacpp()
+                    .acquire_device_blocking("Студия · OCR");
                 let mut ocr_guard = st_clone
                     .ocr_engine
                     .lock()
@@ -1813,6 +1855,10 @@ async fn run_clean_rust(
             }
         };
 
+        let _device = st_clone
+            .translator
+            .llamacpp()
+            .acquire_device_blocking("Студия · очистка");
         let mut clean_guard = st_clone
             .cleaner_engine
             .lock()
@@ -1906,24 +1952,33 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/retranslate_single_block",
             post(studio::retranslate_single_block),
         )
-        .route("/translate", post(studio::translate_page))
+        .route(
+            "/translate",
+            post(studio::translate_page)
+                .layer(axum::extract::DefaultBodyLimit::max(34 * 1024 * 1024)),
+        )
+        .route(
+            "/translate/jobs",
+            post(web_jobs::submit)
+                .get(web_jobs::status)
+                .delete(web_jobs::cancel)
+                .layer(axum::extract::DefaultBodyLimit::max(web_jobs::MAX_BODY)),
+        )
         .route("/translate_page_file", post(studio::translate_page_file))
         .route("/save_edited_page", post(studio::save_edited_page))
         .route("/page_blocks", post(folder_job::page_blocks))
-        .route("/page_romaji", post(folder_job::page_romaji))
+        .route("/page_romaji", post(readings::page_romaji))
         .route(
             "/translate_manual_region",
             post(folder_job::translate_manual_region),
         )
         .route("/translate_folder", post(folder_job::translate_folder))
+        .route("/folder_render", post(chapter_book::render_folder))
         .route("/folder_stop", post(folder_job::folder_stop))
         .route("/folder_control", post(folder_job::folder_control))
-        .route(
-            "/folder_find_replace",
-            post(folder_job::folder_find_replace),
-        )
+        .route("/folder_find_replace", post(chapter_book::find))
         .route("/folder_report", get(folder_job::folder_report))
-        .route("/chapter_book", get(folder_job::chapter_book))
+        .route("/chapter_book", get(chapter_book::get))
         .route("/fonts/catalog", get(fonts::get_fonts_catalog))
         .route("/fonts/file", get(fonts::serve_font_file))
         .route("/fonts/open_folder", post(fonts::open_fonts_folder))
@@ -1952,13 +2007,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/llamacpp/warmup", post(llm_hub::post_llamacpp_warmup))
         .route("/model_storage", get(compat::get_model_storage))
         .route("/delete_model", post(compat::post_delete_model))
-        .route("/ux_telemetry/record", post(compat::ux_telemetry_record))
-        .route("/ux_telemetry/report", get(compat::ux_telemetry_report))
+        .route("/ux_telemetry/record", post(compat::telemetry_disabled))
+        .route("/ux_telemetry/report", get(compat::telemetry_disabled))
         .route(
             "/ux_telemetry/open_report",
-            post(compat::ux_telemetry_open_report),
+            post(compat::telemetry_disabled),
         )
-        .route("/ux_telemetry/clear", post(compat::ux_telemetry_clear))
+        .route("/ux_telemetry/clear", post(compat::telemetry_disabled))
         .route("/diagnostics", get(get_diagnostics))
         .route("/diagnostics/report", get(compat::get_diagnostics_report))
         .route(
@@ -1973,10 +2028,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/open_folder_report", post(compat::open_folder_report))
         .route("/folder_clean_noise", post(compat::folder_clean_noise))
         .route("/shorten_block_text", post(compat::shorten_block_text))
-        .route("/chapter_book/import", post(compat::chapter_book_import))
+        .route(
+            "/chapter_book/import",
+            post(chapter_book::import)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         .route(
             "/chapter_book/proofread",
-            post(compat::chapter_book_proofread),
+            post(chapter_book::proofread)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
         .route("/chapter_qa_check", post(compat::chapter_qa_check))
         .route("/chapter_qa_autofix", post(compat::chapter_qa_autofix))

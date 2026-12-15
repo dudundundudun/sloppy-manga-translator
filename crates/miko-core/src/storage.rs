@@ -89,12 +89,22 @@ impl StudioDb {
     }
 
     pub fn get_cached_translation(&self, cache_key: &str) -> Result<Option<String>, StorageError> {
+        Ok(self
+            .get_cached_translation_with_model(cache_key)?
+            .map(|(text, _)| text))
+    }
+
+    pub fn get_cached_translation_with_model(
+        &self,
+        cache_key: &str,
+    ) -> Result<Option<(String, String)>, StorageError> {
         let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt =
-            guard.prepare("SELECT translated_text FROM translation_cache WHERE cache_key = ?1")?;
+        let mut stmt = guard.prepare(
+            "SELECT translated_text, model_id FROM translation_cache WHERE cache_key = ?1",
+        )?;
         let mut rows = stmt.query(params![cache_key])?;
         if let Some(row) = rows.next()? {
-            Ok(Some(row.get(0)?))
+            Ok(Some((row.get(0)?, row.get(1)?)))
         } else {
             Ok(None)
         }
@@ -211,31 +221,67 @@ impl StudioDb {
         }
     }
 
+    /// Run a policy migration once. A failed pass leaves its old version in place.
+    /// New translations are also checked by the client on both lookup and insertion.
     pub fn purge_refusal_cache<F: Fn(&str) -> bool>(
         &self,
         is_bad: F,
     ) -> Result<usize, StorageError> {
-        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut bad_keys: Vec<String> = Vec::new();
+        const POLICY: i64 = 1;
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS cache_maintenance (
+            name TEXT PRIMARY KEY, version INTEGER NOT NULL
+        )",
+        )?;
+        let applied: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(version),0) FROM cache_maintenance WHERE name='refusals'",
+            [],
+            |row| row.get(0),
+        )?;
+        if applied >= POLICY {
+            return Ok(0);
+        }
+        let mut removed = 0;
         {
-            let mut stmt =
-                guard.prepare("SELECT cache_key, translated_text FROM translation_cache")?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let k: String = row.get(0)?;
-                let txt: String = row.get(1)?;
-                if txt.trim().is_empty() || is_bad(&txt) {
-                    bad_keys.push(k);
+            let mut scan=tx.prepare("SELECT rowid, translated_text FROM translation_cache WHERE rowid > ?1 ORDER BY rowid LIMIT 512")?;
+            let mut delete = tx.prepare("DELETE FROM translation_cache WHERE rowid=?1")?;
+            let mut cursor = i64::MIN;
+            loop {
+                let mut reject = Vec::new();
+                let mut seen = 0;
+                {
+                    let mut rows = scan.query([cursor])?;
+                    while let Some(row) = rows.next()? {
+                        cursor = row.get(0)?;
+                        let text = row.get_ref(1)?.as_str().map_err(|e| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                1,
+                                rusqlite::types::Type::Text,
+                                Box::new(e),
+                            )
+                        })?;
+                        if text.trim().is_empty() || is_bad(text) {
+                            reject.push(cursor);
+                        }
+                        seen += 1;
+                    }
+                }
+                for rowid in reject {
+                    removed += delete.execute([rowid])?;
+                }
+                if seen < 512 {
+                    break;
                 }
             }
         }
-        for k in &bad_keys {
-            guard.execute(
-                "DELETE FROM translation_cache WHERE cache_key = ?1",
-                params![k],
-            )?;
-        }
-        Ok(bad_keys.len())
+        tx.execute(
+            "INSERT OR REPLACE INTO cache_maintenance(name,version) VALUES('refusals',?1)",
+            [POLICY],
+        )?;
+        tx.commit()?;
+        Ok(removed)
     }
 
     pub fn load_canon_overrides(&self, lang: &str) -> Result<Vec<CanonOverride>, StorageError> {
@@ -305,5 +351,35 @@ impl StudioDb {
             page_state_rows: p_rows.max(0) as usize,
             canon_override_rows: c_rows.max(0) as usize,
         })
+    }
+}
+
+#[cfg(test)]
+mod maintenance_tests {
+    use super::*;
+    #[test]
+    fn refusal_cleanup_is_paged_and_versioned() {
+        let db = StudioDb::open_in_memory().unwrap();
+        for i in 0..1031 {
+            db.put_cached_translation(
+                &i.to_string(),
+                "src",
+                "en",
+                if i % 3 == 0 { "bad" } else { "ok" },
+                "model",
+            )
+            .unwrap();
+        }
+        assert_eq!(db.purge_refusal_cache(|s| s == "bad").unwrap(), 344);
+        assert_eq!(
+            db.purge_refusal_cache(|_| panic!("old rows scanned twice"))
+                .unwrap(),
+            0
+        );
+        assert!(db.get_cached_translation("1029").unwrap().is_none());
+        assert_eq!(
+            db.get_cached_translation("1030").unwrap().as_deref(),
+            Some("ok")
+        );
     }
 }

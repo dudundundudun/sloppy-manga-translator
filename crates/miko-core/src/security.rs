@@ -41,6 +41,7 @@ pub const PRIVILEGED_ENDPOINTS: &[&str] = &[
     "/pull_model",
     "/model_stack",
     "/folder_find_replace",
+    "/folder_render",
     "/folder_clean_noise",
     "/open_folder_report",
     "/chapter_book",
@@ -100,6 +101,22 @@ fn is_trusted_local_hostname(host: &str) -> bool {
         .trim_end_matches('.')
         .to_ascii_lowercase();
     matches!(clean.as_str(), "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Canonical HTTP origin, including a port only when it differs from the
+/// scheme default. Base URLs are public settings, not a place for credentials.
+pub fn provider_origin(raw: &str) -> Option<String> {
+    let url = Url::parse(raw.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    Some(url.origin().ascii_serialization())
 }
 
 pub fn is_loopback_http_url(raw_url: &str) -> bool {

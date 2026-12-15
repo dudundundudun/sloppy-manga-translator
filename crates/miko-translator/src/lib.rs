@@ -7,6 +7,7 @@ pub mod names;
 pub mod prompts;
 mod proofread;
 pub mod qa_lint;
+pub mod readings;
 
 pub use canon::{
     build_canon_prompt_block, builtin_canon_en, canon_entry_to_override, canon_hits_fingerprint,
@@ -434,10 +435,16 @@ mod tests {
         };
 
         let res = tr
-            .translate_blocks(req, Some(&db))
+            .translate_blocks(req.clone(), Some(&db))
             .await
             .expect("fallback ok");
         assert_eq!(res.blocks[0].translated_text, "So cute.");
+        let cached = tr.translate_blocks(req, Some(&db)).await.unwrap();
+        assert_eq!(cached.cache_hits, 2);
+        for result in [&res, &cached] {
+            assert!(!result.blocks[0].translation_local);
+            assert!(result.blocks[1].translation_local);
+        }
         assert_eq!(res.blocks[1].translated_text, "I was stripped naked.");
         assert!(!res.blocks[1].translated_text.contains("translate"));
     }
@@ -445,7 +452,7 @@ mod tests {
     #[tokio::test]
     async fn test_repeated_turns_keep_distinct_translations_and_retry_missing_key() {
         use std::sync::{Arc, Mutex};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
@@ -456,9 +463,7 @@ mod tests {
         tokio::spawn(async move {
             for call_idx in 0..2 {
                 if let Ok((mut sock, _)) = listener.accept().await {
-                    let mut buf = vec![0u8; 16384];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let raw_req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let (raw_req, _) = read_mock_chat_pairs(&mut sock).await;
                     reqs_clone.lock().unwrap().push(raw_req);
                     // Первый запрос: намеренно опускает ключ "4", второй допереводит его
                     let body = if call_idx == 0 {
@@ -486,16 +491,18 @@ mod tests {
         };
         let req = TranslateBatchRequest {
             blocks: vec![
-                mk_blk(1, "いや〜セックスは人生で最も気持ちいいことなのに"),
-                mk_blk(2, "いや〜セックスは人生で最も気持ちいいことなのに"),
+                mk_blk(1, "本当ですか"),
+                mk_blk(2, "本当ですか"),
                 mk_blk(3, "それじゃあ今から…"),
-                mk_blk(4, "いや〜セックスは人生で最も気持ちいいことなのに"),
+                mk_blk(4, "本当ですか"),
                 mk_blk(5, "私…"),
-                mk_blk(6, "いや〜セックスは人生で最も気持ちいいことなのに"),
+                mk_blk(6, "本当ですか"),
             ],
             target_lang: "en".into(),
             model: "unsloth::deepseek-v4-flash".into(),
-            cloud_only_no_local_fallback: true,
+            split_nsfw_phrases_to_local: true,
+            context_lines: vec!["ちんちん PRIVATE_RETRY => Hidden".into()],
+            lookahead_lines: vec!["ちんちん PRIVATE_UPCOMING".into()],
             cloud_url: format!("http://{addr}/v1"),
             cloud_api_key: "sk-test".into(),
             ..Default::default()
@@ -523,6 +530,8 @@ mod tests {
 
         let captured = reqs.lock().unwrap();
         assert_eq!(captured.len(), 2);
+        assert!(captured.iter().all(|s| !s.contains("PRIVATE_")));
+        assert_eq!(res.blocks.iter().map(|b| b.id).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6]);
         assert!(captured[0].contains("\\\"5\\\""));
     }
 
@@ -1260,9 +1269,7 @@ mod tests {
                 };
                 let cb = cloud_bodies_srv.clone();
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 16384];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let raw_req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let (raw_req, _) = read_mock_chat_pairs(&mut sock).await;
                     let is_second_batch = raw_req.contains("また明日ね");
                     cb.lock().unwrap().push(raw_req);
                     let body = if is_second_batch {
@@ -1346,6 +1353,20 @@ mod tests {
             cloud_url: format!("http://{cloud_addr}/v1"),
             cloud_api_key: "sk-test".into(),
             split_nsfw_phrases_to_local: true,
+            context_lines: vec![
+                "前の行 => PUBLIC_PAST".into(),
+                "ちんちん PRIVATE_BEFORE => PRIVATE_TRANSLATION".into(),
+                "昨日 => ちんちん PRIVATE_TARGET".into(),
+            ],
+            lookahead_lines: vec!["ちんちん PRIVATE_AFTER".into(), "次 PUBLIC_NEXT".into()],
+            chapter_brief: "PRIVATE_SUMMARY".into(),
+            glossary: vec![GlossaryEntry {
+                src: "たかし".into(),
+                dst: "PRIVATE_NAME".into(),
+                note: "auto-lock:fandom:example".into(),
+            }],
+            custom_context_prompt: "Source title / folder: PRIVATE_TITLE\nPUBLIC_HINT".into(),
+            qa_linter_mode: QaMode::Off,
             use_cache: false,
             ..Default::default()
         };
@@ -1392,12 +1413,16 @@ mod tests {
             let c_reqs = cloud_bodies.lock().unwrap();
             assert_eq!(c_reqs.len(), 1);
             assert!(c_reqs[0].contains("おはよう、たかし"));
+            assert!(c_reqs[0].contains("PUBLIC_PAST") && c_reqs[0].contains("PUBLIC_NEXT"));
+            assert!(c_reqs[0].contains("PUBLIC_HINT"));
+            assert!(!c_reqs[0].contains("PRIVATE_"), "local context reached the cloud");
             assert!(!c_reqs[0].contains("ちんちん"), "NSFW line leaked to cloud!");
         }
         {
             let l_reqs = local_bodies.lock().unwrap();
             assert_eq!(l_reqs.len(), 1);
             assert!(l_reqs[0].contains("そのちんちんすごい…"));
+            assert!(l_reqs[0].contains("PRIVATE_BEFORE") && l_reqs[0].contains("PRIVATE_AFTER"));
             assert!(l_reqs[0].contains("秘密の遊びをしよう"));
             assert!(
                 l_reqs[0].contains("Good morning, Takashi."),
@@ -1639,7 +1664,8 @@ mod tests {
                 };
                 let cr = cloud_reqs_srv.clone();
                 tokio::spawn(async move {
-                    let (_raw, pairs) = read_mock_chat_pairs(&mut sock).await;
+                    let (raw, pairs) = read_mock_chat_pairs(&mut sock).await;
+                    assert!(!raw.contains("PRIVATE_"));
                     cr.fetch_add(1, Ordering::SeqCst);
 
                     // Simulate DeepSeek rejecting any chunk containing "08".."11"
@@ -1728,6 +1754,8 @@ mod tests {
             fallback_model: "ollama::gemma4-26b-a4b-heretic-ara:Q6_K".into(),
             cloud_url: format!("http://{cloud_addr}/v1"),
             cloud_api_key: "sk-subsplit".into(),
+            lookahead_lines: vec!["ちんちん PRIVATE_NEXT".into()],
+            context_lines: vec!["ちんちん PRIVATE_PREVIOUS => Hidden".into()],
             split_nsfw_phrases_to_local: true,
             use_cache: false,
             qa_linter_mode: QaMode::Off,
@@ -1818,6 +1846,7 @@ mod tests {
         });
 
         let req = TranslateBatchRequest {
+            turn_scopes: blocks.iter().map(|b| format!("page-{}", b.id)).collect(),
             blocks,
             target_lang: "en".into(),
             model: "unsloth::deepseek-v4-flash".into(),
@@ -1829,6 +1858,11 @@ mod tests {
             ..Default::default()
         };
         let ckey = req.dialogue_cache_keys(&req.prompt_config())[0].clone();
+        let mut resumed = req.clone();
+        resumed.blocks.truncate(3);
+        resumed.turn_scopes.truncate(3);
+        resumed.context_lines.push("Restored turn".into());
+        resumed.use_cache = true;
         let t_start = std::time::Instant::now();
         let res = tr
             .translate_blocks_with_control(
@@ -1851,6 +1885,22 @@ mod tests {
         assert_eq!(
             db.get_cached_translation(&ckey).expect("db").as_deref(),
             Some("Line 00")
+        );
+        let result = tr
+            .translate_blocks(resumed.clone(), Some(&db))
+            .await
+            .unwrap();
+        assert_eq!((result.cache_hits, result.api_calls), (3, 0));
+        resumed.turn_scopes[0] = "different position".into();
+        assert_ne!(
+            ckey,
+            resumed.dialogue_cache_keys(&resumed.prompt_config())[0]
+        );
+        resumed.turn_scopes[0] = "page-1".into();
+        resumed.custom_system_prompt = "different prompt".into();
+        assert_ne!(
+            ckey,
+            resumed.dialogue_cache_keys(&resumed.prompt_config())[0]
         );
     }
 

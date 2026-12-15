@@ -67,6 +67,7 @@ fn apply_edits(
         }
         if text != draft && !text.trim().is_empty() {
             b.translated_text = text;
+            b.translation_local = true;
             changed += 1;
         }
     }
@@ -133,6 +134,7 @@ impl RustTranslator {
         let raw = match provider {
             Some("llamacpp") => {
                 self.call_llamacpp_chat(
+                    "Вычитка",
                     model,
                     &system,
                     &user,

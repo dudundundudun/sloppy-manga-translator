@@ -4,9 +4,10 @@ pub mod security;
 pub mod storage;
 
 pub use models::{
-    clip_polygon_to_rect, has_cjk_kana_or_hangul, is_text_already_in_target_lang,
-    is_translation_effectively_unchanged, normalize_clean_bbox, polygon_area_abs, AppConfig,
-    AutoFixRaw, CanonOverride, FolderJobState, GlossaryEntry, MaskStroke, TextBlock,
+    clip_polygon_to_rect, complete_romaji, has_cjk_kana_or_hangul, is_cjk_kana_or_hangul_char,
+    is_text_already_in_target_lang, is_translation_effectively_unchanged, normalize_clean_bbox,
+    polygon_area_abs, AppConfig, AutoFixRaw, CanonOverride, FolderJobState, GlossaryEntry,
+    MaskStroke, TextBlock,
 };
 pub use security::{
     is_blocked_ip, is_filesystem_root, is_trusted_host_header, is_trusted_local_origin,
@@ -20,6 +21,37 @@ mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::path::Path;
+
+    #[test]
+    fn provider_keys_follow_the_http_origin() {
+        let mut cfg = AppConfig::default_with_base(Path::new("."));
+        cfg.update_provider(Some("HTTPS://Gateway.Example:443/v1"), Some("demo"), false)
+            .unwrap();
+        cfg.update_provider(Some("https://gateway.example/api/v2/"), Some(" "), false)
+            .unwrap();
+        assert_eq!(cfg.unsloth_api_key, "demo");
+        for bad in [
+            "file:///test",
+            "https://user:pass@example.org",
+            "https://example.org/?key=demo",
+            "/api",
+        ] {
+            assert!(cfg.update_provider(Some(bad), None, false).is_err());
+            assert_eq!(cfg.unsloth_api_key, "demo");
+        }
+        for changed in [
+            "http://gateway.example:443/v1",
+            "http://gateway.example",
+            "http://other.example",
+        ] {
+            cfg.update_provider(Some(changed), Some(""), false).unwrap();
+            assert!(cfg.unsloth_api_key.is_empty());
+            cfg.update_provider(None, Some("demo"), false).unwrap();
+        }
+        cfg.update_provider(Some(""), None, false).unwrap();
+        assert!(cfg.unsloth_api_key.is_empty());
+        assert!(cfg.update_provider(None, Some("demo"), false).is_err());
+    }
 
     #[test]
     fn test_security_guards_and_masking() {

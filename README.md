@@ -70,7 +70,7 @@
 
 Под капотом здесь **ОГРОМНАЯ, ТИТАНИЧЕСКАЯ** мощь на **100% чистом Rust** (`crates/`) — **НИКАКОГО Python-балласта!** Старый Python-код отправлен в почётный архивный Git-тег `legacy-python-v6`, а вся студия теперь работает как монолитный нативный движок:
 * **Молниеносный бэкенд на Rust (`miko-server` + `miko-core` + SQLite WAL):** zero-overhead API-сервер (порт `8000`), асинхронный `tokio`, безопасная работа с памятью, умный обход системного прокси/VPN (`no_proxy`) для локальных адресов (`127.0.0.1` / `localhost` — `Ollama`, `llama.cpp` и `LM Studio` работают даже под VPN!) и автоматические бэкапы проектов.
-* **Безупречная чистота кода (`0` Clippy warnings):** вся рабочая область из 7 крейтов проходит строгий `cargo clippy --workspace --all-targets -- -D warnings` и **99 юнит- и интеграционных тестов** с нуля!
+* **Проверки качества.** 169 тестов Rust, строгий Clippy и проверки интерфейса. [Замеры на главах из 25, 100 и 300 страниц](docs/BENCHMARKS.md) включают продолжение после ручных правок.
 * **6 локальных нейросетей (ONNX Runtime CUDA 13 + cuDNN 9):** тройной ансамбль детекции и сегментации (*RT-DETR-v2*, *YOLOv8m*, *YOLO26s-seg*), попиксельный сегментатор штрихов (*Comic Text Segmenter*), сверхбыстрое чтение текста (*manga-ocr-nar-small*) и перерисовка фонов *Anime-LaMa* + гармонический решатель Лапласа.
 * **Умная защита вывесок и оригинального арта (`is_text_already_in_target_lang` + `is_translation_effectively_unchanged`):** английские вывески вроде `Family Restaurant` на фоне манги при переводе на английский больше НЕ затираются и НЕ перерисовываются — экономия токенов и 100% сохранность оригинальной графики!
 * **⚡ Турбо-бэкенд `llama.cpp` (`llama-server`):** 1-клик установка актуальных NVIDIA CUDA-релизов с `ggml-org/llama.cpp` (+ `cudart`), умный баланс памяти `-ngl auto -fit on -fitt 2048 --fit-ctx 4096 -np 1 --reasoning off`, автоматический `--n-cpu-moe` для MoE-моделей (~1.7× быстрее классических раннеров на 16 ГБ VRAM + 32 ГБ ОЗУ) и мгновенная выгрузка из видеопамяти по кнопке.
@@ -89,7 +89,7 @@
 Если хочешь собирать с исходников и дорабатывать движок:
 1. Установи [Rust](https://rustup.rs/) (MSVC toolchain на Windows).
 2. Клонируй репозиторий и запускай студию в 1 клик через **`start_rust_studio.bat`** (или `.\run_rust_studio.ps1 -Rebuild -OpenBrowser` для пересборки релизного `.exe`).
-3. Прогнать все 99 юнит- и интеграционных тестов по всем 7 крейтам: **`cargo test --workspace`** (а строгая проверка линтером: **`cargo clippy --workspace --all-targets -- -D warnings`**).
+3. Для повторения проверок Windows CI запусти в PowerShell 7 `./tools/prepare_ci_fonts.ps1`, затем `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` и `node crates/miko-server/tests/reliability-ui.cjs`. Шрифты проверяются по SHA-256. Для замеров используй `./tools/benchmark_chapters.ps1`.
 4. Собрать чистые портативные архивы (`MikoStudio-Portable-Lite-win64.zip` + `MikoStudio-Portable-Full-CUDA-win64.zip`) в папку `dist/` можно в 1 клик через **`build_portable_release.bat`**.
 5. Если хочешь переводить страницы прямо в браузере через Chrome — загрузи распакованное расширение из папки **`extension/`** в `chrome://extensions` и один раз запусти **`register_chrome_launcher.bat`**.
 6. *(Опционально)* Для переэкспорта PyTorch-весов в `.onnx` оставлен скрипт [`tools/export_onnx.py`](tools/export_onnx.py). А если вдруг понадобится старый Python-код v6.x — он навсегда сохранён в Git-теге **`legacy-python-v6`** (`git checkout legacy-python-v6`).

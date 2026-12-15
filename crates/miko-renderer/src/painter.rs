@@ -346,10 +346,9 @@ pub fn sanitize_text_for_font(font: &FontVec, text: &str) -> String {
                     out.push('\'');
                 }
             }
-            '“' | '”' | '«' | '»'
-                if font.glyph_id('"').0 != 0 => {
-                    out.push('"');
-                }
+            '“' | '”' | '«' | '»' if font.glyph_id('"').0 != 0 => {
+                out.push('"');
+            }
             _ => {
                 // Пропускаем неподдерживаемые декоративные спецсимволы (♪ и т.п.), чтобы не рисовать квадрат `.notdef` (□)
             }
@@ -545,13 +544,23 @@ pub fn parse_hex_color(s: &str) -> Option<[u8; 3]> {
 }
 
 #[inline]
-fn blend_pixel(img: &mut RgbImage, x: usize, y: usize, color: [u8; 3], alpha: f32) {
+fn blend_pixel<P: image::Pixel<Subpixel = u8>>(
+    img: &mut image::ImageBuffer<P, Vec<u8>>,
+    x: usize,
+    y: usize,
+    color: [u8; 3],
+    alpha: f32,
+) {
     if alpha <= 0.0 || x >= img.width() as usize || y >= img.height() as usize {
         return;
     }
     let a = alpha.clamp(0.0, 1.0);
     let inv = 1.0 - a;
-    let px = img.get_pixel_mut(x as u32, y as u32);
+    let px = img.get_pixel_mut(x as u32, y as u32).channels_mut();
+    if px.len() == 4 {
+        // Keep transparent layers premultiplied for bilinear sampling.
+        px[3] = (255.0 * a + px[3] as f32 * inv).round() as u8;
+    }
     px[0] = (color[0] as f32 * a + px[0] as f32 * inv).round() as u8;
     px[1] = (color[1] as f32 * a + px[1] as f32 * inv).round() as u8;
     px[2] = (color[2] as f32 * a + px[2] as f32 * inv).round() as u8;
@@ -578,6 +587,23 @@ pub fn draw_text_line(
 #[allow(clippy::too_many_arguments)]
 pub fn draw_text_line_scaled(
     img: &mut RgbImage,
+    font: &FontVec,
+    px_size: f32,
+    scale_x: f32,
+    x_left: f32,
+    y_baseline: f32,
+    text: &str,
+    fill: [u8; 3],
+    stroke: Option<([u8; 3], i32)>,
+) {
+    draw_scaled(
+        img, font, px_size, scale_x, x_left, y_baseline, text, fill, stroke,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_scaled<P: image::Pixel<Subpixel = u8>>(
+    img: &mut image::ImageBuffer<P, Vec<u8>>,
     font: &FontVec,
     px_size: f32,
     scale_x: f32,

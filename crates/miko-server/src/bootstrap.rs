@@ -1,4 +1,5 @@
 use crate::{fonts, AppState};
+use crate::{updates, verification};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
@@ -712,7 +713,11 @@ async fn download_with_resume_and_sha256(
         }
     }
 
-    let part_path = dest_path.with_extension("onnx_dl_part");
+    let partials = state.base_dir.join("models/.partial");
+    fs::create_dir_all(&partials).map_err(|e| e.to_string())?;
+    let part_path = partials
+        .join(dest_path.file_name().ok_or("Нет имени файла")?)
+        .with_extension("onnx_dl_part");
     let mut existing_len = part_path.metadata().map(|m| m.len()).unwrap_or(0);
 
     let mut req = client
@@ -838,31 +843,58 @@ async fn download_with_resume_and_sha256(
 pub fn build_setup_status_json(state: &AppState) -> Value {
     let gpu = detect_system_gpu();
     let inv = state.get_ort_inventory();
-    let onnx_dir = state.base_dir.join("models").join("onnx");
     let ort_dir = state.base_dir.join("models").join("ort_runtime");
     let ort_dll_ready = inv.ort_dylib_path.is_some() || ort_dir.join("onnxruntime.dll").is_file();
-    let cuda_dlls_ready = check_cuda_dlls_present(&state.base_dir);
+    let mut cuda_dlls_ready = check_cuda_dlls_present(&state.base_dir);
     let fonts_ready = fonts::has_cyrillic_custom_font(&state.base_dir.join("fonts"));
 
     let mut model_items = Vec::new();
     let mut ready_models_count = 0usize;
     let mut missing_models_mb = 0.0f64;
-    for spec in REQUIRED_ONNX_MODELS {
-        let p = onnx_dir.join(spec.filename);
-        let installed = p.is_file() && p.metadata().map(|m| m.len()).unwrap_or(0) > 1_000_000;
-        if installed {
+    let mut present_count = 0usize;
+    let mut unverified = false;
+    let mut cleaner_warnings = state
+        .cleaner_engine
+        .try_lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|e| e.warnings.clone()))
+        .unwrap_or_default();
+    for (spec, check) in REQUIRED_ONNX_MODELS
+        .iter()
+        .zip(verification::snapshot(&state.base_dir))
+    {
+        let mut item = serde_json::to_value(spec).expect("static model spec");
+        item["installed"] = json!(check.ready());
+        if check.present {
+            present_count += 1;
+        }
+        if check.ready() {
             ready_models_count += 1;
-        } else {
+            cuda_dlls_ready |= check.provider.as_deref() == Some("CUDAExecutionProvider");
+        }
+        if check.present && check.checksum_ok.is_none() {
+            unverified = true;
+        }
+        if !check.present || check.checksum_ok == Some(false) {
             missing_models_mb += spec.size_mb;
         }
-        model_items.push(json!({
-            "id": spec.id,
-            "filename": spec.filename,
-            "title": spec.title,
-            "size_mb": spec.size_mb,
-            "source_kind": spec.source_kind,
-            "installed": installed,
-        }));
+        if matches!(spec.id, "anime_lama" | "comic_text_segmenter")
+            && (!check.present || check.error.is_some())
+        {
+            cleaner_warnings.push(format!(
+                "Возможна очистка без нейросети — {}: {}",
+                spec.filename,
+                check.error.as_deref().unwrap_or("нет файла")
+            ));
+        }
+        item.as_object_mut().unwrap().extend(
+            serde_json::to_value(check)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        model_items.push(item);
     }
 
     let missing_cuda_mb: f64 = PYPI_CUDA_WHEELS
@@ -893,6 +925,10 @@ pub fn build_setup_status_json(state: &AppState) -> Value {
         "cuda_dlls_ready": cuda_dlls_ready,
         "fonts_ready": fonts_ready,
         "models_ready_count": ready_models_count,
+        "models_present_count": present_count,
+        "needs_verification": ort_dll_ready && missing_models_mb == 0.0 && unverified,
+        "cleaner_warnings": cleaner_warnings,
+        "device": state.translator.llamacpp().device_status(),
         "models_total_count": REQUIRED_ONNX_MODELS.len(),
         "models": model_items,
         "gpu": gpu,
@@ -914,6 +950,7 @@ pub async fn get_setup_status(State(state): State<Arc<AppState>>) -> Json<Value>
 
 #[derive(Debug, Deserialize)]
 pub struct SetupInstallPayload {
+    pub verify_only: Option<bool>,
     pub profile: Option<String>, // "cuda" | "cpu"
     pub custom_onnx_base_url: Option<String>,
 }
@@ -936,7 +973,15 @@ pub async fn post_setup_install(
         }
     }
 
-    if let Some(ref custom_url) = payload.custom_onnx_base_url {
+    let Ok(folder_slot) = state.folder_slot.clone().try_lock_owned() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"detail":"Дождитесь окончания обработки главы или установки"})),
+        )
+            .into_response();
+    };
+    let verify_only = payload.verify_only.unwrap_or(false);
+    if let Some(ref custom_url) = payload.custom_onnx_base_url.filter(|_| !verify_only) {
         let trimmed = custom_url.trim().trim_end_matches('/');
         if !trimmed.is_empty() {
             let override_json = json!({ "custom_onnx_base_url": trimmed });
@@ -976,17 +1021,16 @@ pub async fn post_setup_install(
     let bg_state = state.clone();
     let profile_owned = profile.clone();
     tokio::spawn(async move {
-        let res = run_bootstrap_pipeline(&bg_state, &profile_owned).await;
+        let _slot = folder_slot;
+        let res = if verify_only {
+            verify_installation(&bg_state, &profile_owned, None).await
+        } else {
+            run_bootstrap_pipeline(&bg_state, &profile_owned).await
+        };
         match res {
             Ok(active_ep) => {
                 bg_state.refresh_fonts();
                 bg_state.refresh_ort_inventory();
-                if let Ok(mut g) = bg_state.ocr_engine.lock() {
-                    *g = None;
-                }
-                if let Ok(mut g) = bg_state.cleaner_engine.lock() {
-                    *g = None;
-                }
                 push_setup_log(
                     &bg_state,
                     format!("🎉 Установка успешно завершена! Активный ускоритель: {active_ep}"),
@@ -1039,9 +1083,11 @@ async fn run_bootstrap_pipeline(state: &Arc<AppState>, profile: &str) -> Result<
         .build()
         .map_err(|e| format!("Ошибка HTTP-клиента: {e}"))?;
 
-    let ort_dir = state.base_dir.join("models").join("ort_runtime");
-    let onnx_dir = state.base_dir.join("models").join("onnx");
-    let tmp_wheels_dir = state.base_dir.join("models").join(".tmp_wheels");
+    let models = state.base_dir.join("models");
+    let stage = updates::Stage::new(&models)?;
+    let ort_dir = stage.0.join("models/ort_runtime");
+    let onnx_dir = stage.0.join("models/onnx");
+    let tmp_wheels_dir = stage.0.join(".tmp_wheels");
     fs::create_dir_all(&ort_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(&onnx_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(&tmp_wheels_dir).map_err(|e| e.to_string())?;
@@ -1058,18 +1104,30 @@ async fn run_bootstrap_pipeline(state: &Arc<AppState>, profile: &str) -> Result<
 
     let wheels_needed: Vec<&PypiWheelSpec> = wheel_specs
         .iter()
-        .filter(|w| !ort_dir.join(w.indicator_dll).is_file())
+        .filter(|w| !models.join("ort_runtime").join(w.indicator_dll).is_file())
         .collect();
-
-    let models_needed: Vec<&OnnxModelSpec> = REQUIRED_ONNX_MODELS
-        .iter()
-        .filter(|m| {
-            let p = onnx_dir.join(m.filename);
-            !p.is_file() || p.metadata().map(|md| md.len()).unwrap_or(0) < 1_000_000
+    let mut models_needed = Vec::new();
+    let mut publish = Vec::new();
+    for spec in REQUIRED_ONNX_MODELS {
+        let live = models.join("onnx").join(spec.filename);
+        let candidate = onnx_dir.join(spec.filename);
+        let file = live.clone();
+        let valid = tokio::task::spawn_blocking(move || {
+            compute_file_sha256(&file).is_ok_and(|s| s == spec.sha256)
         })
-        .collect();
-
-    let step_total = 1 + wheels_needed.len() + models_needed.len();
+        .await
+        .map_err(|e| e.to_string())?;
+        if valid {
+            updates::link_or_copy(&live, &candidate).map_err(|e| e.to_string())?;
+        } else {
+            models_needed.push(spec);
+            publish.push((candidate, live));
+        }
+    }
+    let required_mb = wheels_needed.iter().map(|w| w.approx_mb * 4.0).sum::<f64>()
+        + models_needed.iter().map(|m| m.size_mb).sum::<f64>();
+    updates::check_space(&models, (required_mb * 1048576.0) as u64)?;
+    let step_total = 2 + wheels_needed.len() + models_needed.len();
     let mut step_idx = 1usize;
 
     // 1. Fonts from Google Fonts
@@ -1139,7 +1197,13 @@ async fn run_bootstrap_pipeline(state: &Arc<AppState>, profile: &str) -> Result<
             &state.bootstrap_cancel_flag,
             &resolved.url,
             &wheel_path,
-            resolved.sha256.as_deref(),
+            Some(
+                resolved
+                    .sha256
+                    .as_deref()
+                    .filter(|s| s.len() == 64)
+                    .ok_or("Нет SHA-256 для пакета")?,
+            ),
             wspec.title,
             step_idx,
             step_total,
@@ -1250,18 +1314,117 @@ async fn run_bootstrap_pipeline(state: &Arc<AppState>, profile: &str) -> Result<
         }
     }
 
-    // 4. Verify ONNX session & detect active ExecutionProvider
-    let test_model = onnx_dir.join("yolo26s_seg.onnx");
-    let prefer_gpu = profile == "cuda";
-    let ep_label = tokio::task::spawn_blocking(move || {
-        miko_ort::verify_onnx_model(&test_model, prefer_gpu)
-            .map(|rep| rep.ep.to_string())
-            .unwrap_or_else(|_| "CPUExecutionProvider".to_string())
+    let live_ort = models.join("ort_runtime");
+    for e in fs::read_dir(&ort_dir).map_err(|e| e.to_string())? {
+        let e = e.map_err(|e| e.to_string())?;
+        publish.push((e.path(), live_ort.join(e.file_name())));
+    }
+    if live_ort.is_dir() {
+        for e in fs::read_dir(&live_ort).map_err(|e| e.to_string())? {
+            let e = e.map_err(|e| e.to_string())?;
+            let dest = ort_dir.join(e.file_name());
+            if !dest.exists()
+                && e.path().is_file()
+                && e.file_name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .ends_with(".dll")
+            {
+                updates::link_or_copy(&e.path(), &dest).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    if cfg!(windows) && !ort_dir.join("onnxruntime.dll").is_file() {
+        return Err("Нет onnxruntime.dll".into());
+    }
+    publish.push((
+        stage.0.join(verification::REPORT),
+        state.base_dir.join(verification::REPORT),
+    ));
+    verify_installation(state, profile, Some((stage, publish))).await
+}
+
+type Candidates = (
+    updates::Stage,
+    Vec<(std::path::PathBuf, std::path::PathBuf)>,
+);
+
+async fn verify_installation(
+    state: &Arc<AppState>,
+    profile: &str,
+    candidates: Option<Candidates>,
+) -> Result<String, String> {
+    if let Ok(mut st) = state.bootstrap_state.write() {
+        st.phase = "Проверка шести моделей".into();
+        st.current_item = "SHA-256 и пробный запуск".into();
+        st.step_index = st.step_total;
+        st.progress_pct = 95;
+    }
+    let st = state.clone();
+    let gpu = profile == "cuda";
+    tokio::task::spawn_blocking(move || {
+        let _device = st
+            .translator
+            .llamacpp()
+            .acquire_device_blocking("Проверка ONNX");
+        if st.bootstrap_cancel_flag.load(Ordering::SeqCst) {
+            return Err("CANCELLED".into());
+        }
+        *st.ocr_engine.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *st.cleaner_engine.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let Some((stage, files)) = candidates else {
+            return verification::verify(&st.base_dir, gpu, false);
+        };
+        // The active process can already have a different ORT DLL loaded.
+        let mut cmd = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+        cmd.current_dir(&stage.0)
+            .env_remove("ORT_DYLIB_PATH")
+            .arg("--base-dir")
+            .arg(&stage.0)
+            .arg(if gpu {
+                "--verify-onnx"
+            } else {
+                "--verify-onnx-cpu"
+            });
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        let out = cmd.output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!(
+                "Пробный запуск ONNX завершился с {}. {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+                    .chars()
+                    .rev()
+                    .take(1600)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect::<String>()
+            ));
+        }
+        if st.bootstrap_cancel_flag.load(Ordering::SeqCst) {
+            return Err("CANCELLED".into());
+        }
+        let update = updates::Update::publish(&files)?;
+        let checks = verification::snapshot(&st.base_dir);
+        if !checks.iter().all(|c| c.ready()) {
+            return Err("Файлы ONNX изменились до завершения установки".into());
+        }
+        update.commit();
+        Ok(checks
+            .into_iter()
+            .filter_map(|c| c.provider)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", "))
     })
     .await
-    .unwrap_or_else(|_| "CPUExecutionProvider".to_string());
-
-    Ok(ep_label)
+    .map_err(|e| format!("Ошибка фоновой проверки: {e}"))?
 }
 
 pub async fn post_install_ollama(State(state): State<Arc<AppState>>) -> Response {
