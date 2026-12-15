@@ -1,6 +1,6 @@
 # API_AND_CONFIG.md — HTTP-эндпоинты, CLI, схема конфигурации и SQLite
 
-> Справочник для ИИ-агентов по интерфейсам `miko-server` (`v7.2.0`), структурам `miko-core` и хранилищу `.miko/miko_studio.db`.
+> Справочник для ИИ-агентов по интерфейсам `miko-server` (`v7.3.0`), структурам `miko-core` и хранилищу `.miko/miko_studio.db`.
 > Источники истины: `crates/miko-server/src/lib.rs`, `crates/miko-server/src/main.rs`, `crates/miko-core/src/models.rs`, `crates/miko-core/src/storage.rs`, `crates/miko-core/src/security.rs`.
 
 ---
