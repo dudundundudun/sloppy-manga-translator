@@ -11,7 +11,7 @@
 
 ## Последние изменения
 
-### 2026-12-16 · uncommitted — Исправление перелистывания `PageUp`/`PageDown`/`←`/`→`, редизайн Настроек и Моделей, удаление навязанного DeepSeek и закрытие аудита UI (`UI2-00`–`UI2-13`)
+### 2026-12-16 · v7.4.3 (2c2dde4) — Исправление перелистывания `PageUp`/`PageDown`/`←`/`→`, редизайн Настроек и Моделей, удаление навязанного DeepSeek и закрытие аудита UI (`UI2-00`–`UI2-13`)
 
 - **Исправление регрессии горячих клавиш (`web_studio.html`, `UI2-00`):** из проверки открытых поповеров (`isAnyFloatingPopoverOpen` / `getOpenFloatingDetailsPopover`) и `Escape` исключён `#bento-left details[open]`, который ложно срабатывал на скрытом `<details id="lm-events-wrap" open>` и блокировал все хоткеи холста. Перелистывание страниц манги на `PageUp`/`PageDown` (включая боковые кнопки мыши) и `ArrowLeft`/`ArrowRight` выделено в отдельный блок, работающий даже при фокусе на списке страниц `#bento-left` или тулбаре `.viewer-toolbar` (с защитой от перехвата внутри текстовых полей, ползунков `range`, `#inline-bubble-popup` и открытых модалок/поповеров); `Escape` также закрывает `#kitsune-context-menu`.
 - **Удаление навязанных моделей DeepSeek и полировка ответов сервера (`crates/miko-server/src/{lib,compat}.rs`, `crates/miko-core/src/{models,security}.rs`, `crates/miko-translator/src/llamacpp.rs`, `crates/miko-renderer/src/lib.rs`, `extension/{content.js,grant.html}`, `UI2-01`, `UI2-10`, `UI2-12`):**

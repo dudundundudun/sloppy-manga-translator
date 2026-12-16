@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Miko-chan Manga Studio v7.4.2</title>
+  <title>Miko-chan Manga Studio v7.4.3</title>
   <style>
     :root {
       color-scheme: dark;
@@ -4905,7 +4905,7 @@
       <div class="brand">
         <span class="brand-sparkle">🌸</span>
         <span>Miko-chan Studio</span>
-        <span class="brand-ver">7.4.2</span>
+        <span class="brand-ver">7.4.3</span>
       </div>
     </div>
 
@@ -8597,7 +8597,7 @@ Style & Localization Guidelines:
           cardsEl.innerHTML =
             `<div style="background:#110e1c; padding:10px 12px; border-radius:10px; border:1px solid rgba(255,255,255,0.08);">` +
               `<b style="color:var(--sakura);">🦀 Ядро Rust v7:</b><br>` +
-              `Версия: <b>${escapeHtml(d.version || h.version || "7.4.2")}</b> · Старт: <b>${startupMs} мс</b><br>` +
+              `Версия: <b>${escapeHtml(d.version || h.version || "7.4.3")}</b> · Старт: <b>${startupMs} мс</b><br>` +
               `Uptime: <b>${uptimeSec} сек</b> · Шрифтов в <code>fonts/</code>: <b>${Number(d.fonts_count) || 0}</b>` +
             `</div>` +
             `<div style="background:#110e1c; padding:10px 12px; border-radius:10px; border:1px solid rgba(255,255,255,0.08);">` +
@@ -8630,7 +8630,7 @@ Style & Localization Guidelines:
 
         const headerSummary = [
           `=== MIKO STUDIO RUST v7 DIAGNOSTICS ===`,
-          `Version: ${d.version || h.version || "7.4.2"} | GPU: ${gpuName} | ONNX: ${onnxCnt}/6 | Startup: ${startupMs}ms | Uptime: ${uptimeSec}s`,
+          `Version: ${d.version || h.version || "7.4.3"} | GPU: ${gpuName} | ONNX: ${onnxCnt}/6 | Startup: ${startupMs}ms | Uptime: ${uptimeSec}s`,
           `Model: ${h.selected_model || "auto"} | Fallback: ${h.local_fallback_model_multilang || "auto"} | CloudOnly: ${Boolean(h.cloud_only_no_local_fallback)} | BatchPages: ${h.batch_pages || 15}`,
           `SQLite Cache: ${sq.translation_cache_rows || 0} rows | Glossary: ${sq.glossary_rows || 0} rows | PageStates: ${sq.page_state_rows || 0}`,
           `--- Recent Server Log (${rep.log_path || "logs/miko_studio.log"}) ---`,

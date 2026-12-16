@@ -1,6 +1,6 @@
-# PROJECT_CONTEXT.md — Архитектура и технический справочник Miko-chan Manga Studio (v7.4.2 Pure Rust)
+# PROJECT_CONTEXT.md — Архитектура и технический справочник Miko-chan Manga Studio (v7.4.3 Pure Rust)
 
-> **Актуальность:** 2026-12-16 · Версия `7.4.2` (`Cargo.toml` / `APP_VERSION_RS`) · 100% Pure Rust (без Python-рантайма; устаревшая Python-ветка v6.x заархивирована в Git-теге `legacy-python-v6`).
+> **Актуальность:** 2026-12-16 · Версия `7.4.3` (`Cargo.toml` / `APP_VERSION_RS`) · 100% Pure Rust (без Python-рантайма; устаревшая Python-ветка v6.x заархивирована в Git-теге `legacy-python-v6`).
 > **Быстрый старт для ИИ-агента:** начните с `AGENTS.md`, а для полного списка HTTP-эндпоинтов, CLI-флагов, `AppConfig` и таблиц SQLite откройте `docs/API_AND_CONFIG.md`. Хронология последних правок — в `docs/RECENT_CHANGES.md`.
 
 ---
@@ -194,7 +194,7 @@
 
 ## 6. Расширение Chrome (`extension/`) и скрипты запуска
 
-- **`extension/` (Manifest V3, v7.4.2):**
+- **`extension/` (Manifest V3, v7.4.3):**
   - `manifest.json` — хосты `http://127.0.0.1:8000/*` и `http://localhost:8000/*`, горячая клавиша `Alt+T` («Перевести все видимые страницы манги»).
   - `background.js` — сервис-воркер, бинарная отправка на `/translate/jobs`, опрос и отмена по ID, запуск перевода папок (`START_FOLDER_TRANSLATION`), управление разрешениями.
   - `content.js` — оверлей поверх страниц манги в браузере, ограниченное чтение изображения и передача в сервис-воркер, панель настроек, запуск студии по протоколу `manga-translator://`.
