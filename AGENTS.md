@@ -1,6 +1,6 @@
 # AGENTS.md — AI Agent Onboarding Guide (Miko-chan Manga Studio)
 
-> **Read this first.** This repository is **Miko-chan Manga Studio v7.4.0** (`sloppy-manga-translator`) — a **100% Pure Rust** local desktop web studio + Chrome MV3 extension for automatic manga/manhwa/manhua OCR, bubble cleaning/inpainting, LLM translation, and comic typesetting.
+> **Read this first.** This repository is **Miko-chan Manga Studio v7.4.1** (`sloppy-manga-translator`) — a **100% Pure Rust** local desktop web studio + Chrome MV3 extension for automatic manga/manhwa/manhua OCR, bubble cleaning/inpainting, LLM translation, and comic typesetting.
 > **Important:** Legacy Python (`server.py`, `ocr_engine.py`, `cleaner.py`, `translator.py`, `renderer.py`, FastAPI on port 5000) was **officially retired** on 2026-12-04 (archived in Git tag `legacy-python-v6`). Do **not** look for or reference Python runtime files.
 
 ---
@@ -22,7 +22,7 @@
 - **Backend & Binary:** Rust workspace (`Cargo.toml`, edition 2021, 7 crates) compiling to `target/release/miko-studio-rs.exe`.
 - **HTTP Server:** Axum 0.7 on `http://127.0.0.1:8000` (default). Serves SPA UI, REST APIs, and `/folder_stream` SSE live updates.
 - **Frontend UI:** Single-file SPA `web_studio.html` (~20,040 lines, Vanilla HTML/CSS/JS). Loaded from disk at runtime if present, with compile-time fallback via `include_str!("../../../web_studio.html")` in `crates/miko-server/src/lib.rs`.
-- **Chrome Extension:** `extension/` (Manifest V3, v7.4.0) talking to `http://127.0.0.1:8000` and launching studio via `manga-translator://` protocol.
+- **Chrome Extension:** `extension/` (Manifest V3, v7.4.1) talking to `http://127.0.0.1:8000` and launching studio via `manga-translator://` protocol.
 - **ML Inference:** Dynamic ONNX Runtime (`models/ort_runtime/onnxruntime.dll`) with CUDA EP (fallback CPU/DirectML) running 6 `.onnx` models in `models/onnx/`.
 - **LLM Translation:** OpenAI-compatible Cloud API (default `https://moduleapi.pro/v1`), built-in `llama-server.exe` manager (`tools/llama_cpp/` + `models/gguf/`), and Ollama (`http://127.0.0.1:11434`), with automatic Cloud+18+ phrase splitting, chapter prepass, Name Lock, Adult Canon, and post-translation QA linter.
 - **Persistence:** SQLite WAL database at `.miko/miko_studio.db` (`translation_cache`, `glossary_entries`, `page_states`, `canon_overrides`, `cache_maintenance`), user config in `config.json` (gitignored), per-chapter manifests, and WebP clean disk cache.
