@@ -1,6 +1,8 @@
 pub mod canon;
 pub mod chapter;
 pub mod client;
+pub mod fast_dict;
+pub mod jmnedict;
 pub mod llamacpp;
 pub mod local_models;
 pub mod names;
@@ -19,6 +21,8 @@ pub use client::{
     strip_model_prefix, RustTranslator, TranslateBatchRequest, TranslateBatchResult,
     TranslateProgressCallback, TranslateProgressEvent, TranslateRunControl, TranslatorError,
 };
+pub use fast_dict::{builtin_fast_dict, FastDict, FastDictStats, FastMatch, FastMatchKind};
+pub use jmnedict::{builtin_jmnedict_db, JmnedictDb, JmnedictStats};
 pub use llamacpp::{LlamaCppManager, LlamaCppStatus, LocalGgufEntry};
 pub use local_models::{
     assess_hardware_fit, assess_hardware_fit_for_model, build_ollama_modelfile,
@@ -168,6 +172,264 @@ pub fn export_glossary_to_tsv(entries: &[GlossaryEntry]) -> String {
         .map(|e| format!("{}\t{}\t{}", e.src, e.dst, e.note.trim()))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Разбирает файл глоссария любого распространённого формата сообщества переводчиков:
+/// - JSON-массив `[{"src":"...","dst":"...","note":"..."}]` или `[{"ja":"...","en":"..."}]`
+/// - JSON-объект DeepManga / manga-translator-ui `{"glossary": {"先生": "Sensei", "主人公": {"translation": "Protagonist", "context": "..."}}, "character_names": [{"ja":"山田","en":"Yamada"}]}`
+/// - Простой JSON-словарь `{"堀田": "Hotta", "小村": "Komura"}`
+/// - CSV (`SourceText,TargetText,Description` / `src,dst,note`) с кавычками
+/// - TSV (`src\tdst\tnote`) и Sakura `.txt` (`src->dst # note` или `src=dst`)
+pub fn parse_glossary_file_content(raw: &str, filename_hint: &str) -> Vec<GlossaryEntry> {
+    let text = raw.trim_start_matches('\u{feff}').trim();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let ext_lower = filename_hint.trim().to_ascii_lowercase();
+    let looks_json = ext_lower.ends_with(".json") || text.starts_with('{') || text.starts_with('[');
+
+    let mut out = Vec::new();
+    if looks_json {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(text) {
+            parse_glossary_json_value(&val, &mut out);
+            if !out.is_empty() {
+                return normalize_glossary_entries(&out);
+            }
+        }
+    }
+
+    let is_csv = ext_lower.ends_with(".csv");
+    for (idx, line_raw) in text.lines().enumerate() {
+        let line = line_raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        if line.contains("->") {
+            let (left, right_all) = line.split_once("->").unwrap_or(("", ""));
+            let (dst, note) = match right_all.split_once('#') {
+                Some((d, n)) => (d.trim(), n.trim()),
+                None => (right_all.trim(), ""),
+            };
+            if !left.trim().is_empty() && !dst.is_empty() {
+                out.push(GlossaryEntry {
+                    src: left.trim().to_string(),
+                    dst: dst.to_string(),
+                    note: note.to_string(),
+                });
+            }
+            continue;
+        }
+        if line.contains('\t') {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() >= 2 {
+                let s = parts[0].trim();
+                let d = parts[1].trim();
+                let n = parts.get(2).copied().unwrap_or("").trim();
+                if idx == 0 && is_glossary_header_row(s, d) {
+                    continue;
+                }
+                if !s.is_empty() && !d.is_empty() {
+                    out.push(GlossaryEntry {
+                        src: s.to_string(),
+                        dst: d.to_string(),
+                        note: n.to_string(),
+                    });
+                }
+            }
+            continue;
+        }
+        if is_csv || line.contains(',') {
+            let cols = split_csv_row(line);
+            if cols.len() >= 2 {
+                let s = cols[0].trim();
+                let d = cols[1].trim();
+                let n = cols.get(2).map(String::as_str).unwrap_or("").trim();
+                if idx == 0 && is_glossary_header_row(s, d) {
+                    continue;
+                }
+                if !s.is_empty() && !d.is_empty() {
+                    out.push(GlossaryEntry {
+                        src: s.to_string(),
+                        dst: d.to_string(),
+                        note: n.to_string(),
+                    });
+                }
+                continue;
+            }
+        }
+        if let Some((left, right_all)) = line.split_once('=') {
+            let (dst, note) = match right_all.split_once('#') {
+                Some((d, n)) => (d.trim(), n.trim()),
+                None => (right_all.trim(), ""),
+            };
+            if !left.trim().is_empty() && !dst.is_empty() {
+                out.push(GlossaryEntry {
+                    src: left.trim().to_string(),
+                    dst: dst.to_string(),
+                    note: note.to_string(),
+                });
+            }
+        }
+    }
+    normalize_glossary_entries(&out)
+}
+
+fn is_glossary_header_row(col0: &str, col1: &str) -> bool {
+    let a = col0.trim().to_ascii_lowercase();
+    let b = col1.trim().to_ascii_lowercase();
+    matches!(
+        a.as_str(),
+        "src" | "source" | "sourcetext" | "jp" | "ja" | "original" | "japanese" | "term"
+    ) && matches!(
+        b.as_str(),
+        "dst" | "target" | "targettext" | "en" | "ru" | "translation" | "translated" | "english"
+    )
+}
+
+fn split_csv_row(line: &str) -> Vec<String> {
+    let mut cols = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                if in_quotes && chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            }
+            ',' if !in_quotes => {
+                cols.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    cols.push(cur.trim().to_string());
+    cols
+}
+
+fn parse_glossary_json_entry_obj(obj: &serde_json::Map<String, serde_json::Value>) -> Option<GlossaryEntry> {
+    let pick_str = |keys: &[&str]| -> Option<String> {
+        for &k in keys {
+            if let Some(s) = obj.get(k).and_then(|v| v.as_str()) {
+                let t = s.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+        }
+        None
+    };
+    let src = pick_str(&["src", "ja", "jp", "source", "original", "term", "kanji"])?;
+    let dst = pick_str(&["dst", "en", "ru", "target", "translation", "translated", "romaji"])?;
+    let note = pick_str(&["note", "context", "description", "comment", "info"]).unwrap_or_default();
+    Some(GlossaryEntry { src, dst, note })
+}
+
+fn parse_glossary_json_map(
+    map: &serde_json::Map<String, serde_json::Value>,
+    out: &mut Vec<GlossaryEntry>,
+) {
+    const META_KEYS: &[&str] = &[
+        "project_name",
+        "source_language",
+        "target_language",
+        "version",
+        "description",
+        "title",
+        "author",
+        "notes",
+        "glossary",
+        "character_names",
+        "terms",
+        "names",
+        "entries",
+        "global_glossary",
+        "folder_glossary",
+        "merged_glossary",
+    ];
+    for (k, v) in map {
+        let key = k.trim();
+        if key.is_empty() || META_KEYS.contains(&key.to_ascii_lowercase().as_str()) {
+            continue;
+        }
+        match v {
+            serde_json::Value::String(dst) => {
+                let d = dst.trim();
+                if !d.is_empty() {
+                    out.push(GlossaryEntry {
+                        src: key.to_string(),
+                        dst: d.to_string(),
+                        note: String::new(),
+                    });
+                }
+            }
+            serde_json::Value::Object(sub) => {
+                let dst = ["translation", "dst", "en", "ru", "target", "value"]
+                    .iter()
+                    .find_map(|&f| sub.get(f).and_then(|x| x.as_str()))
+                    .map(str::trim)
+                    .unwrap_or("");
+                let note = ["context", "note", "description", "comment"]
+                    .iter()
+                    .find_map(|&f| sub.get(f).and_then(|x| x.as_str()))
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !dst.is_empty() {
+                    out.push(GlossaryEntry {
+                        src: key.to_string(),
+                        dst: dst.to_string(),
+                        note: note.to_string(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_glossary_json_value(val: &serde_json::Value, out: &mut Vec<GlossaryEntry>) {
+    match val {
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                if let Some(obj) = item.as_object() {
+                    if let Some(e) = parse_glossary_json_entry_obj(obj) {
+                        out.push(e);
+                    }
+                }
+            }
+        }
+        serde_json::Value::Object(obj) => {
+            let mut had_nested = false;
+            for container_key in [
+                "merged_glossary",
+                "folder_glossary",
+                "global_glossary",
+                "entries",
+                "glossary",
+                "character_names",
+                "names",
+                "terms",
+            ] {
+                if let Some(sub) = obj.get(container_key) {
+                    had_nested = true;
+                    match sub {
+                        serde_json::Value::Array(_) => parse_glossary_json_value(sub, out),
+                        serde_json::Value::Object(sub_map) => parse_glossary_json_map(sub_map, out),
+                        _ => {}
+                    }
+                }
+            }
+            if !had_nested {
+                parse_glossary_json_map(obj, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -340,6 +602,7 @@ mod tests {
             model: "unsloth::deepseek-v4-flash".into(),
             cloud_url: format!("http://{addr}/v1"),
             cloud_api_key: "sk-test".into(),
+            fast_dict_enabled: false,
             ..Default::default()
         };
 
@@ -2268,5 +2531,91 @@ mod tests {
             res_ovf.api_calls, 3,
             "1 overflowed call + 2 halved calls = 3 total"
         );
+    }
+
+    #[test]
+    fn parse_glossary_file_content_supports_community_json_csv_tsv_and_sakura() {
+        // 1. DeepManga / manga-translator-ui JSON object
+        let deep = r#"{
+            "project_name": "Demo",
+            "glossary": {
+                "先生": "Sensei",
+                "主人公": { "translation": "Protagonist", "context": "main hero" }
+            },
+            "character_names": [
+                { "ja": "堀田", "en": "Hotta" }
+            ]
+        }"#;
+        let parsed_deep = parse_glossary_file_content(deep, "glossary.json");
+        assert!(parsed_deep.iter().any(|g| g.src == "先生" && g.dst == "Sensei"));
+        assert!(parsed_deep
+            .iter()
+            .any(|g| g.src == "主人公" && g.dst == "Protagonist" && g.note == "main hero"));
+        assert!(parsed_deep.iter().any(|g| g.src == "堀田" && g.dst == "Hotta"));
+
+        // 2. Simple JSON key-value map
+        let map_json = r#"{"小村":"Komura","祖土村":"Sodomura"}"#;
+        let parsed_map = parse_glossary_file_content(map_json, "glossary.json");
+        assert_eq!(parsed_map.len(), 2);
+        assert!(parsed_map.iter().any(|g| g.src == "祖土村" && g.dst == "Sodomura"));
+
+        // 3. CSV with header and quoted note containing comma
+        let csv = "SourceText,TargetText,Description\nお兄ちゃん,Big bro,\"younger sister, polite\"\n学園,Academy,school\n";
+        let parsed_csv = parse_glossary_file_content(csv, "glossary.csv");
+        assert_eq!(parsed_csv.len(), 2);
+        assert!(parsed_csv
+            .iter()
+            .any(|g| g.src == "お兄ちゃん" && g.dst == "Big bro" && g.note == "younger sister, polite"));
+
+        // 4. Sakura & TSV
+        let sakura = "七香->Нанака # героиня\n美咲\tМисаки\tподруга\n";
+        let parsed_sak = parse_glossary_file_content(sakura, "glossary.txt");
+        assert_eq!(parsed_sak.len(), 2);
+        assert!(parsed_sak.iter().any(|g| g.src == "七香" && g.dst == "Нанака" && g.note == "героиня"));
+    }
+
+    #[tokio::test]
+    async fn fast_dict_bypasses_llm_for_unambiguous_short_bubbles_and_sfx() {
+        let tr = RustTranslator::with_base_dir(Some("http://127.0.0.1:1".into()), None);
+        let blocks = vec![
+            miko_core::TextBlock {
+                id: 1,
+                bbox: [10, 10, 120, 120],
+                original_text: "ちかっ".into(),
+                ..Default::default()
+            },
+            miko_core::TextBlock {
+                id: 2,
+                bbox: [10, 140, 120, 220],
+                original_text: "えっ！？".into(),
+                ..Default::default()
+            },
+            miko_core::TextBlock {
+                id: 3,
+                bbox: [10, 240, 120, 320],
+                original_text: "ドキドキ".into(),
+                is_free_text: true,
+                ..Default::default()
+            },
+        ];
+        let res = tr
+            .translate_blocks(
+                TranslateBatchRequest {
+                    blocks,
+                    target_lang: "en".into(),
+                    model: "ollama::unreachable-test".into(),
+                    use_cache: false,
+                    fast_dict_enabled: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("all 3 resolved without calling unreachable LLM");
+        assert_eq!(res.api_calls, 0);
+        assert_eq!(res.fast_dict_hits, 3);
+        assert_eq!(res.blocks[0].translated_text, "Too close...");
+        assert_eq!(res.blocks[1].translated_text, "Huh?!");
+        assert_eq!(res.blocks[2].translated_text, "*Ba-dump*");
     }
 }

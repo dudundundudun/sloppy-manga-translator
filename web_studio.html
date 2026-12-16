@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Miko-chan Manga Studio v7.3.0</title>
+  <title>Miko-chan Manga Studio v7.4.0</title>
   <style>
     :root {
       --bg-deep: #0c0a14;
@@ -276,32 +276,74 @@
       border-color: rgba(129, 140, 248, 0.42);
     }
 
-    /* Unified Topbar AI Status & Quick Switcher */
+    /* Unified Topbar AI Status & Quick Model Switcher */
     .topbar-ai-wrap {
       position: relative;
       display: inline-flex;
       align-items: center;
-    }
-    .topbar-ai-pill {
       background: var(--surface-2);
-      color: var(--text-primary);
       border: 1px solid var(--border-subtle);
       border-radius: 11px;
-      padding: 6px 11px;
+      transition: border-color 160ms var(--ease-out), background-color 160ms var(--ease-out);
+    }
+    .topbar-ai-wrap:hover,
+    .topbar-ai-wrap:focus-within {
+      border-color: rgba(244, 114, 182, 0.42);
+    }
+    .topbar-ai-pill {
+      background: transparent;
+      color: var(--text-primary);
+      border: none;
+      border-right: 1px solid var(--border-subtle);
+      border-radius: 10px 0 0 10px;
+      padding: 6px 9px 6px 10px;
       font-size: 13px;
       font-weight: 600;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
-      gap: 7px;
-      max-width: 290px;
-      transition: background-color 160ms var(--ease-out), border-color 160ms var(--ease-out);
+      gap: 6px;
+      transition: background-color 160ms var(--ease-out);
       white-space: nowrap;
     }
     .topbar-ai-pill:hover,
     .topbar-ai-pill.open {
       background: var(--surface-3);
-      border-color: rgba(244, 114, 182, 0.42);
+    }
+    .topbar-model-select {
+      appearance: none;
+      -webkit-appearance: none;
+      background: transparent url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239ca3af' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E") no-repeat right 9px center;
+      color: var(--text-primary);
+      border: none;
+      border-radius: 0 10px 10px 0;
+      padding: 6px 26px 6px 9px;
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      min-width: 140px;
+      max-width: 235px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      outline: none;
+      transition: background-color 160ms var(--ease-out), color 160ms var(--ease-out);
+    }
+    .topbar-model-select:hover,
+    .topbar-model-select:focus {
+      background-color: var(--surface-3);
+      color: #fff;
+    }
+    .topbar-model-select option,
+    .topbar-model-select optgroup {
+      background: #161226;
+      color: #f3f4f6;
+      font-weight: 500;
+    }
+    .topbar-model-select optgroup {
+      color: #f9a8d4;
+      font-weight: 700;
     }
     .ai-status-dot {
       width: 8px;
@@ -4539,13 +4581,15 @@
       </div>
 
       <div class="topbar-ai-wrap" id="topbar-ai-wrap">
-        <button type="button" class="topbar-ai-pill" id="btn-topbar-ai-status" onclick="toggleTopbarAiPopover(event)" aria-haspopup="true" aria-expanded="false" title="Активный режим ИИ и быстрая смена (Облако / Гибрид / На этом ПК)">
+        <button type="button" class="topbar-ai-pill" id="btn-topbar-ai-status" onclick="toggleTopbarAiPopover(event)" aria-haspopup="true" aria-expanded="false" title="Режим маршрутизации ИИ (Облако / Гибрид 18+ / Только на этом ПК)">
           <span class="ai-status-dot is-cloud" id="topbar-ai-dot" aria-hidden="true"></span>
           <span id="topbar-ai-mode-lbl">Облако</span>
-          <span class="topbar-ai-sep">·</span>
-          <span class="topbar-ai-model-lbl" id="topbar-ai-model-lbl">auto</span>
+          <span class="topbar-ai-model-lbl" id="topbar-ai-model-lbl" style="display:none;">auto</span>
           <svg class="ui-ico ui-ico-sm" style="color:var(--text-muted);" viewBox="0 0 24 24" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
         </button>
+        <select id="topbar-sel-model" class="topbar-model-select" aria-label="Рабочая модель перевода" title="Быстрый выбор рабочей модели перевода" onchange="setSelectedModelFromTopbar(this.value)">
+          <option value="auto">✨ Автовыбор</option>
+        </select>
 
         <div class="topbar-ai-popover" id="topbar-ai-popover" role="menu" aria-label="Режим работы ИИ" onclick="event.stopPropagation()">
           <div class="ai-pop-header">
@@ -5601,6 +5645,22 @@
 
                   <label class="toggle-row">
                     <div class="toggle-row-text">
+                      <span class="toggle-row-title">Быстрый словарь шаблонов и звуков (SFX, 0 токенов ИИ) <span id="fast-dict-count-badge" style="font-size:11.5px; color:var(--mint); font-weight:600; margin-left:6px;"></span></span>
+                      <span class="toggle-row-sub">Мгновенно переводит короткие однозначные реплики (えっ！？, 待って, ちかっ…) и звуки (ドキドキ, ガチャ…) без нагрузки на нейросеть</span>
+                    </div>
+                    <input id="chk-fast-dict-enabled" type="checkbox" checked onchange="setSettingsDirty(true)" />
+                  </label>
+
+                  <label class="toggle-row">
+                    <div class="toggle-row-text">
+                      <span class="toggle-row-title">Офлайн-база японских фамилий и мест (JMnedict) <span id="jmnedict-count-badge" style="font-size:11.5px; color:var(--mint); font-weight:600; margin-left:6px;"></span></span>
+                      <span class="toggle-row-sub">Автоматически подсказывает нейросети точные чтения японских фамилий и городов (堀田 → Hotta, 小村 → Komura) прямо во время анализа главы</span>
+                    </div>
+                    <input id="chk-jmnedict-enabled" type="checkbox" checked onchange="setSettingsDirty(true)" />
+                  </label>
+
+                  <label class="toggle-row">
+                    <div class="toggle-row-text">
                       <span class="toggle-row-title">Сначала прочитать всю главу до перевода</span>
                       <span class="toggle-row-sub">Распознаёт все страницы заранее для общего контекста, имён и точного распределения 18+ сцен</span>
                     </div>
@@ -6450,7 +6510,8 @@
                     <button type="button" class="romaji-copy-btn" onclick="loadGlossaryPanel()">Обновить</button>
                   </div>
                 </div>
-                <div class="section-desc">Фиксирует одинаковый перевод имён и терминов во всех пачках и главах.</div>
+                <div class="section-desc">Фиксирует одинаковый перевод имён и терминов во всех пачках и главах. Также студия сама подхватывает файлы <code>glossary.json</code> / <code>.csv</code> / <code>.tsv</code> / <code>.txt</code> из папки с главой или серией.</div>
+                <div id="glossary-file-autoload-bar" style="display:none; font-size:12px; color:var(--mint); background:rgba(52,211,153,0.08); border:1px solid rgba(52,211,153,0.25); border-radius:9px; padding:7px 11px;"></div>
                 <div class="glossary-add-grid">
                   <div class="field-box">
                     <label for="inp-gloss-src">Оригинал:</label>
@@ -6496,7 +6557,7 @@
 
                 <details class="adv-disclosure">
                   <summary>
-                    <span>Импорт и экспорт глоссария (.txt Sakura / .json / .tsv)</span>
+                    <span>Импорт и экспорт глоссария (.json / .csv / .tsv / .txt Sakura)</span>
                     <svg class="ui-ico ui-ico-sm adv-chev" viewBox="0 0 24 24" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
                   </summary>
                   <div style="display:flex; flex-direction:column; gap:10px;">
@@ -6507,12 +6568,12 @@
                         <button type="button" class="soft-btn" style="padding:5px 11px; font-size:12px;" onclick="exportGlossaryFormat('tsv')">TSV</button>
                       </div>
                       <div style="display:flex; flex-wrap:wrap; gap:6px;">
-                        <input type="file" id="inp-glossary-file" accept=".txt,.json,.tsv" style="display:none;" onchange="onGlossaryFilePicked(this)" />
+                        <input type="file" id="inp-glossary-file" accept=".txt,.json,.tsv,.csv" style="display:none;" onchange="onGlossaryFilePicked(this)" />
                         <button type="button" class="soft-btn" style="padding:5px 11px; font-size:12px;" onclick="document.getElementById('inp-glossary-file').click()">Выбрать файл</button>
                         <button type="button" class="btn-save-edit" style="padding:5px 13px; font-size:12px;" onclick="importGlossaryFromTextarea()">Импортировать</button>
                       </div>
                     </div>
-                    <textarea id="inp-glossary-io-text" placeholder="Формат Sakura: 七香->Нанака #Главная героиня..." style="width:100%; height:90px; background:#0d0b14; color:#e0e7ff; border:1px solid var(--border-subtle); border-radius:9px; padding:9px; font-family:Consolas, monospace; font-size:12px; resize:vertical;"></textarea>
+                    <textarea id="inp-glossary-io-text" placeholder="Поддерживаются: glossary.json (DeepManga / manga-translator / массив / объект), CSV (SourceText,TargetText,Note), TSV и Sakura (七香->Нанака #героиня)..." style="width:100%; height:90px; background:#0d0b14; color:#e0e7ff; border:1px solid var(--border-subtle); border-radius:9px; padding:9px; font-family:Consolas, monospace; font-size:12px; resize:vertical;"></textarea>
                   </div>
                 </details>
               </div>
@@ -7238,6 +7299,14 @@ Style & Localization Guidelines:
         modelEl.textContent = shortModel || "auto";
         modelEl.title = shortModel || "auto";
       }
+      const topSel = document.getElementById("topbar-sel-model");
+      if (topSel) {
+        if (rawSel && Array.from(topSel.options).some(o => o.value === rawSel)) {
+          topSel.value = rawSel;
+        }
+        const selectedOpt = topSel.options[topSel.selectedIndex];
+        topSel.title = selectedOpt ? `Рабочая модель: ${selectedOpt.textContent}` : `Рабочая модель: ${shortModel || "auto"}`;
+      }
       const bCloud = document.getElementById("btn-top-cloud-only");
       const bHyb = document.getElementById("btn-top-nsfw-split");
       const bLoc = document.getElementById("btn-top-local-only");
@@ -7374,6 +7443,132 @@ Style & Localization Guidelines:
       syncCloudOnlyUiState();
       if (document.getElementById("settings-modal")?.classList.contains("open")) {
         setSettingsDirty(true);
+      }
+    }
+
+    function formatTopbarModelLabel(modelId, fallbackName) {
+      const id = String(modelId || "");
+      if (!id || id === "auto") return "✨ Автовыбор";
+      const bare = id.replace(/^.*?::/, "").replace(/\.gguf$/i, "");
+      if (id.startsWith("llamacpp::")) return `⚡ ${bare}`;
+      if (id.startsWith("ollama::")) return `🦙 ${bare}`;
+      if (id.startsWith("unsloth::") || id.startsWith("cloud::") || id.startsWith("openai::")) return `☁️ ${bare}`;
+      return fallbackName || bare;
+    }
+
+    function syncTopbarModelSelect(models, selectedVal, activeAutoLabel) {
+      const topSel = document.getElementById("topbar-sel-model");
+      if (!topSel) return;
+      topSel.innerHTML = "";
+      const autoOpt = document.createElement("option");
+      autoOpt.value = "auto";
+      autoOpt.textContent = activeAutoLabel ? `✨ Авто (${String(activeAutoLabel).replace(/\.gguf$/i, "")})` : "✨ Автовыбор";
+      topSel.appendChild(autoOpt);
+
+      const localLlama = [];
+      const localOllama = [];
+      const cloudList = [];
+      const seen = new Set(["auto"]);
+
+      (models || []).forEach(m => {
+        if (!m || !m.id || seen.has(m.id)) return;
+        const isNotInstalled = m.installed === false || String(m.installed).toLowerCase() === "false";
+        const isPureOcr = String(m.id || "").toLowerCase().includes("glm-ocr");
+        if ((isNotInstalled || isPureOcr) && m.id !== selectedVal) return;
+        seen.add(m.id);
+        if (m.id.startsWith("llamacpp::")) {
+          localLlama.push(m);
+        } else if (m.id.startsWith("ollama::")) {
+          localOllama.push(m);
+        } else {
+          cloudList.push(m);
+        }
+      });
+
+      const appendGroup = (label, list) => {
+        if (!list.length) return;
+        const og = document.createElement("optgroup");
+        og.label = label;
+        list.forEach(m => {
+          const opt = document.createElement("option");
+          opt.value = m.id;
+          opt.textContent = formatTopbarModelLabel(m.id, m.name);
+          og.appendChild(opt);
+        });
+        topSel.appendChild(og);
+      };
+
+      appendGroup("⚡ На этом ПК (llama.cpp)", localLlama);
+      appendGroup("🦙 На этом ПК (Ollama)", localOllama);
+      appendGroup("☁️ Облачные модели (API)", cloudList);
+
+      const targetVal = (selectedVal && selectedVal !== "auto") ? selectedVal : "auto";
+      if (targetVal !== "auto" && !seen.has(targetVal)) {
+        const extraOpt = document.createElement("option");
+        extraOpt.value = targetVal;
+        extraOpt.textContent = formatTopbarModelLabel(targetVal, targetVal);
+        topSel.appendChild(extraOpt);
+      }
+      topSel.value = targetVal;
+      const selOpt = topSel.options[topSel.selectedIndex];
+      topSel.title = selOpt ? `Рабочая модель: ${selOpt.textContent}` : "Быстрый выбор рабочей модели перевода";
+    }
+
+    async function setSelectedModelFromTopbar(modelId) {
+      const mod = String(modelId || "auto").trim() || "auto";
+      const selEl = document.getElementById("sel-model");
+      const chkCloudOnly = document.getElementById("chk-cloud-only-no-local-fallback");
+      const customInp = document.getElementById("inp-custom-model");
+      if (customInp) customInp.value = "";
+      if (selEl) {
+        ensureSelectHasOption(selEl, mod, formatTopbarModelLabel(mod, mod));
+        selEl.value = mod;
+      }
+
+      const isLocal = mod.startsWith("llamacpp::") || mod.startsWith("ollama::");
+      const isCloud = mod.startsWith("unsloth::") || mod.startsWith("cloud::") || mod.startsWith("openai::");
+      if (isLocal) {
+        try { localStorage.setItem("miko_last_local_model_v1", mod); } catch (_) {}
+        if (chkCloudOnly) chkCloudOnly.checked = false;
+        syncTranslationProfileSelects("local_only");
+      } else if (isCloud) {
+        try { localStorage.setItem("miko_last_cloud_model_v1", mod); } catch (_) {}
+        if (translationProfile === "local_only") {
+          syncTranslationProfileSelects(normalizePipelineMode(pipelineMode) === "ultra" ? "eco_book" : "balanced");
+        }
+      }
+
+      updateDeepSeekPresetCards(mod, document.getElementById("inp-unsloth-url")?.value || "");
+      syncCloudOnlyUiState();
+      syncTopbarAiPillUi();
+
+      const payload = {
+        selected_model: mod,
+        translation_profile: translationProfile,
+        cloud_only_no_local_fallback: Boolean(chkCloudOnly?.checked)
+      };
+      try {
+        const res = await fetch("/settings", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify(payload)
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err.detail || `HTTP ${res.status}`);
+        }
+        if (typeof isJobRunning !== "undefined" && isJobRunning && mod !== "auto") {
+          await fetch("/folder_control", {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({ action: "switch_model", model: mod })
+          }).catch(() => {});
+        }
+        await loadHealth(false, { forceFormSync: true });
+        syncCloudOnlyUiState();
+        sayMiko(`Рабочая модель переключена: ${formatTopbarModelLabel(mod, mod)}`);
+      } catch (e) {
+        sayMiko(`Не удалось сменить модель: ${e?.message || String(e)}`);
       }
     }
 
@@ -8131,7 +8326,7 @@ Style & Localization Guidelines:
           cardsEl.innerHTML =
             `<div style="background:#110e1c; padding:10px 12px; border-radius:10px; border:1px solid rgba(255,255,255,0.08);">` +
               `<b style="color:var(--sakura);">🦀 Ядро Rust v7:</b><br>` +
-              `Версия: <b>${escapeHtml(d.version || h.version || "7.3.0")}</b> · Старт: <b>${startupMs} мс</b><br>` +
+              `Версия: <b>${escapeHtml(d.version || h.version || "7.4.0")}</b> · Старт: <b>${startupMs} мс</b><br>` +
               `Uptime: <b>${uptimeSec} сек</b> · Шрифтов в <code>fonts/</code>: <b>${Number(d.fonts_count) || 0}</b>` +
             `</div>` +
             `<div style="background:#110e1c; padding:10px 12px; border-radius:10px; border:1px solid rgba(255,255,255,0.08);">` +
@@ -8164,7 +8359,7 @@ Style & Localization Guidelines:
 
         const headerSummary = [
           `=== MIKO STUDIO RUST v7 DIAGNOSTICS ===`,
-          `Version: ${d.version || h.version || "7.3.0"} | GPU: ${gpuName} | ONNX: ${onnxCnt}/6 | Startup: ${startupMs}ms | Uptime: ${uptimeSec}s`,
+          `Version: ${d.version || h.version || "7.4.0"} | GPU: ${gpuName} | ONNX: ${onnxCnt}/6 | Startup: ${startupMs}ms | Uptime: ${uptimeSec}s`,
           `Model: ${h.selected_model || "auto"} | Fallback: ${h.local_fallback_model_multilang || "auto"} | CloudOnly: ${Boolean(h.cloud_only_no_local_fallback)} | BatchPages: ${h.batch_pages || 15}`,
           `SQLite Cache: ${sq.translation_cache_rows || 0} rows | Glossary: ${sq.glossary_rows || 0} rows | PageStates: ${sq.page_state_rows || 0}`,
           `--- Recent Server Log (${rep.log_path || "logs/miko_studio.log"}) ---`,
@@ -8410,6 +8605,21 @@ Style & Localization Guidelines:
     let globalGlossaryList = [];
     let folderGlossaryList = [];
     let lastGlossaryData = null;
+    let fileGlossaryList = [];
+    let fileGlossarySources = [];
+    let lastPickedGlossaryFilename = "";
+
+    function updateGlossaryFileAutoloadBar() {
+      const bar = document.getElementById("glossary-file-autoload-bar");
+      if (!bar) return;
+      if (Array.isArray(fileGlossarySources) && fileGlossarySources.length > 0) {
+        bar.style.display = "block";
+        bar.textContent = `📄 Автоподхвачено из папки манги: ${fileGlossarySources.join(", ")}`;
+      } else {
+        bar.style.display = "none";
+        bar.textContent = "";
+      }
+    }
 
     async function loadGlossaryPanel() {
       try {
@@ -8421,6 +8631,9 @@ Style & Localization Guidelines:
         lastGlossaryData = data;
         globalGlossaryList = Array.isArray(data.global_glossary) ? data.global_glossary : [];
         folderGlossaryList = Array.isArray(data.folder_glossary) ? data.folder_glossary : [];
+        fileGlossaryList = Array.isArray(data.file_glossary) ? data.file_glossary : [];
+        fileGlossarySources = Array.isArray(data.file_glossary_sources) ? data.file_glossary_sources : [];
+        updateGlossaryFileAutoloadBar();
         renderGlossaryTable();
         const ioTa = document.getElementById("inp-glossary-io-text");
         if (ioTa && !ioTa.value.trim() && data.sakura_text) {
@@ -8439,40 +8652,48 @@ Style & Localization Guidelines:
       folderGlossaryList.forEach(item => {
         folderMap.set(`${item.src}||${item.target_lang || "all"}`, item);
       });
+      const fileMap = new Map();
+      fileGlossaryList.forEach(item => {
+        fileMap.set(`${item.src}||${item.target_lang || "all"}`, item);
+      });
       const globalMap = new Map();
       globalGlossaryList.forEach(item => {
         globalMap.set(`${item.src}||${item.target_lang || "all"}`, item);
       });
 
-      const allKeys = Array.from(new Set([...globalMap.keys(), ...folderMap.keys()]));
+      const allKeys = Array.from(new Set([...globalMap.keys(), ...fileMap.keys(), ...folderMap.keys()]));
       if (allKeys.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color:var(--text-muted); padding:14px;">Глоссарий пока пуст. Добавьте имена персонажей выше или нажмите «➕ Из активного блока»!</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color:var(--text-muted); padding:14px;">Глоссарий пока пуст. Добавьте имена персонажей выше, положите <code>glossary.json</code> в папку главы или нажмите «Из блока»!</td></tr>`;
         return;
       }
 
       tbody.innerHTML = allKeys.map((key, idx) => {
         const inGlobal = globalMap.has(key);
+        const inFile = fileMap.has(key);
         const inFolder = folderMap.has(key);
-        const item = inFolder ? folderMap.get(key) : globalMap.get(key);
-        const scopeBadge = (inGlobal && inFolder)
-          ? "🌐 Глоб. + 📁 Глава"
-          : (inFolder ? "📁 Глава" : "🌐 Глобальный");
+        const item = inFolder ? folderMap.get(key) : (inFile ? fileMap.get(key) : globalMap.get(key));
+        const badges = [];
+        if (inGlobal) badges.push("🌐 Глоб.");
+        if (inFile) badges.push("📄 Файл");
+        if (inFolder) badges.push("📁 Глава");
+        const scopeBadge = badges.join(" + ") || "🌐 Глобальный";
         const eSrc = escapeHtml(item.src || "");
         const eDst = escapeHtml(item.dst || "");
         const eNote = escapeHtml(item.note || "—");
+        const delBtn = (inGlobal || inFolder)
+          ? `<button type="button" class="btn-delete-block" style="padding:2px 7px;" onclick="removeGlossaryEntryByKey('${escapeJsAttr(key)}', event)" title="Удалить запись из глоссария">🗑</button>`
+          : `<span style="font-size:11px; color:var(--text-muted);" title="Запись из файла glossary.json в папке манги">файл</span>`;
         return (
           `<tr onclick="prefillGlossaryEdit(${idx})" style="cursor:pointer;" title="Кликните, чтобы изменить эту запись">` +
             `<td style="font-weight:700; color:#e0e7ff;">${eSrc}</td>` +
             `<td style="font-weight:700; color:var(--mint);">${eDst}</td>` +
             `<td style="color:var(--text-muted); font-size:11px;">${eNote}</td>` +
             `<td style="font-size:11px;">${scopeBadge}</td>` +
-            `<td style="text-align:right;">` +
-              `<button type="button" class="btn-delete-block" style="padding:2px 7px;" onclick="removeGlossaryEntryByKey('${escapeJsAttr(key)}', event)" title="Удалить запись из глоссария">🗑</button>` +
-            `</td>` +
+            `<td style="text-align:right;">${delBtn}</td>` +
           `</tr>`
         );
       }).join("");
-      window._currentGlossaryKeys = allKeys.map(k => folderMap.get(k) || globalMap.get(k));
+      window._currentGlossaryKeys = allKeys.map(k => folderMap.get(k) || fileMap.get(k) || globalMap.get(k));
     }
 
     function prefillGlossaryEdit(idx) {
@@ -8586,14 +8807,19 @@ Style & Localization Guidelines:
           folder_path: currentFolder || null,
           target_lang: targetLang,
           import_text: rawText,
+          import_filename: lastPickedGlossaryFilename || null,
           import_scope: scope,
           merge_import: true
         })
       });
       if (res.ok) {
         const data = await res.json();
+        lastPickedGlossaryFilename = "";
         globalGlossaryList = data.global_glossary || [];
         folderGlossaryList = data.folder_glossary || [];
+        fileGlossaryList = Array.isArray(data.file_glossary) ? data.file_glossary : [];
+        fileGlossarySources = Array.isArray(data.file_glossary_sources) ? data.file_glossary_sources : [];
+        updateGlossaryFileAutoloadBar();
         renderGlossaryTable();
         document.getElementById("inp-glossary-io-text").value = data.sakura_text || "";
         sayMiko(`Успешно импортировано терминов в глоссарий: ${data.imported_count || 0} шт.! 📖🌸`);
@@ -8603,6 +8829,7 @@ Style & Localization Guidelines:
     function onGlossaryFilePicked(inputEl) {
       const file = inputEl?.files?.[0];
       if (!file) return;
+      lastPickedGlossaryFilename = file.name || "";
       const reader = new FileReader();
       reader.onload = async () => {
         const content = String(reader.result || "");
@@ -10479,6 +10706,28 @@ Style & Localization Guidelines:
             const chkNl = document.getElementById("chk-name-lock");
             if (chkNl) chkNl.checked = data.name_lock;
           }
+          if (typeof data.fast_dict_enabled === "boolean") {
+            const chkFd = document.getElementById("chk-fast-dict-enabled");
+            if (chkFd) chkFd.checked = data.fast_dict_enabled;
+          }
+          if (typeof data.jmnedict_enabled === "boolean") {
+            const chkJm = document.getElementById("chk-jmnedict-enabled");
+            if (chkJm) chkJm.checked = data.jmnedict_enabled;
+          }
+          if (data.fast_dict_stats) {
+            const bFd = document.getElementById("fast-dict-count-badge");
+            if (bFd) {
+              const total = (Number(data.fast_dict_stats.phrase_keys) || 0) + (Number(data.fast_dict_stats.sfx_keys) || 0);
+              bFd.textContent = `(${total.toLocaleString("ru-RU")} фраз и SFX)`;
+            }
+          }
+          if (data.jmnedict_stats) {
+            const bJm = document.getElementById("jmnedict-count-badge");
+            if (bJm) {
+              const total = (Number(data.jmnedict_stats.surnames) || 0) + (Number(data.jmnedict_stats.places) || 0) + (Number(data.jmnedict_stats.given_names) || 0);
+              bJm.textContent = `(${total.toLocaleString("ru-RU")} имён и мест)`;
+            }
+          }
           if (typeof data.chapter_prepass === "boolean") {
             const chkPre = document.getElementById("chk-chapter-prepass");
             if (chkPre) chkPre.checked = data.chapter_prepass;
@@ -10656,6 +10905,7 @@ Style & Localization Guidelines:
           sel.appendChild(fallbackOpt);
         }
         sel.value = (data.selected_model && data.selected_model !== "auto") ? data.selected_model : "auto";
+        syncTopbarModelSelect(models, sel.value, act);
         syncLiveMonitorModelOptions(models, sel.value);
         populateStackTranslationSelect(models, data.default_model_stack?.translation_model || data.selected_model || "auto", act);
         if (data.default_model_stack) {
@@ -11339,6 +11589,8 @@ Style & Localization Guidelines:
           prompt_preset_id: activePromptPresetId || "standard",
           adult_canon_en: Boolean(document.getElementById("chk-adult-canon-en")?.checked ?? true),
           name_lock: Boolean(document.getElementById("chk-name-lock")?.checked ?? true),
+          fast_dict_enabled: Boolean(document.getElementById("chk-fast-dict-enabled")?.checked ?? true),
+          jmnedict_enabled: Boolean(document.getElementById("chk-jmnedict-enabled")?.checked ?? true),
           chapter_prepass: Boolean(document.getElementById("chk-chapter-prepass")?.checked ?? true),
           qa_linter_mode: document.getElementById("sel-qa-linter-mode")?.value || "fix_and_retry",
           ultra_proofread_mode: document.getElementById("sel-ultra-proofread-mode")?.value || "selective",

@@ -506,6 +506,10 @@ fn format_katakana_name_romaji(kata: &str) -> String {
         .join(" ")
 }
 
+pub(crate) fn is_valid_katakana_given_name(stem: &str) -> bool {
+    is_valid_auto_name_stem(stem, build_katakana_stoplist())
+}
+
 fn is_valid_auto_name_stem(stem: &str, stoplist: &HashSet<String>) -> bool {
     let trimmed = stem.trim_matches('・').trim_start_matches('ー');
     let char_len = trimmed.chars().count();

@@ -1,6 +1,6 @@
-# PROJECT_CONTEXT.md — Архитектура и технический справочник Miko-chan Manga Studio (v7.3.0 Pure Rust)
+# PROJECT_CONTEXT.md — Архитектура и технический справочник Miko-chan Manga Studio (v7.4.0 Pure Rust)
 
-> **Актуальность:** 2026-12-15 · Версия `7.3.0` (`Cargo.toml` / `APP_VERSION_RS`) · 100% Pure Rust (без Python-рантайма; устаревшая Python-ветка v6.x заархивирована в Git-теге `legacy-python-v6`).
+> **Актуальность:** 2026-12-16 · Версия `7.4.0` (`Cargo.toml` / `APP_VERSION_RS`) · 100% Pure Rust (без Python-рантайма; устаревшая Python-ветка v6.x заархивирована в Git-теге `legacy-python-v6`).
 > **Быстрый старт для ИИ-агента:** начните с `AGENTS.md`, а для полного списка HTTP-эндпоинтов, CLI-флагов, `AppConfig` и таблиц SQLite откройте `docs/API_AND_CONFIG.md`. Хронология последних правок — в `docs/RECENT_CHANGES.md`.
 
 ---
@@ -124,7 +124,9 @@
 ### `crates/miko-translator` — LLM-перевод, канон и QA
 - `src/readings.rs` — чтения имён из примечаний `romaji=…`, транслитерация каны, локальные запросы для непрочитанных фрагментов с соседними репликами. Ответы с оставшимися кандзи отбрасываются. Для обычного пакетного режима `target_lang=romaji` предусмотрен отдельный промпт и проверка полноты перед сохранением результата.
 - `src/client.rs` (3 359) — `RustTranslator`, `TranslateBatchRequest/Result`, облачный/локальный роутинг, 3x параллельные облачные чанки, 8-фразное дробление при отказах, `partition_ranges_for_local_budget` (мега-батчинг), `call_llamacpp_chat`, `call_ollama_chat`, `EndpointCircuitBreaker`, `TranslateRunControl`.
-- `src/lib.rs` (2 185) — экспорты, утилиты глоссария (Sakura/TSV), высокоуровневые тесты.
+- `src/lib.rs` — экспорты, утилиты глоссария (Sakura/TSV/CSV/JSON-парсер `parse_glossary_file_content`), высокоуровневые тесты.
+- `src/fast_dict.rs` — `FastDict` (`assets/fast_dict.json`, ~1 650+ фраз и SFX из кураторской таблицы и `nanoskript/jp-onomatopoeia`), мгновенный перевод однозначных коротких реплик и SFX без вызова LLM (с учётом пунктуации и приоритета пользовательского глоссария).
+- `src/jmnedict.rs` — `JmnedictDb` (`assets/jmnedict_names.tsv.gz`, ~893 КБ gzip, 131K японских фамилий, имён и топонимов из `japanese-personal-name-dataset` + `EDRDG JMnedict 3.6.2`), контекстное авто-извлечение чтений (`auto-lock:jmnedict`).
 - `src/llamacpp.rs` (1 126) — `LlamaCppManager`, сканирование split-GGUF в `models/gguf/`, сборка CLI-аргументов (`build_llama_server_args`), авто-откат неподдерживаемых флагов, Win32 Job Object, 10-минутный idle-watchdog.
 - `src/prompts.rs` — системные/пользовательские промпты, антицензурная обёртка, детектор диалоговых пар «Вопрос → Ответ» (`detect_direct_address_qa_hints`), компактные лимиты символов для узких бабблов (<=42), парсер плоского JSON, `is_refusal_response`, `kana_to_romaji`, `compute_translation_cache_key_with_prompts`.
 - `src/local_models.rs` (825) — каталог `RECOMMENDED_LOCAL_MODELS`, `ModelFamily`, `inference_profile_for_model`, `assess_hardware_fit` (под 16 ГБ VRAM + 32 ГБ RAM), `recommended_n_cpu_moe`.
@@ -191,7 +193,7 @@
 
 ## 6. Расширение Chrome (`extension/`) и скрипты запуска
 
-- **`extension/` (Manifest V3, v7.3.0):**
+- **`extension/` (Manifest V3, v7.4.0):**
   - `manifest.json` — хосты `http://127.0.0.1:8000/*` и `http://localhost:8000/*`, горячая клавиша `Alt+T` («Перевести все видимые страницы манги»).
   - `background.js` — сервис-воркер, бинарная отправка на `/translate/jobs`, опрос и отмена по ID, запуск перевода папок (`START_FOLDER_TRANSLATION`), управление разрешениями.
   - `content.js` — оверлей поверх страниц манги в браузере, ограниченное чтение изображения и передача в сервис-воркер, панель настроек, запуск студии по протоколу `manga-translator://`.

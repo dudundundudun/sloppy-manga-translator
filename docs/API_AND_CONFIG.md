@@ -62,7 +62,7 @@
 #### Глоссарий, канон 18+, промпты, книга главы и QA
 | Метод | Путь | Обработчик | Назначение |
 | :--- | :--- | :--- | :--- |
-| `GET`/`POST` | `/glossary` | `get_glossary` / `save_glossary` | Чтение/сохранение глоссария (`scope`: `"global"` или папка) |
+| `GET`/`POST` | `/glossary` | `get_glossary` / `save_glossary` | Чтение/сохранение глоссария (`scope`: `"global"` / папка), автоподхват `glossary.json`/`.csv`/`.tsv`/`.txt` из папки главы/серии (`file_glossary`, `file_glossary_sources`) и импорт (`import_text`, `import_filename`, `import_scope`) |
 | `GET`/`POST` | `/canon/en` | `get_canon_en` / `post_canon_en` | Встроенный 18+ канон и пользовательские оверрайды из SQLite |
 | `POST` | `/prompt_preview` | `post_prompt_preview` | Предпросмотр собранных system/user промптов |
 | `POST` | `/test_prompt` | `post_test_prompt` | Пробный вызов LLM по текущим настройкам промпта |
@@ -214,7 +214,7 @@
   - `pipeline_mode` (`"fast"` \| `"balanced"` \| `"accuracy"` \| `"ultra"`), `translation_profile` (`"eco_book"` \| `"balanced"` \| `"turbo"` \| `"local_only"`), `ultra_proofread_mode`
   - При `local_only` перевод не получает адрес и ключ облака. Явная проверка провайдера через `/models?refresh=true` остаётся отдельным сетевым действием.
   - `batch_pages` (`u32`, 1..100, дефолт в `config.example.json`: `15`), `lookahead_lines` (`4`)
-  - `chapter_prepass`, `name_lock`, `adult_canon_en`, `qa_linter_mode` (`"off"` \| `"fix"` \| `"fix_and_retry"`)
+  - `chapter_prepass`, `name_lock`, `adult_canon_en`, `fast_dict_enabled` (дефолт `true`, быстрый словарь коротких фраз и SFX без LLM), `jmnedict_enabled` (дефолт `true`, офлайн-база 131K японских фамилий/имён/топонимов `JMnedict`), `qa_linter_mode` (`"off"` \| `"fix"` \| `"fix_and_retry"`)
   - `anti_censorship_prompt`, `anti_censorship_custom_prompt`, `custom_system_prompt`, `custom_context_prompt`, `prompt_preset_id`
 - **OCR и вёрстка:**
   - `text_filter_mode` (`"bubbles_only"` \| `"dialogue_only"` \| `"bubbles_no_sighs"` \| `"all"`), `skip_sfx`, `skip_sighs`, `detect_free_text`, `min_text_length`

@@ -650,7 +650,111 @@ async fn chapter_passport_school_ciphers_and_qa_hints_work_end_to_end_without_cl
         saved_manifest["pages"]["0.png"]["blocks"][2]["translated_text"],
         "I'm Kyuji Hotta, a 2nd-year middle schooler."
     );
+    // Cloud NEVER receives auto-lock:jmnedict either
+    assert!(cloud_bodies.iter().all(|b| !b.contains("auto-lock:jmnedict")));
+    // Chapter analysis name_lock automatically locked JMnedict surnames (堀田 => Hotta, 小村 => Komura)
+    let nl = saved_manifest["name_lock"].as_array().unwrap();
+    assert!(nl
+        .iter()
+        .any(|e| e["src"] == "堀田" && e["dst"] == "Hotta"));
+    assert!(nl
+        .iter()
+        .any(|e| e["src"] == "小村" && e["dst"] == "Komura"));
 
     drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn folder_glossary_autoload_community_import_and_dict_settings() {
+    let (mock_url, _) = provider(None).await;
+    let root = temp_root();
+    let series_dir = root.join("my_manga_series");
+    let ch_dir = series_dir.join("chapter_01");
+    fs::create_dir_all(&ch_dir).unwrap();
+
+    // Parent series glossary.json (DeepManga object format)
+    fs::write(
+        series_dir.join("glossary.json"),
+        r#"{"glossary":{"祖土村":"Sodomura","小村":"Komura-Series"}}"#,
+    )
+    .unwrap();
+    // Chapter glossary.csv overrides 小村 and adds 堀田
+    fs::write(
+        ch_dir.join("glossary.csv"),
+        "SourceText,TargetText,Description\n小村,Komura,chapter override\n堀田,Hotta,surname\n",
+    )
+    .unwrap();
+
+    let state = AppState::init(root.clone()).unwrap();
+    state.allowed_roots.register_root(&root).unwrap();
+    let ui = build_router(state);
+
+    // 1. /health reports fast_dict and jmnedict stats & defaults
+    let h = call(&ui, "/health", Value::Null).await;
+    assert_eq!(h["fast_dict_enabled"], true);
+    assert_eq!(h["jmnedict_enabled"], true);
+    assert!(h["fast_dict_stats"]["phrase_keys"].as_u64().unwrap() >= 250);
+    assert!(h["jmnedict_stats"]["surnames"].as_u64().unwrap() >= 70_000);
+
+    // 2. /settings persists toggling fast_dict_enabled / jmnedict_enabled
+    let s = call(
+        &ui,
+        "/settings",
+        json!({"fast_dict_enabled": false, "jmnedict_enabled": false}),
+    )
+    .await;
+    assert_eq!(s["fast_dict_enabled"], false);
+    assert_eq!(s["jmnedict_enabled"], false);
+
+    // 3. GET /glossary auto-loads both parent glossary.json and chapter glossary.csv
+    let enc_fp = ch_dir.to_string_lossy().replace('\\', "/");
+    let g = call(
+        &ui,
+        &format!("/glossary?folder_path={enc_fp}"),
+        Value::Null,
+    )
+    .await;
+    let sources: Vec<String> = g["file_glossary_sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    assert!(sources.iter().any(|s| s.contains("../glossary.json")));
+    assert!(sources.iter().any(|s| s.contains("glossary.csv")));
+    let file_entries = g["file_glossary"].as_array().unwrap();
+    assert!(file_entries
+        .iter()
+        .any(|e| e["src"] == "祖土村" && e["dst"] == "Sodomura"));
+    assert!(file_entries
+        .iter()
+        .any(|e| e["src"] == "小村" && e["dst"] == "Komura"));
+    assert!(file_entries
+        .iter()
+        .any(|e| e["src"] == "堀田" && e["dst"] == "Hotta"));
+
+    // 4. POST /glossary import_text actually imports community JSON and returns imported_count
+    let imp = call(
+        &ui,
+        "/glossary",
+        json!({
+            "folder_path": ch_dir.to_string_lossy(),
+            "import_text": r#"{"character_names":[{"ja":"七香","en":"Nanaka"}]}"#,
+            "import_filename": "community.json",
+            "import_scope": "global",
+            "merge_import": true
+        }),
+    )
+    .await;
+    assert_eq!(imp["imported_count"], 1);
+    assert!(imp["global_glossary"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["src"] == "七香" && e["dst"] == "Nanaka"));
+
+    let _ = mock_url;
+    drop(ui);
     fs::remove_dir_all(root).unwrap();
 }

@@ -1170,6 +1170,7 @@ async fn stopped_review_resumes_after_batch_resize_without_retranslating() {
         let mut cfg = c.state.config.write().unwrap();
         cfg.pipeline_mode = "ultra".into();
         cfg.ultra_proofread_mode = "full".into();
+        cfg.fast_dict_enabled = false;
         cfg.batch_pages = 1;
     }
     let options = || {

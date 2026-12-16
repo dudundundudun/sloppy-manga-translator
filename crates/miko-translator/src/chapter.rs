@@ -1,4 +1,5 @@
 use crate::canon::{is_explicit_nsfw_line, match_canon, CanonDb};
+use crate::jmnedict::builtin_jmnedict_db;
 use crate::names::{
     extract_chapter_character_profiles, extract_katakana_name_candidates,
     infer_fandom_series_from_candidates, match_fandom_series, resolve_name_lock, FandomDb,
@@ -28,6 +29,17 @@ impl ChapterAnalysis {
         series_hint: Option<&str>,
         canon: &CanonDb,
         fandom: &FandomDb,
+    ) -> Self {
+        Self::build_with_options(blocks, series_hint, canon, fandom, true)
+    }
+
+    /// Локальный анализ главы с явным управлением офлайн-подсказками фамилий и топонимов `JMnedict`.
+    pub fn build_with_options(
+        blocks: &[TextBlock],
+        series_hint: Option<&str>,
+        canon: &CanonDb,
+        fandom: &FandomDb,
+        jmnedict_enabled: bool,
     ) -> Self {
         let lines: Vec<String> = blocks
             .iter()
@@ -77,6 +89,19 @@ impl ChapterAnalysis {
             for entry in intro_locks {
                 if existing_srcs.insert(entry.src.clone()) {
                     name_lock.push(entry);
+                }
+            }
+        }
+
+        if jmnedict_enabled && !lines.is_empty() {
+            let jm_locks = builtin_jmnedict_db().extract_name_locks(&lines, &name_lock);
+            if !jm_locks.is_empty() {
+                let mut existing_srcs: HashSet<String> =
+                    name_lock.iter().map(|g| g.src.clone()).collect();
+                for entry in jm_locks {
+                    if existing_srcs.insert(entry.src.clone()) {
+                        name_lock.push(entry);
+                    }
                 }
             }
         }

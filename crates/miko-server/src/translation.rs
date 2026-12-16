@@ -56,6 +56,65 @@ impl Options {
     }
 }
 
+const FOLDER_GLOSSARY_FILES: &[&str] = &[
+    "glossary.json",
+    "glossary.csv",
+    "glossary.tsv",
+    "glossary.txt",
+    "miko_glossary.json",
+];
+const MAX_GLOSSARY_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Автоматически подхватывает внешние файлы глоссария (`glossary.json`, `.csv`, `.tsv`, `.txt`)
+/// из родительской папки тайтла (если она в разрешённых корнях и не является корнем диска)
+/// и из самой папки главы (приоритет у папки главы).
+pub fn load_folder_glossary_files(
+    st: &AppState,
+    folder: &Path,
+) -> (Vec<GlossaryEntry>, Vec<String>) {
+    let mut dirs_to_check: Vec<(&Path, bool)> = Vec::new();
+    if let Some(parent) = folder.parent() {
+        if parent.parent().is_some() && st.allowed_roots.is_within_allowed_roots(parent) {
+            dirs_to_check.push((parent, true));
+        }
+    }
+    if st.allowed_roots.is_within_allowed_roots(folder) {
+        dirs_to_check.push((folder, false));
+    }
+
+    let mut combined: Vec<GlossaryEntry> = Vec::new();
+    let mut loaded_sources: Vec<String> = Vec::new();
+
+    for (dir, is_parent) in dirs_to_check {
+        for &fname in FOLDER_GLOSSARY_FILES {
+            let candidate = dir.join(fname);
+            if !candidate.is_file() || !st.allowed_roots.is_within_allowed_roots(&candidate) {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(&candidate) else {
+                continue;
+            };
+            if meta.len() == 0 || meta.len() > MAX_GLOSSARY_FILE_BYTES {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&candidate) else {
+                continue;
+            };
+            let parsed = miko_translator::parse_glossary_file_content(&raw, fname);
+            if !parsed.is_empty() {
+                combined = merge_glossaries(&combined, &parsed);
+                if is_parent {
+                    loaded_sources.push(format!("../{fname} ({})", parsed.len()));
+                } else {
+                    loaded_sources.push(format!("{fname} ({})", parsed.len()));
+                }
+            }
+        }
+    }
+
+    (combined, loaded_sources)
+}
+
 pub fn glossary(
     st: &AppState,
     cfg: &AppConfig,
@@ -66,6 +125,9 @@ pub fn glossary(
         .db
         .load_glossary("global")
         .unwrap_or_else(|_| cfg.glossary.clone());
+    let file_glossary = folder
+        .map(|dir| load_folder_glossary_files(st, dir).0)
+        .unwrap_or_default();
     let local = folder
         .and_then(|dir| {
             st.db
@@ -81,7 +143,8 @@ pub fn glossary(
     } else {
         global
     };
-    merge_glossaries(&base, &local)
+    let with_files = merge_glossaries(&base, &file_glossary);
+    merge_glossaries(&with_files, &local)
 }
 
 pub fn clean_options(mode: &str, use_cache: bool) -> miko_cleaner::CleanOptions {
@@ -164,6 +227,8 @@ pub fn template(
             dir,
         ),
         adult_canon_en: cfg.adult_canon_en,
+        fast_dict_enabled: cfg.fast_dict_enabled,
+        jmnedict_enabled: cfg.jmnedict_enabled,
         qa_linter_mode: QaMode::from_str_lossy(&cfg.qa_linter_mode),
         split_nsfw_phrases_to_local: cfg.preflight_nsfw_split,
         bypass_target_lang_skip: manual,

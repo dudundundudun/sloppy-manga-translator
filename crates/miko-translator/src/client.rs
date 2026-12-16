@@ -1,4 +1,6 @@
 use crate::canon::{builtin_canon_en, is_explicit_nsfw_line, match_pure_moan_en, merge_overrides};
+use crate::fast_dict::builtin_fast_dict;
+use crate::jmnedict::builtin_jmnedict_db;
 use crate::llamacpp::LlamaCppManager;
 use crate::local_models::inference_profile_for_model;
 use crate::prompts::{
@@ -297,6 +299,8 @@ pub struct TranslateBatchRequest {
     pub custom_context_prompt: String,
     pub use_cache: bool,
     pub adult_canon_en: bool,
+    pub fast_dict_enabled: bool,
+    pub jmnedict_enabled: bool,
     pub chapter_brief: String,
     pub lookahead_lines: Vec<String>,
     pub qa_linter_mode: QaMode,
@@ -328,6 +332,8 @@ impl Default for TranslateBatchRequest {
             custom_context_prompt: String::new(),
             use_cache: true,
             adult_canon_en: true,
+            fast_dict_enabled: true,
+            jmnedict_enabled: true,
             chapter_brief: String::new(),
             lookahead_lines: Vec::new(),
             qa_linter_mode: QaMode::FixAndRetry,
@@ -451,6 +457,7 @@ pub struct TranslateBatchResult {
     pub active_model: String,
     pub detected_lang: String,
     pub cache_hits: usize,
+    pub fast_dict_hits: usize,
     pub api_calls: usize,
     pub elapsed_ms: u128,
     pub censored_fallback: bool,
@@ -1507,6 +1514,20 @@ impl RustTranslator {
         let prompt_cfg = req.prompt_config();
         let mut fb_prompt_cfg = prompt_cfg.clone();
         fb_prompt_cfg.anti_censorship = true;
+        if req.jmnedict_enabled {
+            let src_lines: Vec<String> = req
+                .blocks
+                .iter()
+                .filter(|b| !b.is_deleted && !b.original_text.trim().is_empty())
+                .map(|b| b.original_text.trim().to_string())
+                .collect();
+            if !src_lines.is_empty() {
+                let jm_locks = builtin_jmnedict_db().extract_name_locks(&src_lines, &req.glossary);
+                if !jm_locks.is_empty() {
+                    req.glossary.extend(jm_locks);
+                }
+            }
+        }
         let cache_keys = if db.is_some() {
             req.dialogue_cache_keys(&prompt_cfg)
         } else {
@@ -1541,6 +1562,7 @@ impl RustTranslator {
         };
 
         let mut cache_hits = 0usize;
+        let mut fast_dict_hits = 0usize;
         let mut api_calls = 0usize;
         let mut censored_fallback = false;
         let mut qa_issues: Vec<(usize, QaIssue)> = Vec::new();
@@ -1598,6 +1620,18 @@ impl RustTranslator {
             if is_en && req.adult_canon_en {
                 if let Some(moan_tr) = match_pure_moan_en(canon_db, &src) {
                     blk.translated_text = moan_tr;
+                    cache_hits += 1;
+                    continue;
+                }
+            }
+
+            // Быстрый словарь однозначных коротких фраз манги и SFX без обращения к LLM
+            if req.fast_dict_enabled && !req.bypass_target_lang_skip {
+                if let Some(fast_hit) =
+                    builtin_fast_dict().lookup(&src, &t_lang, blk.is_free_text, &req.glossary)
+                {
+                    blk.translated_text = fast_hit.text;
+                    fast_dict_hits += 1;
                     cache_hits += 1;
                     continue;
                 }
@@ -1937,6 +1971,7 @@ impl RustTranslator {
             active_model,
             detected_lang,
             cache_hits,
+            fast_dict_hits,
             api_calls,
             elapsed_ms: t0.elapsed().as_millis(),
             censored_fallback,

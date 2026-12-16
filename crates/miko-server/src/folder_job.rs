@@ -558,6 +558,18 @@ async fn process_batches(
 
     let saved_names: Vec<miko_core::GlossaryEntry> =
         serde_json::from_value(manifest["name_lock"].clone()).unwrap_or_default();
+    let (file_gloss_entries, file_gloss_sources) =
+        crate::translation::load_folder_glossary_files(&state, &opts.source_dir);
+    if !file_gloss_sources.is_empty() {
+        let glog = format!(
+            "[Словарь папки] Подхвачены внешние файлы: {} (всего {} записей)",
+            file_gloss_sources.join(", "),
+            file_gloss_entries.len()
+        );
+        push_folder_state(&state, |j| {
+            j.logs.push(glog.clone());
+        });
+    }
     let mut effective_glossary =
         crate::translation::glossary(&state, &cfg, Some(&opts.source_dir), &saved_names);
     let canon_overrides = state.db.load_canon_overrides("en").unwrap_or_default();
@@ -1010,16 +1022,16 @@ async fn process_batches(
                     .map(|b| b.original_text.clone());
                 neighbors.insert(name.clone(), (prev, next));
             }
+            let cur_cfg = job_config();
             let series_hint = extract_series_hint_from_path(&opts.source_dir);
             let merged_canon = merge_overrides(builtin_canon_en(), &canon_overrides);
-            let analysis = ChapterAnalysis::build(
+            let analysis = ChapterAnalysis::build_with_options(
                 &all_blocks,
                 series_hint.as_deref(),
                 &merged_canon,
                 builtin_fandom_db(),
+                cur_cfg.jmnedict_enabled,
             );
-
-            let cur_cfg = job_config();
             if cur_cfg.name_lock {
                 // Приоритет: folder glossary > global glossary > auto name-lock (+ fandom terms)
                 effective_glossary = crate::translation::glossary(
@@ -1921,8 +1933,13 @@ async fn process_batches(
                             } else {
                                 String::new()
                             };
+                            let fast_tag = if tr_res.fast_dict_hits > 0 {
+                                format!(" · словарь {}", tr_res.fast_dict_hits)
+                            } else {
+                                String::new()
+                            };
                             let llm_log = format!(
-                            "[ИИ] Пачка {b_num}/{batches_total}: модель={active_model}, фраз={b_cnt}, кэш={}, запросов={}, время={:.1}с{nsfw_tag}{qa_tag}{miss_tag}",
+                            "[ИИ] Пачка {b_num}/{batches_total}: модель={active_model}, фраз={b_cnt}, кэш={}, запросов={}, время={:.1}с{fast_tag}{nsfw_tag}{qa_tag}{miss_tag}",
                             tr_res.cache_hits + prefetch_hits,
                             tr_res.api_calls,
                             batch_llm_ms as f32 / 1000.0,

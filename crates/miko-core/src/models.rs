@@ -411,6 +411,10 @@ pub struct AppConfig {
     pub chapter_prepass: bool,
     #[serde(default = "default_true")]
     pub name_lock: bool,
+    #[serde(default = "default_true")]
+    pub fast_dict_enabled: bool,
+    #[serde(default = "default_true")]
+    pub jmnedict_enabled: bool,
     #[serde(default = "default_qa_linter_mode")]
     pub qa_linter_mode: String,
     #[serde(default = "default_lookahead_lines")]
@@ -527,6 +531,8 @@ impl AppConfig {
             adult_canon_en: true,
             chapter_prepass: true,
             name_lock: true,
+            fast_dict_enabled: true,
+            jmnedict_enabled: true,
             qa_linter_mode: default_qa_linter_mode(),
             lookahead_lines: default_lookahead_lines(),
             preflight_nsfw_split: true,
@@ -658,6 +664,14 @@ impl AppConfig {
                 serde_json::json!(self.chapter_prepass),
             );
             obj.insert("name_lock".into(), serde_json::json!(self.name_lock));
+            obj.insert(
+                "fast_dict_enabled".into(),
+                serde_json::json!(self.fast_dict_enabled),
+            );
+            obj.insert(
+                "jmnedict_enabled".into(),
+                serde_json::json!(self.jmnedict_enabled),
+            );
             obj.insert(
                 "qa_linter_mode".into(),
                 serde_json::json!(self.qa_linter_mode),
@@ -850,6 +864,12 @@ impl AppConfig {
         }
         if let Some(v) = pick_bool("name_lock") {
             cfg.name_lock = v;
+        }
+        if let Some(v) = pick_bool("fast_dict_enabled") {
+            cfg.fast_dict_enabled = v;
+        }
+        if let Some(v) = pick_bool("jmnedict_enabled") {
+            cfg.jmnedict_enabled = v;
         }
         if let Some(v) = pick_str("qa_linter_mode") {
             let m = v.trim().to_ascii_lowercase();

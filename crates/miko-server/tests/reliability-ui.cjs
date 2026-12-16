@@ -644,6 +644,98 @@ async function testModelCatalogAndQwen4() {
   );
   routeCtx.selectAiRoutingMode("local_only");
   assert.equal(selModel.value, "llamacpp::gemma-4-31b-it-heretic-ara.i1-Q6_K.gguf");
+
+  // Topbar direct model selector sync & 1-click switching (local <-> cloud + live job switch)
+  assert(ui.includes('id="topbar-sel-model"'), "#topbar-sel-model missing from topbar");
+  const topbarOptions = [];
+  const makeNode = tag => ({
+    tag,
+    value: "",
+    label: "",
+    textContent: "",
+    children: [],
+    appendChild(child) {
+      this.children.push(child);
+      if (child.tag === "option") topbarOptions.push(child);
+      if (child.tag === "optgroup") child.children.forEach(c => topbarOptions.push(c));
+    }
+  });
+  const topSel = {
+    value: "auto",
+    title: "",
+    selectedIndex: 0,
+    set innerHTML(_) { topbarOptions.length = 0; this.children = []; },
+    children: [],
+    get options() { return topbarOptions; },
+    appendChild(child) {
+      this.children.push(child);
+      if (child.tag === "option") topbarOptions.push(child);
+      if (child.tag === "optgroup") child.children.forEach(c => topbarOptions.push(c));
+    }
+  };
+  const postedCalls = [];
+  const topCtx = {
+    translationProfile: "balanced",
+    pipelineMode: "ultra",
+    isJobRunning: false,
+    localStorage: { setItem: noop, getItem: () => "" },
+    document: {
+      createElement: tag => makeNode(tag),
+      getElementById: id => ({
+        "topbar-sel-model": topSel,
+        "sel-model": selModel,
+        "chk-cloud-only-no-local-fallback": { checked: true },
+        "inp-custom-model": { value: "old" },
+        "inp-unsloth-url": { value: "" }
+      })[id] || null
+    },
+    syncTranslationProfileSelects: p => { topCtx.translationProfile = p; },
+    normalizePipelineMode: m => m,
+    updateDeepSeekPresetCards: noop,
+    syncCloudOnlyUiState: noop,
+    syncTopbarAiPillUi: noop,
+    loadHealth: async () => {},
+    sayMiko: noop,
+    fetch: async (url, opts) => {
+      postedCalls.push({ url, body: JSON.parse(opts.body) });
+      return { ok: true, json: async () => ({ status: "ok" }) };
+    }
+  };
+  vm.runInNewContext(
+    excerpt("    function ensureSelectHasOption(", "    async function setAiRoutingModeFromTopbar("),
+    topCtx
+  );
+  topCtx.syncTopbarModelSelect(
+    [
+      { id: "llamacpp::Qwen4-35B-A3B.i1-IQ4_XS.gguf", name: "Qwen4", installed: true },
+      { id: "ollama::glm-ocr:latest", name: "GLM-OCR", installed: true },
+      { id: "unsloth::deepseek-v4-flash", name: "DeepSeek Flash", installed: true },
+      { id: "ollama::not-installed:latest", name: "Skip", installed: false }
+    ],
+    "llamacpp::Qwen4-35B-A3B.i1-IQ4_XS.gguf",
+    "Qwen4"
+  );
+  assert.equal(topSel.value, "llamacpp::Qwen4-35B-A3B.i1-IQ4_XS.gguf");
+  assert(!topbarOptions.some(o => o.value.includes("glm-ocr") || o.value.includes("not-installed")));
+  await topCtx.setSelectedModelFromTopbar("llamacpp::Qwen4-35B-A3B.i1-IQ4_XS.gguf");
+  assert.equal(topCtx.translationProfile, "local_only");
+  assert.equal(postedCalls.length, 1);
+  assert.equal(postedCalls[0].url, "/settings");
+  assert.equal(postedCalls[0].body.selected_model, "llamacpp::Qwen4-35B-A3B.i1-IQ4_XS.gguf");
+  assert.equal(postedCalls[0].body.translation_profile, "local_only");
+
+  topCtx.isJobRunning = true;
+  await topCtx.setSelectedModelFromTopbar("unsloth::deepseek-v4-flash");
+  assert.equal(topCtx.translationProfile, "eco_book");
+  assert.equal(postedCalls[1].url, "/settings");
+  assert.equal(postedCalls[2].url, "/folder_control");
+  assert.equal(postedCalls[2].body.action, "switch_model");
+  assert.equal(postedCalls[2].body.model, "unsloth::deepseek-v4-flash");
+
+  assert(ui.includes('id="chk-fast-dict-enabled"'));
+  assert(ui.includes('id="chk-jmnedict-enabled"'));
+  assert(ui.includes('id="glossary-file-autoload-bar"'));
+  assert(ui.includes('accept=".txt,.json,.tsv,.csv"'));
 }
 
 const watchdog=setTimeout(()=>{throw Error("UI test timeout");},15000);

@@ -55,7 +55,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Notify};
 
-pub const APP_VERSION_RS: &str = "7.3.0";
+pub const APP_VERSION_RS: &str = env!("CARGO_PKG_VERSION");
 
 pub struct AppState {
     pub base_dir: PathBuf,
@@ -394,6 +394,10 @@ struct HealthResponse {
     adult_canon_en: bool,
     chapter_prepass: bool,
     name_lock: bool,
+    fast_dict_enabled: bool,
+    jmnedict_enabled: bool,
+    fast_dict_stats: miko_translator::FastDictStats,
+    jmnedict_stats: miko_translator::JmnedictStats,
     qa_linter_mode: String,
     lookahead_lines: u32,
     canon_version: String,
@@ -611,6 +615,10 @@ async fn health_check(State(state): State<Arc<AppState>>) -> Json<HealthResponse
         adult_canon_en: cfg.adult_canon_en,
         chapter_prepass: cfg.chapter_prepass,
         name_lock: cfg.name_lock,
+        fast_dict_enabled: cfg.fast_dict_enabled,
+        jmnedict_enabled: cfg.jmnedict_enabled,
+        fast_dict_stats: miko_translator::builtin_fast_dict().stats(),
+        jmnedict_stats: miko_translator::builtin_jmnedict_db().stats(),
         qa_linter_mode: cfg.qa_linter_mode,
         lookahead_lines: cfg.lookahead_lines,
         canon_version: miko_translator::builtin_canon_en().version.clone(),
@@ -807,11 +815,22 @@ async fn get_glossary(
     } else {
         state.db.load_glossary(&folder_scope).unwrap_or_default()
     };
-    let merged = merge_glossaries(&global_list, &folder_list);
+    let (file_list, file_sources) = q
+        .folder_path
+        .as_deref()
+        .map(|fp| {
+            let dir = crate::folder_job::unwrap_source_folder(Path::new(fp.trim()));
+            crate::translation::load_folder_glossary_files(&state, &dir)
+        })
+        .unwrap_or_default();
+    let with_files = merge_glossaries(&global_list, &file_list);
+    let merged = merge_glossaries(&with_files, &folder_list);
     Json(json!({
         "status": "ok",
         "global_glossary": global_list,
         "folder_glossary": folder_list,
+        "file_glossary": file_list,
+        "file_glossary_sources": file_sources,
         "merged_glossary": merged,
         "sakura_text": export_glossary_to_sakura_text(&merged),
         "tsv_text": export_glossary_to_tsv(&merged),
@@ -824,6 +843,10 @@ struct GlossarySavePayload {
     global_glossary: Option<Vec<GlossaryEntry>>,
     folder_glossary: Option<Vec<GlossaryEntry>>,
     folder_path: Option<String>,
+    import_text: Option<String>,
+    import_filename: Option<String>,
+    import_scope: Option<String>,
+    merge_import: Option<bool>,
 }
 
 async fn save_glossary(
@@ -837,6 +860,58 @@ async fn save_glossary(
                 Json(json!({"detail": err.to_string()})),
             )
                 .into_response();
+        }
+    }
+    let mut imported_count = 0usize;
+    if let Some(ref raw_import) = payload.import_text {
+        let hint = payload.import_filename.as_deref().unwrap_or("");
+        let parsed = miko_translator::parse_glossary_file_content(raw_import, hint);
+        imported_count = parsed.len();
+        if !parsed.is_empty() {
+            let scope = payload
+                .import_scope
+                .as_deref()
+                .unwrap_or("both")
+                .trim()
+                .to_ascii_lowercase();
+            let merge_mode = payload.merge_import.unwrap_or(true);
+            if scope == "global" || scope == "both" {
+                let next_global = if merge_mode {
+                    let cur = state.db.load_glossary("global").unwrap_or_default();
+                    merge_glossaries(&cur, &parsed)
+                } else {
+                    parsed.clone()
+                };
+                if let Err(e) = state.db.replace_glossary("global", &next_global) {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"detail": e.to_string()})),
+                    )
+                        .into_response();
+                }
+                if let Ok(mut cfg) = state.config.write() {
+                    cfg.glossary = next_global;
+                    state.persist_config_if_enabled(&cfg);
+                }
+            }
+            if (scope == "folder" || scope == "both") && payload.folder_path.is_some() {
+                if let Some(ref fp) = payload.folder_path {
+                    let db_scope = format!("folder:{}", fp.trim().to_ascii_lowercase());
+                    let next_folder = if merge_mode {
+                        let cur = state.db.load_glossary(&db_scope).unwrap_or_default();
+                        merge_glossaries(&cur, &parsed)
+                    } else {
+                        parsed
+                    };
+                    if let Err(e) = state.db.replace_glossary(&db_scope, &next_folder) {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({"detail": e.to_string()})),
+                        )
+                            .into_response();
+                    }
+                }
+            }
         }
     }
     if let Some(ref g) = payload.global_glossary {
@@ -873,11 +948,23 @@ async fn save_glossary(
             state.db.load_glossary(&scope).unwrap_or_default()
         })
         .unwrap_or_default();
-    let merged = merge_glossaries(&global_list, &folder_list);
+    let (file_list, file_sources) = payload
+        .folder_path
+        .as_deref()
+        .map(|fp| {
+            let dir = crate::folder_job::unwrap_source_folder(Path::new(fp.trim()));
+            crate::translation::load_folder_glossary_files(&state, &dir)
+        })
+        .unwrap_or_default();
+    let with_files = merge_glossaries(&global_list, &file_list);
+    let merged = merge_glossaries(&with_files, &folder_list);
     Json(json!({
         "status": "ok",
+        "imported_count": imported_count,
         "global_glossary": global_list,
         "folder_glossary": folder_list,
+        "file_glossary": file_list,
+        "file_glossary_sources": file_sources,
         "merged_glossary": merged,
         "sakura_text": export_glossary_to_sakura_text(&merged),
         "tsv_text": export_glossary_to_tsv(&merged),
@@ -904,6 +991,8 @@ struct SettingsPayload {
     adult_canon_en: Option<bool>,
     chapter_prepass: Option<bool>,
     name_lock: Option<bool>,
+    fast_dict_enabled: Option<bool>,
+    jmnedict_enabled: Option<bool>,
     qa_linter_mode: Option<String>,
     lookahead_lines: Option<u32>,
     preflight_nsfw_split: Option<bool>,
@@ -1008,6 +1097,12 @@ async fn update_settings(
     }
     if let Some(v) = payload.name_lock {
         cfg.name_lock = v;
+    }
+    if let Some(v) = payload.fast_dict_enabled {
+        cfg.fast_dict_enabled = v;
+    }
+    if let Some(v) = payload.jmnedict_enabled {
+        cfg.jmnedict_enabled = v;
     }
     if let Some(v) = payload.qa_linter_mode {
         cfg.qa_linter_mode = v.trim().to_ascii_lowercase();
@@ -1131,6 +1226,8 @@ async fn update_settings(
         "adult_canon_en": cfg.adult_canon_en,
         "chapter_prepass": cfg.chapter_prepass,
         "name_lock": cfg.name_lock,
+        "fast_dict_enabled": cfg.fast_dict_enabled,
+        "jmnedict_enabled": cfg.jmnedict_enabled,
         "qa_linter_mode": cfg.qa_linter_mode,
         "lookahead_lines": cfg.lookahead_lines,
         "has_unsloth_key": !cfg.unsloth_api_key.trim().is_empty(),
