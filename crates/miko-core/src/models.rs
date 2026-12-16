@@ -506,7 +506,11 @@ impl AppConfig {
             unsloth_api_key: String::new(),
             auto_save_web_pages: true,
             auto_export_chapter_book: false,
-            web_save_dir: base_dir.join("Saved_Manga").to_string_lossy().to_string(),
+            web_save_dir: {
+                let p = base_dir.join("Saved_Manga");
+                let raw = p.to_string_lossy();
+                raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+            },
             text_filter_mode: "dialogue_only".to_string(),
             skip_sighs: true,
             skip_sfx: true,
@@ -787,8 +791,9 @@ impl AppConfig {
             cfg.auto_export_chapter_book = v;
         }
         if let Some(v) = pick_str("web_save_dir") {
-            if !v.trim().is_empty() {
-                cfg.web_save_dir = v;
+            let clean = v.trim();
+            if !clean.is_empty() {
+                cfg.web_save_dir = clean.strip_prefix(r"\\?\").unwrap_or(clean).to_string();
             }
         }
         if let Some(v) = pick_str("text_filter_mode") {
@@ -997,7 +1002,7 @@ impl Default for FolderJobState {
             source_dir: String::new(),
             output_dir: String::new(),
             target_lang: "en".to_string(),
-            message: "Готово к работе (Rust-ядро v7.0)".to_string(),
+            message: format!("Готово к работе (Rust-ядро v{})", env!("CARGO_PKG_VERSION")),
             logs: Vec::new(),
             live: serde_json::json!({}),
         }

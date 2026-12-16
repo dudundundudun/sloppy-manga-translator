@@ -159,6 +159,8 @@ pub async fn get_model_storage(State(state): State<Arc<AppState>>) -> Json<Value
                 .join("onnx")
                 .join(spec.filename);
             let installed = p.is_file() && p.metadata().map(|m| m.len()).unwrap_or(0) > 1_000_000;
+            let raw_path = p.to_string_lossy();
+            let path_str = raw_path.strip_prefix(r"\\?\").unwrap_or(&raw_path).to_string();
             json!({
                 "id": spec.id,
                 "title": spec.title,
@@ -168,7 +170,7 @@ pub async fn get_model_storage(State(state): State<Arc<AppState>>) -> Json<Value
                 "size_mb": spec.size_mb,
                 "size_gb": ((spec.size_mb / 1024.0) * 100.0).round() / 100.0,
                 "loaded_in_vram": false,
-                "path_str": p.to_string_lossy(),
+                "path_str": path_str,
                 "can_redownload": true
             })
         })

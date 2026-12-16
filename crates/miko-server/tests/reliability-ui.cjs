@@ -779,7 +779,7 @@ async function testUiAccessibilityAndModals() {
       remove: c => { if (c === "open") openSet.delete(id); }
     }
   });
-  const modals = Object.fromEntries(["rust-setup-modal", "canon-editor-modal", "qa-inspector-modal", "settings-modal"].map(id => [id, makeModal(id)]));
+  const modals = Object.fromEntries(["rust-setup-modal", "canon-editor-modal", "qa-inspector-modal", "chapter-tools-modal", "settings-modal"].map(id => [id, makeModal(id)]));
   const modalCtx = {
     Map,
     window: {
@@ -798,11 +798,14 @@ async function testUiAccessibilityAndModals() {
     loadHealth: (_bg, opts) => { if (opts && opts.forceFormSync) healthSyncCalls++; },
     closeRustSetupModal: () => openSet.delete("rust-setup-modal"),
     closeCanonEditorModal: () => openSet.delete("canon-editor-modal"),
-    closeChapterQaModal: () => openSet.delete("qa-inspector-modal")
+    closeChapterQaModal: () => openSet.delete("qa-inspector-modal"),
+    closeChapterToolsModal: () => openSet.delete("chapter-tools-modal")
   };
   vm.runInNewContext(excerpt("    let lastFocusedBeforeModal =", "    function updateDeepSeekPresetCards("), modalCtx);
 
   assert.equal(modalCtx.getTopmostOpenModal().id, "settings-modal");
+  openSet.add("chapter-tools-modal");
+  assert.equal(modalCtx.getTopmostOpenModal().id, "chapter-tools-modal");
   openSet.add("qa-inspector-modal");
   assert.equal(modalCtx.getTopmostOpenModal().id, "qa-inspector-modal");
   openSet.add("canon-editor-modal");
@@ -812,6 +815,7 @@ async function testUiAccessibilityAndModals() {
   openSet.delete("rust-setup-modal");
   openSet.delete("canon-editor-modal");
   openSet.delete("qa-inspector-modal");
+  openSet.delete("chapter-tools-modal");
 
   // Cancelling confirm when _settingsDirty=true keeps #settings-modal open and preserves draft
   confirmAnswer = false;
@@ -828,6 +832,198 @@ async function testUiAccessibilityAndModals() {
   assert(!openSet.has("settings-modal"));
   assert.equal(dirtyVal, false);
   assert.equal(healthSyncCalls, 1);
+
+  // 3. Verify PageUp/PageDown & ArrowLeft/ArrowRight navigation works even with hidden #lm-events-wrap[open]
+  //    and when focus is inside #bento-left or .viewer-toolbar, while respecting text inputs & real popovers
+  let keydownFn = null;
+  let stepped = [];
+  let holdCompareStates = [];
+  let closedInlinePopup = 0;
+  let realFloatingDetailsOpen = false;
+  let inlinePopupOpen = false;
+  const kitsuneClasses = new Set();
+  const makeEl = (tag, opts = {}) => ({
+    tagName: tag,
+    type: opts.type || "",
+    isContentEditable: Boolean(opts.editable),
+    closest: sel => (opts.matches || []).some(tok => sel.includes(tok)) ? {} : null
+  });
+  const bodyEl = makeEl("BODY");
+  const keyDoc = {
+    body: bodyEl,
+    activeElement: bodyEl,
+    addEventListener: (ev, fn) => { if (ev === "keydown") keydownFn = fn; },
+    querySelector: sel => {
+      if (sel === "dialog[open]") return null;
+      if (sel.includes(".topbar details[open]") && realFloatingDetailsOpen) return { open: true, querySelector: () => ({ focus: noop }) };
+      return null;
+    },
+    getElementById: id => {
+      if (id === "inline-bubble-popup") return { classList: { contains: c => c === "open" && inlinePopupOpen } };
+      if (id === "kitsune-context-menu") return { classList: { contains: c => c === "open" && kitsuneClasses.has("open"), remove: c => kitsuneClasses.delete(c) } };
+      return null;
+    }
+  };
+  const keyCtx = {
+    document: keyDoc,
+    window: { addEventListener: noop },
+    getTopmostOpenModal: () => null,
+    selectedPage: { rel_path: "001.png" },
+    currentBlocks: [{ id: 1 }],
+    activeBlockId: null,
+    selectedBlockIds: new Set(),
+    isHoldCompareActive: false,
+    isMaskBrushMode: false,
+    isFrameEraserMode: false,
+    isDrawRegionMode: false,
+    uiSettings: { enable_mask_tools: false },
+    setHoldCompareMode: v => holdCompareStates.push(v),
+    closeInlineBubblePopup: () => { inlinePopupOpen = false; closedInlinePopup++; },
+    stepFolderPage: d => stepped.push(d),
+    sayMiko: noop,
+    cancelActivePointerInteractions: noop
+  };
+  vm.runInNewContext(
+    excerpt("    function getOpenFloatingDetailsPopover()", "    document.addEventListener(\"keyup\","),
+    keyCtx
+  );
+  assert(typeof keydownFn === "function");
+  const fireKey = (key, extra = {}) => {
+    let prevented = false;
+    keydownFn({
+      key,
+      code: extra.code || key,
+      ctrlKey: Boolean(extra.ctrlKey),
+      metaKey: Boolean(extra.metaKey),
+      altKey: Boolean(extra.altKey),
+      shiftKey: Boolean(extra.shiftKey),
+      preventDefault: () => { prevented = true; }
+    });
+    return prevented;
+  };
+
+  // Even when focus is on a .page-row inside #bento-left, PageUp/PageDown and ArrowLeft/ArrowRight switch pages
+  keyDoc.activeElement = makeEl("BUTTON", { matches: ["#bento-left", "button"] });
+  assert.equal(fireKey("PageDown"), true);
+  assert.equal(fireKey("PageUp"), true);
+  assert.equal(fireKey("ArrowRight"), true);
+  assert.equal(fireKey("ArrowLeft"), true);
+  assert.deepEqual(stepped, [1, -1, 1, -1]);
+
+  // Inside textarea or text input, PageUp/PageDown and Arrows do NOT switch pages
+  stepped = [];
+  keyDoc.activeElement = makeEl("TEXTAREA");
+  assert.equal(fireKey("PageDown"), false);
+  assert.equal(fireKey("ArrowRight"), false);
+  keyDoc.activeElement = makeEl("INPUT", { type: "text" });
+  assert.equal(fireKey("PageUp"), false);
+  assert.equal(fireKey("ArrowLeft"), false);
+  assert.deepEqual(stepped, []);
+
+  // Inside a real open floating popover, page hotkeys are suppressed
+  keyDoc.activeElement = bodyEl;
+  realFloatingDetailsOpen = true;
+  assert.equal(fireKey("PageDown"), false);
+  assert.deepEqual(stepped, []);
+  realFloatingDetailsOpen = false;
+
+  // On bare canvas, Space hold-compare works and Escape closes kitsune menu / inline popup on first press
+  assert.equal(fireKey(" ", { code: "Space" }), true);
+  assert.deepEqual(holdCompareStates, [true]);
+  kitsuneClasses.add("open");
+  fireKey("Escape");
+  assert(!kitsuneClasses.has("open"));
+  inlinePopupOpen = true;
+  fireKey("Escape");
+  assert.equal(closedInlinePopup, 1);
+
+  // 4. Verify local_only hides #cloud-gateway-panel and resetUiSettingsToDefaults is confirmed & reversible
+  const cloudPanel = { style: {} };
+  const localHint = { style: {} };
+  const hybDetails = { style: {} };
+  const modeDesc = { textContent: "" };
+  const routeBtns = Object.fromEntries(["ai-route-card-cloud", "ai-route-card-hybrid", "ai-route-card-local"].map(id => [id, {
+    classList: { toggle: noop },
+    setAttribute: noop
+  }]));
+  const aiCtx = {
+    translationProfile: "local_only",
+    window: { _lastHealthSelectedModel: "llamacpp::gemma.gguf" },
+    document: {
+      getElementById: id => ({
+        ...routeBtns,
+        "sel-model": { value: "llamacpp::gemma.gguf" },
+        "chk-cloud-only-no-local-fallback": { checked: false },
+        "cloud-gateway-panel": cloudPanel,
+        "local-only-models-hint": localHint,
+        "ai-route-hybrid-details": hybDetails,
+        "ai-route-mode-desc": modeDesc
+      })[id] || null
+    },
+    syncTopbarAiPillUi: noop
+  };
+  vm.runInNewContext(
+    excerpt("    function getCurrentAiRoutingMode()", "    function syncTopbarAiPillUi(")
+    + excerpt("    function syncAiRoutingCardsUi()", "    function closeTopbarAiPopover("),
+    aiCtx
+  );
+  aiCtx.syncAiRoutingCardsUi();
+  assert.equal(cloudPanel.style.display, "none");
+  assert.equal(localHint.style.display, "flex");
+  aiCtx.translationProfile = "balanced";
+  aiCtx.document.getElementById = id => ({
+    ...routeBtns,
+    "sel-model": { value: "unsloth::grok" },
+    "chk-cloud-only-no-local-fallback": { checked: true },
+    "cloud-gateway-panel": cloudPanel,
+    "local-only-models-hint": localHint,
+    "ai-route-hybrid-details": hybDetails,
+    "ai-route-mode-desc": modeDesc
+  })[id] || null;
+  aiCtx.syncAiRoutingCardsUi();
+  assert.equal(cloudPanel.style.display, "flex");
+  assert.equal(localHint.style.display, "none");
+
+  let resetConfirmRes = false, saveLocalCalls = 0, applyDomCalls = 0, resetDirty = false;
+  const resetCtx = {
+    DEFAULT_UI_SETTINGS: { dock: "right", always_show_pins: true },
+    uiSettings: { dock: "floating", always_show_pins: false },
+    globalDefaultFont: "CustomFont",
+    globalFontScalePct: 120,
+    window: { confirm: () => resetConfirmRes },
+    document: { getElementById: () => ({ value: "", checked: false }) },
+    saveLocalUiSettings: () => { saveLocalCalls++; },
+    applyUiSettingsToDom: () => { applyDomCalls++; },
+    onTextFilterModeChange: noop,
+    syncToolbarFontStudioUi: noop,
+    setOverflowMode: noop,
+    setSettingsDirty: v => { resetDirty = Boolean(v); },
+    updateSummaryChip: noop,
+    sayMiko: noop
+  };
+  vm.runInNewContext(excerpt("    function resetUiSettingsToDefaults()", "    function toggleLeftSidebar("), resetCtx);
+  resetCtx.resetUiSettingsToDefaults();
+  assert.equal(resetCtx.uiSettings.dock, "floating");
+  assert.equal(applyDomCalls, 0);
+  resetConfirmRes = true;
+  resetCtx.resetUiSettingsToDefaults();
+  assert.equal(resetCtx.uiSettings.dock, "right");
+  assert.equal(resetCtx.window._uiSettingsBeforeReset.dock, "floating");
+  assert.equal(saveLocalCalls, 0, "resetUiSettingsToDefaults must not write localStorage before Save");
+  assert.equal(resetDirty, true);
+
+  // 5. Verify simplified Settings architecture & no unwanted DeepSeek cards/duplicates
+  assert(!ui.includes('id="card-preset-flash"'));
+  assert(!ui.includes('id="card-preset-pro"'));
+  assert(!ui.includes('id="chk-prompts-anti-censorship"'));
+  assert(ui.includes('id="chapter-tools-modal"'));
+  for (const tid of ["stab-btn-ai", "stab-btn-models", "stab-btn-prompts", "stab-btn-font", "stab-btn-ui"]) {
+    assert(ui.includes(`id="${tid}"`), `missing settings tab ${tid}`);
+  }
+  const extContent = fs.readFileSync("extension/content.js", "utf8");
+  assert(!extContent.includes('id: "unsloth::deepseek-v4-flash"'));
+  assert(!extContent.includes('id: "unsloth::deepseek-v4-pro"'));
+  assert(extContent.includes('startsWith("llamacpp::")'));
 }
 
 const watchdog=setTimeout(()=>{throw Error("UI test timeout");},15000);

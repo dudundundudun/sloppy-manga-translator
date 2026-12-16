@@ -11,7 +11,7 @@
 
 Ключевые свойства системы:
 - **Единый бинарник на Rust:** `target/release/miko-studio-rs.exe` (7 workspace-крейтов в `crates/`), запуск < 1 сек, встроенный HTTP/SSE-сервер Axum на `http://127.0.0.1:8000`.
-- **Интерактивный SPA-интерфейс:** один файл `web_studio.html` (~20 040 строк, Vanilla HTML/CSS/JS) — редактор бабблов, масок замазки, шрифтов, глоссария, канона 18+, live-монитор перевода папок (SSE), полноэкранные настройки и менеджер моделей (ONNX / Hugging Face GGUF / Ollama / `llama.cpp`).
+- **Интерактивный SPA-интерфейс:** один файл `web_studio.html` (~21 190 строк, Vanilla HTML/CSS/JS) — редактор бабблов, масок замазки, шрифтов, отдельное окно инструментов главы (`#chapter-tools-modal`: глоссарий, поиск/замена и текст главы), канон 18+, live-монитор перевода папок (SSE), переработанное 5-вкладочное окно настроек (`#settings-modal`) и спокойный менеджер локальных моделей (ONNX / Hugging Face GGUF / Ollama / `llama.cpp`).
 - **Гибридный AI-перевод:** облачные OpenAI-совместимые модели (по умолчанию `https://moduleapi.pro/v1`) + встроенный управляемый `llama-server.exe` (GGUF на CUDA/CPU) + Ollama, с автоматическим разделением обычных и 18+ реплик, кэшированием в SQLite и авто-вычиткой QA-линтером.
 - **Локальное компьютерное зрение на GPU (ONNX Runtime):** 6 моделей `.onnx` в `models/onnx/` (детекция бабблов/текста, сегментация полигонов, японский OCR, сегментация штрихов текста, инпейнтинг Anime-LaMa) без зависимости от PyTorch/Python.
 
@@ -171,23 +171,24 @@
 
 ---
 
-## 5. Навигация по `web_studio.html` (около 20 040 строк)
+## 5. Навигация по `web_studio.html` (около 21 190 строк)
 
 Чтобы не сканировать весь одностраничный файл целиком, используйте опорные диапазоны строк:
 
 | Строки | Раздел | Что внутри |
 | :--- | :--- | :--- |
-| `7–4461` | Основной `<style>` | Тёмная тема студии, `.topbar`, `.bento-left`, `.viewer-toolbar`, `.lm-*` (live-монитор), `#settings-modal`, `.settings-list`, `.adv-disclosure` |
-| `4463–4600` | Верхняя панель (`topbar`) | 3-зонная шапка, единая пилюля статуса ИИ + поповер переключения режимов (`#topbar-ai-popover`: Только облако / Облако + 18+ / Локальный ПК), кнопка установки ИИ, лисичка-маскот |
-| `4600–4946` | Левая панель (`bento-left`) | Выбор папки, карточка Live-монитора (`#lm-stall-banner`, `#lm-rate-limit-banner`, `#lm-controls`, `#lm-switch-model-sel`, лента событий), список страниц, тумблеры запуска/паузы |
-| `4947–5251` | Центральный холст и редактор | Сплиттеры, канвас просмотра/рисования, `#editor-title-lbl`, карточки блоков, кисть маски, попап кружка `#N` |
-| `5252–6550` | Настройки | Вкладки моделей, подсказок, шрифтов, фильтров, книги и диагностики |
-| `6551–11033` | Состояние, настройки и операции главы | `loadDiagnosticsPanel`, `bookRequest`, `confirmBookPreview`, `runFolderFindReplace`, выбор провайдера |
-| `11034–12390` | Папки и страницы | `saveSettingsOnly`, `inspectCurrentFolder`, `capturePageRequest`, `acceptPageResponse`, `selectPage`, история |
-| `12391–16963` | Холст и редактор | Кисть, рамки, `saveEditedPageTranslation`, `translateSelectedPage`, запуск перевода папки |
-| `16964–18248` | Монитор и контроль качества | `monitorActivity`, `renderLiveMonitor`, `applyPublishedPages`, QA, `connectFolderLiveStream`, `reattachRunningFolderJobIfAny`, `startFolderPolling` |
-| `18249–19491` | Завершение основного скрипта | Хоткеи, маскот и инициализация |
-| `19492–20062` | Дополнительные стили и скрипты | Отображение настроек и интерфейса |
+| `7–4893` | Основной `<style>` | Тёмная тема студии, `.topbar`, `.bento-left`, `.viewer-toolbar`, `.lm-*`, `#settings-modal`, `#chapter-tools-modal`, `.ai-route-segment`, `.model-clean-row`, `.model-row-menu`, `.adv-disclosure` |
+| `4897–5031` | Верхняя панель (`topbar`) | 3-зонная шапка, пилюля статуса ИИ + селектор модели + поповер переключения режимов (`#topbar-ai-popover`), кнопки «Глоссарий», «Текст главы», «Настройки» |
+| `5032–5393` | Левая панель (`bento-left`) | Выбор папки, карточка Live-монитора (`#lm-stall-banner`, `#lm-rate-limit-banner`, `#lm-controls`, лента событий `#lm-events-wrap`), список страниц `.page-row`, запуск/пауза |
+| `5394–5722` | Центральный холст, редактор и вспомогательные модалки | Сплиттеры, канвас просмотра/рисования, `#text-drawer`, кисть маски, попап кружка `#N`, `#qa-inspector-modal`, `#canon-editor-modal` |
+| `5723–6726` | Окно настроек (`#settings-modal`) | 5 вкладок: `Перевод и ИИ` (`tab-ai`), `Мои модели` (`tab-models`), `Стиль текста` (`tab-prompts`), `Шрифт и очистка` (`tab-font`), `Студия и система` (`tab-ui` + свёрнутая диагностика) |
+| `6729–6904` | Инструменты главы (`#chapter-tools-modal`) | Отдельное модальное окно без сайдбара настроек с 2 вкладками: `Глоссарий и замена` (`tab-glossary`) и `Текст главы` (`tab-book`) |
+| `6905–12017` | Состояние, настройки, модели и операции главы | `resetUiSettingsToDefaults`, `syncAiRoutingCardsUi`, `switchSettingsTab`, `openChapterToolsModal`, `loadDiagnosticsPanel`, `loadGlossaryPanel`, `runFolderFindReplace`, `loadModelStorageAndStacks` |
+| `12018–15956` | Сохранение настроек, папки и страницы | `saveSettingsOnly`, `persistAllSettings`, `inspectCurrentFolder`, `capturePageRequest`, `selectPage`, история |
+| `15957–18016` | Холст, рендер и перевод | Кисть, рамки, `saveEditedPageTranslation`, `translateSelectedPage`, запуск перевода папки |
+| `18017–19354` | Монитор, QA и Canon 18+ | `renderLiveMonitor`, `applyPublishedPages`, `openChapterQaInspector`, `renderCanonModalLists`, `connectFolderLiveStream` |
+| `19355–20602` | Хоткеи, маскот и инициализация | `getOpenFloatingDetailsPopover`, `isAnyFloatingPopoverOpen`, глобальный `keydown` (`PageUp`/`PageDown`/`←`/`→`, `Escape`, `Tab`-ловушка), маскот Кицунэ |
+| `20603–21191` | Дополнительные стили и инициализация | Тонкие правила оформления и авто-инициализация студии |
 
 ---
 

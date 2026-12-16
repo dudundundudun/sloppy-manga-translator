@@ -901,13 +901,11 @@
         <span id="mt-model-chevron" class="mt-model-bar-chevron" aria-hidden="true">📋 ▾</span>
       </div>
 
-      <!-- 5 четких кнопок быстрого переключения без конфликтов подсветки -->
+      <!-- 3 понятные кнопки быстрого переключения: Авто / На ПК / Облако -->
       <div class="mt-provider-pills">
         <button id="mt-pill-auto" type="button" class="mt-pill-btn" title="Автоматический выбор лучшей доступной модели">✨ Авто</button>
-        <button id="mt-pill-flash" type="button" class="mt-pill-btn flash" title="DeepSeek V4 Flash — быстрый и экономный облачный перевод">⚡ Flash</button>
-        <button id="mt-pill-pro" type="button" class="mt-pill-btn pro" title="DeepSeek V4 Pro — максимальное литературное качество">🧠 Pro</button>
-        <button id="mt-pill-grok" type="button" class="mt-pill-btn grok" title="Grok 18+ (вся манга только в облаке без Ollama)">🚀 Grok</button>
-        <button id="mt-pill-local" type="button" class="mt-pill-btn local" title="Локальная модель Ollama (100% на вашей видеокарте без цензуры)">🦙 Лок.</button>
+        <button id="mt-pill-local" type="button" class="mt-pill-btn local" title="Локальная модель на этом ПК (llama.cpp / Ollama, без интернета)">🖥 На ПК</button>
+        <button id="mt-pill-cloud" type="button" class="mt-pill-btn flash" title="Облачная модель через настроенный API-шлюз">☁️ Облако</button>
       </div>
 
       <!-- Выпадающий список всех моделей с поиском и категориями -->
@@ -1069,7 +1067,7 @@
           </label>
         </div>
         <div class="mt-row">
-          <button id="mt-grant-cors-btn" type="button" class="mt-btn secondary" style="flex:1; padding:5px 8px; font-size:11.5px;" title="Выдать расширению временное/постоянное право скачивать картинки с CDN текущего сайта">🔓 Разрешить CORS для этого сайта</button>
+          <button id="mt-grant-cors-btn" type="button" class="mt-btn secondary" style="flex:1; padding:5px 8px; font-size:11.5px;" title="Разрешить расширению загружать защищённые картинки манги с текущего сайта">🔓 Разрешить картинки сайта</button>
         </div>
         <div class="mt-row" style="margin-top:2px;">
           <button id="mt-save-settings-btn" class="mt-btn secondary" style="flex:1; padding:6px;">💾 Сохранить настройки</button>
@@ -1158,10 +1156,8 @@
   const activeModelSub = $mt("mt-active-model-sub");
   const modelChevron = $mt("mt-model-chevron");
   const pillAuto = $mt("mt-pill-auto");
-  const pillFlash = $mt("mt-pill-flash");
-  const pillPro = $mt("mt-pill-pro");
-  const pillGrok = $mt("mt-pill-grok");
   const pillLocal = $mt("mt-pill-local");
+  const pillCloud = $mt("mt-pill-cloud");
   const customModelPicker = $mt("mt-custom-model-picker");
   const modelSearchInput = $mt("mt-model-search-input");
   const modelListItems = $mt("mt-model-list-items");
@@ -1273,18 +1269,31 @@
 
   function getBestInstalledLocalModel() {
     const installedLocal = availableModelsCache.filter(
-      (m) =>
-        m &&
-        m.provider === "ollama" &&
-        isModelInstalled(m) &&
-        String(m.id || "").startsWith("ollama::") &&
-        !String(m.id || "").toLowerCase().includes("glm-ocr")
+      (m) => {
+        if (!m || !isModelInstalled(m)) return false;
+        const id = String(m.id || "");
+        const isLoc = id.startsWith("llamacpp::") || id.startsWith("ollama::") || m.provider === "ollama" || m.provider === "llamacpp";
+        return isLoc && !id.toLowerCase().includes("glm-ocr");
+      }
     );
     if (settings.lastLocalModel && installedLocal.some((m) => m.id === settings.lastLocalModel)) {
       return settings.lastLocalModel;
     }
     if (installedLocal.length > 0) {
       return installedLocal[0].id;
+    }
+    return null;
+  }
+
+  function getBestAvailableCloudModel() {
+    const cloudModels = availableModelsCache.filter(
+      (m) => m && /^(?:unsloth|cloud|openai)::/i.test(String(m.id || ""))
+    );
+    if (settings.lastCloudModel && cloudModels.some((m) => m.id === settings.lastCloudModel)) {
+      return settings.lastCloudModel;
+    }
+    if (cloudModels.length > 0) {
+      return cloudModels[0].id;
     }
     return null;
   }
@@ -1319,57 +1328,45 @@
 
   function updateProviderPillsUI() {
     const sel = String(settings.model || "auto").trim();
-    const selLow = sel.toLowerCase();
     const eff = sel === "auto" ? String(resolvedServerModel || "auto") : sel;
 
     const isAuto = !sel || sel === "auto";
-    const isLocal = !isAuto && sel.startsWith("ollama::");
-    const isGrok = !isAuto && !isLocal && selLow.includes("grok");
-    const isFlash =
-      !isAuto &&
-      !isLocal &&
-      !isGrok &&
-      (sel === "unsloth::deepseek-v4-flash" ||
-        sel.endsWith("/deepseek-v4-flash") ||
-        sel.endsWith("::deepseek-chat"));
-    const isPro =
-      !isAuto &&
-      !isLocal &&
-      !isGrok &&
-      (sel === "unsloth::deepseek-v4-pro" ||
-        sel.endsWith("/deepseek-v4-pro") ||
-        sel.endsWith("::deepseek-reasoner"));
+    const isLocal = !isAuto && (sel.startsWith("llamacpp::") || sel.startsWith("ollama::"));
+    const isCloud = !isAuto && !isLocal && /^(?:unsloth|cloud|openai)::/i.test(sel);
 
-    pillAuto.classList.toggle("active", isAuto);
-    pillFlash.classList.toggle("active", isFlash);
-    pillPro.classList.toggle("active", isPro);
-    if (pillGrok) pillGrok.classList.toggle("active", isGrok);
-    pillLocal.classList.toggle("active", isLocal);
+    if (pillAuto) pillAuto.classList.toggle("active", isAuto);
+    if (pillLocal) pillLocal.classList.toggle("active", isLocal);
+    if (pillCloud) pillCloud.classList.toggle("active", isCloud);
 
-    [pillAuto, pillFlash, pillPro, pillGrok, pillLocal].forEach((b) => {
+    [pillAuto, pillLocal, pillCloud].forEach((b) => {
       if (b) b.disabled = isModelSwitching;
     });
 
-    const shortResolved = (eff || "auto").replace(/^(?:unsloth|ollama)::/, "");
+    const shortResolved = (eff || "auto").replace(/^(?:unsloth|cloud|openai|ollama|llamacpp)::/, "");
     if (isAuto) {
       providerBadge.className = "mt-provider-badge auto";
       providerBadge.textContent = "✨ АВТО";
       activeModelTitle.textContent = `Авто (${shortResolved})`;
-      activeModelSub.textContent = eff.startsWith("unsloth::")
-        ? (settings.cloudOnlyNoLocalFallback ? "Облачный API (без Ollama)" : "Активен облачный API + локальный резерв Ollama")
-        : "Активна локальная модель Ollama (на GPU)";
-    } else if (sel.startsWith("unsloth::")) {
+      activeModelSub.textContent = /^(?:unsloth|cloud|openai)::/i.test(eff)
+        ? (settings.cloudOnlyNoLocalFallback ? "Облачный API (без локального резерва)" : "Облачный API + локальный резерв на ПК")
+        : "Локальная модель на ПК (llama.cpp / Ollama)";
+    } else if (/^(?:unsloth|cloud|openai)::/i.test(sel)) {
       providerBadge.className = "mt-provider-badge cloud";
-      providerBadge.textContent = settings.cloudOnlyNoLocalFallback ? "🚀 CLOUD 18+" : "☁️ CLOUD";
+      providerBadge.textContent = settings.cloudOnlyNoLocalFallback ? "☁️ ОБЛАКО" : "☁️ CLOUD";
       activeModelTitle.textContent = formatModelDisplayName(sel);
       activeModelSub.textContent = settings.cloudOnlyNoLocalFallback
-        ? `ID: ${sel.replace(/^unsloth::/, "")} · только облако`
-        : `ID: ${sel.replace(/^unsloth::/, "")}`;
+        ? `${sel.replace(/^.*?::/, "")} · только облако`
+        : sel.replace(/^.*?::/, "");
+    } else if (sel.startsWith("llamacpp::")) {
+      providerBadge.className = "mt-provider-badge ollama";
+      providerBadge.textContent = "⚡ НА ПК";
+      activeModelTitle.textContent = formatModelDisplayName(sel);
+      activeModelSub.textContent = `Локально через llama.cpp (${sel.replace(/^llamacpp::/, "")})`;
     } else if (sel.startsWith("ollama::")) {
       providerBadge.className = "mt-provider-badge ollama";
-      providerBadge.textContent = "🦙 OLLAMA";
+      providerBadge.textContent = "🦙 НА ПК";
       activeModelTitle.textContent = formatModelDisplayName(sel);
-      activeModelSub.textContent = `Локально на GPU (${sel.replace(/^ollama::/, "")})`;
+      activeModelSub.textContent = `Локально через Ollama (${sel.replace(/^ollama::/, "")})`;
     } else {
       providerBadge.className = "mt-provider-badge auto";
       providerBadge.textContent = "⚙️ СВОЯ";
@@ -1542,7 +1539,7 @@
       if (!e.isTrusted) return;
       const pageOrigin = location.origin && location.origin.startsWith("http") ? `${location.origin}/*` : "";
       if (!pageOrigin) {
-        statusText.textContent = "⚠️ На этой странице нельзя выдать CORS-доступ.";
+        statusText.textContent = "⚠️ На этой странице нельзя выдать доступ к картинкам.";
         return;
       }
       const res = await safeSendMessage({
@@ -1550,9 +1547,9 @@
         originPattern: pageOrigin,
       });
       if (res && res.ok && res.data && res.data.granted) {
-        statusText.textContent = `🔓 Доступ CORS разрешён для ${location.host}!`;
+        statusText.textContent = `🔓 Доступ к картинкам сайта ${location.host} разрешён!`;
       } else if (res && res.ok && res.data && res.data.pendingPrompt) {
-        statusText.textContent = "🪟 Подтвердите CORS-доступ в открывшемся окне...";
+        statusText.textContent = "🪟 Подтвердите доступ к картинкам в открывшемся окне...";
       } else {
         statusText.textContent = `⚠️ ${(res && res.error) || "Доступ не выдан пользователем"}`;
       }
@@ -1677,7 +1674,9 @@
       updateProviderPillsUI();
       renderCustomModelList(availableModelsCache, resolvedServerModel);
       const shortLabel = resolvedServerModel.replace(/^.*?::/, "");
-      const prefix = resolvedServerModel.startsWith("unsloth::") ? "☁️ Cloud" : "🦙 Ollama";
+      const prefix = /^(?:unsloth|cloud|openai)::/i.test(resolvedServerModel)
+        ? "☁️ Облако"
+        : (resolvedServerModel.startsWith("llamacpp::") ? "⚡ На ПК" : "🦙 Ollama");
       statusText.textContent = `✅ Активна: ${prefix} (${shortLabel})`;
     } else {
       updateProviderPillsUI();
@@ -1685,50 +1684,39 @@
     }
   }
 
-  pillAuto.addEventListener("click", () => {
-    applySelectedModel("auto");
-  });
-
-  pillFlash.addEventListener("click", () => {
-    applySelectedModel("unsloth::deepseek-v4-flash");
-  });
-
-  pillPro.addEventListener("click", () => {
-    applySelectedModel("unsloth::deepseek-v4-pro");
-  });
-
-  if (pillGrok) {
-    pillGrok.addEventListener("click", async () => {
-      const targetGrok = findBestGrokModelInCache();
-      settings.cloudOnlyNoLocalFallback = true;
-      if (cloudOnlyChk) cloudOnlyChk.checked = true;
-      if (settings.translationProfile === "local_only") {
-        settings.translationProfile = normalizePipelineMode(settings.pipelineMode) === "ultra" ? "eco_book" : "balanced";
-        if (translationProfileSelect) translationProfileSelect.value = settings.translationProfile;
-      }
-      syncCloudOnlyExtensionUi();
-      await applySelectedModel(targetGrok);
-      await safeSendMessage({
-        action: "SAVE_SERVER_SETTINGS",
-        selectedModel: targetGrok,
-        cloudOnlyNoLocalFallback: true,
-        translationProfile: settings.translationProfile,
-      });
-      syncUiFromSettings();
-      statusText.textContent = `🚀 Активен ${targetGrok.replace(/^.*?::/, "")} (вся манга в облаке без Ollama)`;
+  if (pillAuto) {
+    pillAuto.addEventListener("click", () => {
+      applySelectedModel("auto");
     });
   }
 
-  pillLocal.addEventListener("click", () => {
-    const bestLocal = getBestInstalledLocalModel();
-    if (bestLocal) {
-      applySelectedModel(bestLocal);
-    } else {
-      setModelPickerOpen(true);
-      checkServerAndLoadModels(true, true);
-      statusText.textContent = "🦙 Выберите или скачайте локальную модель Ollama из списка ↓";
-    }
-  });
+  if (pillLocal) {
+    pillLocal.addEventListener("click", () => {
+      const bestLocal = getBestInstalledLocalModel();
+      if (bestLocal) {
+        settings.lastLocalModel = bestLocal;
+        applySelectedModel(bestLocal);
+      } else {
+        setModelPickerOpen(true);
+        checkServerAndLoadModels(true, true);
+        statusText.textContent = "🖥 Выберите или установите локальную модель из списка ↓";
+      }
+    });
+  }
+
+  if (pillCloud) {
+    pillCloud.addEventListener("click", () => {
+      const bestCloud = getBestAvailableCloudModel();
+      if (bestCloud) {
+        settings.lastCloudModel = bestCloud;
+        applySelectedModel(bestCloud);
+      } else {
+        setModelPickerOpen(true);
+        checkServerAndLoadModels(true, true);
+        statusText.textContent = "☁️ Выберите облачную модель или укажите API-ключ в настройках ↓";
+      }
+    });
+  }
 
   minFontSlider.addEventListener("input", () => {
     settings.minFontSize = parseInt(minFontSlider.value, 10);

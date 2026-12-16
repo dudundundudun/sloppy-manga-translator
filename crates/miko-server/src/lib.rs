@@ -436,7 +436,12 @@ fn build_ui_model_entries(
     let mut entries: Vec<Value> = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
-    let mut push_entry = |id: String, name: String| {
+    fn push_entry(
+        entries: &mut Vec<Value>,
+        seen: &mut std::collections::HashSet<String>,
+        id: String,
+        name: String,
+    ) {
         if seen.insert(id.clone()) {
             entries.push(json!({
                 "id": id,
@@ -444,53 +449,12 @@ fn build_ui_model_entries(
                 "installed": true,
             }));
         }
-    };
-
-    if !cfg.unsloth_url.trim().is_empty() {
-        push_entry(
-            "unsloth::deepseek-v4-flash".to_string(),
-            "☁️ [Cloud API] DeepSeek V4 Flash".to_string(),
-        );
-        push_entry(
-            "unsloth::deepseek-v4-pro".to_string(),
-            "☁️ [Cloud API] DeepSeek V4 Pro".to_string(),
-        );
-    }
-
-    if !cfg.selected_model.trim().is_empty() && cfg.selected_model != "auto" {
-        let sel = cfg.selected_model.trim().to_string();
-        let label = if let Some(rest) = sel.strip_prefix("unsloth::") {
-            format!("☁️ [Cloud API] {rest}")
-        } else if let Some(rest) = sel.strip_prefix("llamacpp::") {
-            format!("⚡ [llama.cpp] {rest}")
-        } else if let Some(rest) = sel.strip_prefix("ollama::") {
-            format!("🦙 [Ollama] {rest}")
-        } else {
-            sel.clone()
-        };
-        push_entry(sel, label);
-    }
-
-    if !cfg.local_fallback_model_multilang.trim().is_empty()
-        && cfg.local_fallback_model_multilang != "auto"
-    {
-        let fb = cfg.local_fallback_model_multilang.trim();
-        let full_id = if fb.contains("::") {
-            fb.to_string()
-        } else {
-            format!("ollama::{fb}")
-        };
-        let label = if let Some(rest) = full_id.strip_prefix("llamacpp::") {
-            format!("⚡ [llama.cpp 18+] {rest}")
-        } else {
-            let short = full_id.strip_prefix("ollama::").unwrap_or(&full_id);
-            format!("🦙 [Ollama 18+] {short}")
-        };
-        push_entry(full_id, label);
     }
 
     for g in gguf_models {
         push_entry(
+            &mut entries,
+            &mut seen,
             g.id.clone(),
             format!("⚡ [llama.cpp] {} ({} ГБ)", g.filename, g.size_gb),
         );
@@ -508,7 +472,45 @@ fn build_ui_model_entries(
         };
         let short = full_id.strip_prefix("ollama::").unwrap_or(&full_id);
         let label = format!("🦙 [Ollama] {short}");
-        push_entry(full_id, label);
+        push_entry(&mut entries, &mut seen, full_id, label);
+    }
+
+    if !cfg.local_fallback_model_multilang.trim().is_empty()
+        && cfg.local_fallback_model_multilang != "auto"
+    {
+        let fb = cfg.local_fallback_model_multilang.trim();
+        let full_id = if fb.contains("::") {
+            fb.to_string()
+        } else {
+            format!("ollama::{fb}")
+        };
+        let label = if let Some(rest) = full_id.strip_prefix("llamacpp::") {
+            format!("⚡ [llama.cpp] {rest}")
+        } else {
+            let short = full_id.strip_prefix("ollama::").unwrap_or(&full_id);
+            format!("🦙 [Ollama] {short}")
+        };
+        push_entry(&mut entries, &mut seen, full_id, label);
+    }
+
+    let is_local_only = cfg.translation_profile.trim().eq_ignore_ascii_case("local_only");
+    if !cfg.selected_model.trim().is_empty() && cfg.selected_model != "auto" {
+        let sel = cfg.selected_model.trim().to_string();
+        let is_cloud_sel = sel.starts_with("unsloth::")
+            || sel.starts_with("cloud::")
+            || sel.starts_with("openai::");
+        if !(is_local_only && is_cloud_sel && !entries.is_empty()) {
+            let label = if let Some(rest) = sel.strip_prefix("unsloth::") {
+                format!("☁️ [Cloud API] {rest}")
+            } else if let Some(rest) = sel.strip_prefix("llamacpp::") {
+                format!("⚡ [llama.cpp] {rest}")
+            } else if let Some(rest) = sel.strip_prefix("ollama::") {
+                format!("🦙 [Ollama] {rest}")
+            } else {
+                sel.clone()
+            };
+            push_entry(&mut entries, &mut seen, sel, label);
+        }
     }
 
     entries
@@ -551,8 +553,15 @@ async fn health_check(State(state): State<Arc<AppState>>) -> Json<HealthResponse
                 "Hello World",
             )
         })
-        .map(|p| p.to_string_lossy().to_string())
-        .or_else(|| fonts.first().map(|f| f.path.clone()));
+        .map(|p| {
+            let s = p.to_string_lossy();
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+        })
+        .or_else(|| {
+            fonts
+                .first()
+                .map(|f| f.path.strip_prefix(r"\\?\").unwrap_or(&f.path).to_string())
+        });
     let glossary_count = global_glossary.len();
     let gguf_models = state.translator.llamacpp().list_local_gguf_models();
     let ui_models = build_ui_model_entries(&cfg, &[], &gguf_models);
@@ -2140,4 +2149,79 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/shutdown", post(shutdown_server))
         .layer(middleware::from_fn(local_security_middleware))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod ui_model_list_tests {
+    use super::*;
+
+    fn sample_gguf(filename: &str, size_gb: f64) -> LocalGgufEntry {
+        LocalGgufEntry {
+            id: format!("llamacpp::{filename}"),
+            rel_path: filename.to_string(),
+            filename: filename.to_string(),
+            quant: "Q8_0".to_string(),
+            family: "gemma4".to_string(),
+            size_bytes: (size_gb * 1_073_741_824.0) as u64,
+            size_gb,
+            is_moe: true,
+            recommended_n_cpu_moe: 20,
+            fit_tier: "heavy_ram".to_string(),
+            fit_badge: "Тяжёлая".to_string(),
+            shard_count: 1,
+            shard_rel_paths: vec![filename.to_string()],
+        }
+    }
+
+    #[test]
+    fn build_ui_model_entries_omits_unrequested_deepseek_and_preserves_gguf_size() {
+        let mut cfg = AppConfig::default_with_base(std::path::Path::new("."));
+        cfg.selected_model = "llamacpp::gemma-4-26B-A4B-Heretic-Stable.Q8_0.gguf".to_string();
+        cfg.translation_profile = "local_only".to_string();
+        cfg.local_fallback_model_multilang = "auto".to_string();
+
+        let ggufs = vec![sample_gguf("gemma-4-26B-A4B-Heretic-Stable.Q8_0.gguf", 25.02)];
+        let entries = build_ui_model_entries(&cfg, &[], &ggufs);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0]["id"],
+            "llamacpp::gemma-4-26B-A4B-Heretic-Stable.Q8_0.gguf"
+        );
+        assert!(
+            entries[0]["name"]
+                .as_str()
+                .unwrap_or("")
+                .contains("25.02 ГБ"),
+            "active GGUF entry must preserve its size label"
+        );
+        assert!(
+            !entries.iter().any(|e| {
+                e["id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains("deepseek")
+            }),
+            "must not inject unrequested DeepSeek entries"
+        );
+
+        // Even if selected_model still holds cloud DeepSeek while local_only is active and local GGUFs exist, omit DeepSeek
+        cfg.selected_model = "unsloth::deepseek-v4-flash".to_string();
+        let local_only_entries = build_ui_model_entries(&cfg, &[], &ggufs);
+        assert!(
+            !local_only_entries
+                .iter()
+                .any(|e| e["id"] == "unsloth::deepseek-v4-flash"),
+            "local_only with local models must not expose cloud DeepSeek entry"
+        );
+
+        // FolderJobState default message uses current package version, not stale v7.0
+        let default_job = FolderJobState::default();
+        assert!(
+            default_job.message.contains(env!("CARGO_PKG_VERSION")),
+            "expected version {} in '{}'",
+            env!("CARGO_PKG_VERSION"),
+            default_job.message
+        );
+    }
 }

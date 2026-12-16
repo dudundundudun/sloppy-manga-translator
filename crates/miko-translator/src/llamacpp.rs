@@ -611,7 +611,10 @@ impl LlamaCppManager {
         if let Some(ref proc_info) = *guard {
             LlamaCppStatus {
                 installed: bin.is_some(),
-                binary_path: bin.map(|p| p.to_string_lossy().to_string()),
+                binary_path: bin.map(|p| {
+                    let s = p.to_string_lossy();
+                    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+                }),
                 device: self.device_status(),
                 projector_active: proc_info.projector.is_some(),
                 mtp_active: proc_info.mtp_drafter.is_some(),
@@ -624,7 +627,10 @@ impl LlamaCppManager {
         } else {
             LlamaCppStatus {
                 installed: bin.is_some(),
-                binary_path: bin.map(|p| p.to_string_lossy().to_string()),
+                binary_path: bin.map(|p| {
+                    let s = p.to_string_lossy();
+                    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+                }),
                 device: self.device_status(),
                 projector_active: false,
                 mtp_active: false,

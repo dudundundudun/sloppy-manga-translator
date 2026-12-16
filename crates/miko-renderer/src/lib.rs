@@ -98,7 +98,10 @@ pub fn list_available_fonts(fonts_dir: &Path) -> Vec<FontInfo> {
             id: filename.clone(),
             name,
             filename,
-            path: p.to_string_lossy().to_string(),
+            path: {
+                let raw = p.to_string_lossy();
+                raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+            },
             supports_ru,
             supports_en,
         });
