@@ -57,10 +57,91 @@ pub struct JmnedictDb {
     given_names: HashMap<String, String>,
 }
 
+/// Частые нарицательные кандзи-слова, которые встречаются среди 80K редких фамилий/имён JMnedict,
+/// но в обычном диалоге манги почти всегда являются обычными существительными/наречиями, а не именами людей.
+const COMMON_NON_NAME_KANJI: &[&str] = &[
+    "未来", "過去", "現在", "空中", "天空", "宇宙", "地球", "世界", "自然", "人間", "人類",
+    "普通", "特別", "一般", "本当", "実際", "事実", "現実", "理想", "想像", "妄想", "記憶",
+    "意識", "感覚", "感情", "気持", "心境", "事情", "理由", "原因", "結果", "意味", "目的",
+    "目標", "計画", "予定", "約束", "秘密", "極秘", "任務", "仕事", "勉強", "練習", "特訓",
+    "経験", "体験", "知識", "技術", "能力", "資格", "才能", "天才", "秀才", "馬鹿", "変態",
+    "痴漢", "犯罪", "事件", "事故", "問題", "解決", "確認", "準備", "開始", "終了", "時間",
+    "期間", "瞬間", "毎日", "今日", "明日", "昨日", "今年", "去年", "来年", "最初", "最後",
+    "最近", "永遠", "一生", "生涯", "人生", "生活", "日常", "普段", "場所", "空間", "部屋",
+    "自宅", "実家", "家族", "両親", "父親", "母親", "兄弟", "姉妹", "親戚", "友達", "友人",
+    "親友", "仲間", "相手", "自分", "本人", "他人", "別人", "隣人", "恋人", "彼女", "彼氏",
+    "子供", "大人", "老人", "少年", "少女", "青年", "男性", "女性", "男子", "女子", "夫婦",
+    "親子", "生徒", "学生", "先生", "先輩", "後輩", "上司", "部下", "同僚", "社長", "部長",
+    "店長", "店員", "医者", "患者", "警察", "刑事", "探偵", "博士", "教授", "主人", "旦那",
+    "奥様", "叔母", "叔父", "伯母", "伯父", "祖母", "祖父", "息子", "従兄弟", "幼馴染",
+    "同級生", "学校", "教室", "学園", "学院", "大学", "高校", "中学", "小学", "会社", "職場",
+    "病院", "公園", "商店", "食堂", "旅館", "温泉", "神社", "都会", "田舎", "地元", "故郷",
+    "外国", "日本", "写真", "動画", "映画", "漫画", "小説", "音楽", "料理", "食事", "朝食",
+    "昼食", "夕食", "弁当", "風呂", "掃除", "洗濯", "買物", "電話", "携帯", "電車", "階段",
+    "玄関", "廊下", "屋上", "裏山", "沢山", "全部", "全体", "一部", "半分", "両方", "一番",
+    "大丈夫", "一緒", "一人", "二人", "三人", "全員", "誰か", "何か", "何処", "身体", "健康",
+    "病気", "怪我", "性別", "年齢", "身長", "体重", "服装", "下着", "制服", "水着", "眼鏡",
+    "指輪", "時計", "財布", "道具", "機械", "装置", "薬品", "性行為", "行為", "関係", "状態",
+    "状況", "環境", "時代", "歴史", "変化", "異常", "矛盾", "現象", "存在", "正体", "名前",
+    "名字", "発言", "言葉", "会話", "相談", "説明", "質問", "返事", "謝罪", "反省", "決意",
+    "覚悟", "安心", "心配", "不安", "恐怖", "緊張", "興奮", "快感", "快楽", "絶頂", "我慢",
+    "無理", "限界", "必死", "真剣", "本気", "冗談", "真実", "偶然", "必然", "当然", "突然",
+    "自由", "平和", "幸福", "不幸", "運命", "奇跡", "魔法", "勇者", "魔王", "王子", "騎士",
+    "冒険", "勝負", "勝利", "敗北", "最強", "最弱", "最年少", "最高", "最低", "最大", "最小",
+    "完璧", "優秀", "立派", "素敵", "可愛", "美人", "美少女", "素直", "正直", "真面目",
+    "親切", "丁寧", "失礼", "迷惑", "邪魔", "危険", "安全", "重要", "必要", "不要", "可能",
+    "不可能", "成功", "失敗", "成長", "進化", "改造", "操作", "研究", "実験", "調査", "観察",
+    "検査", "治療", "教育", "訓練", "指導", "命令", "禁止", "許可", "契約", "条件", "交換",
+    "報酬", "悪戯", "本音", "建前", "常識", "非常識", "現実主義", "超天才", "超天才児",
+    "未来人", "宇宙人", "一般人", "社会人", "日本人", "外国人", "素人", "玄人", "新人",
+    "変人", "悪人", "善人", "犯人", "証人", "客人", "お客", "お客様", "物心", "大家", "主婦",
+];
+
+/// Нарицательные существительные с географическими иероглифами на конце (`山`/`川`/`島`/`町`/`村`/`市`/`区`/`駅`/`県`),
+/// которые НЕ являются топонимами (`沢山` = «много», `裏山` = «холм позади», `都市` = «город», `地区` = «район»).
+const COMMON_NON_PLACE_WORDS: &[&str] = &[
+    "沢山", "裏山", "火山", "登山", "高山", "雪山", "氷山", "鉱山", "奥山", "里山", "小山",
+    "大山", "本山", "外山", "築山", "下山", "入山", "閉山", "開山", "全山", "連山", "深山",
+    "遠山", "名山", "霊山", "小川", "大川", "河川", "支川", "本川", "半島", "孤島", "離島",
+    "小島", "大島", "列島", "本島", "無人島", "宝島", "南島", "北島", "諸島", "群島", "絶島",
+    "浮島", "下町", "横町", "裏町", "新町", "本町", "港町", "城下町", "温泉町", "田舎町",
+    "宿場町", "門前町", "農村", "漁村", "山村", "寒村", "廃村", "隣村", "孤村", "僻村",
+    "全村", "一村", "都市", "夜市", "朝市", "闇市", "古市", "花市", "互市", "地区", "校区",
+    "学区", "特区", "住区", "市区", "禁区", "戦区", "管区", "選挙区", "隣駅", "無人駅",
+    "終着駅", "始発駅", "主要駅", "最寄駅", "隣県", "他県", "全県", "県内", "近県", "各県",
+    "大神社", "小神社",
+];
+
+fn is_common_non_name_kanji(word: &str) -> bool {
+    COMMON_NON_NAME_KANJI.contains(&word)
+}
+
+fn is_common_non_place_word(word: &str) -> bool {
+    COMMON_NON_PLACE_WORDS.contains(&word)
+}
+
+fn is_explicit_kanji_intro_tail(tail: &str) -> bool {
+    let t = tail.trim_start_matches([' ', '\t', '　']);
+    const EXPLICIT_INTRO: &[&str] = &[
+        "と言います",
+        "といいます",
+        "っていいます",
+        "と申します",
+        "ですっ",
+        "ですよ",
+        "ですね",
+        "です",
+        "だよ",
+        "だね",
+        "だぞ",
+    ];
+    EXPLICIT_INTRO.iter().any(|ok| t.starts_with(ok))
+}
+
 fn age_card_kanji_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"([\u{4E00}-\u{9FFF}々]{2,4})\s*([ァ-ヶー]{2,7}|[\u{4E00}-\u{9FFF}々]{2,3})\s*[（(](\d{1,2})[)）]")
+        Regex::new(r"(?:^|[^\u{4E00}-\u{9FFF}々])([\u{4E00}-\u{9FFF}々]{2,})\s*([ァ-ヶー]{2,}|[\u{4E00}-\u{9FFF}々]{2,})\s*[（(](\d{1,2})[)）]")
             .expect("valid age_card_kanji_regex")
     })
 }
@@ -68,7 +149,7 @@ fn age_card_kanji_regex() -> &'static Regex {
 fn self_intro_kanji_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?:ボク|僕|俺|オレ|私|あたし|ワタシ)は\s*([\u{4E00}-\u{9FFF}々]{2,4})\s*([ァ-ヶー]{2,7}|[\u{4E00}-\u{9FFF}々]{2,3})?")
+        Regex::new(r"(?:ボク|僕|俺|オレ|私|あたし|ワタシ)は\s*([\u{4E00}-\u{9FFF}々]{2,})(?:\s*([ァ-ヶー]{2,}|[\u{4E00}-\u{9FFF}々]{2,}))?")
             .expect("valid self_intro_kanji_regex")
     })
 }
@@ -76,7 +157,7 @@ fn self_intro_kanji_regex() -> &'static Regex {
 fn kanji_honorific_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"([\u{4E00}-\u{9FFF}々]{2,4})(?:さん|くん|君|ちゃん|様|さま|先生|先輩|センパイ|部長|社長|店長|家|氏|殿|叔母|叔父|伯母|伯父)")
+        Regex::new(r"(?:^|[^\u{4E00}-\u{9FFF}々])([\u{4E00}-\u{9FFF}々]{2,})(?:さん|くん|君|ちゃん|様|さま|先生|先輩|センパイ|部長|社長|店長|家|氏|殿|叔母|叔父|伯母|伯父)")
             .expect("valid kanji_honorific_regex")
     })
 }
@@ -84,7 +165,8 @@ fn kanji_honorific_regex() -> &'static Regex {
 fn kanji_katakana_pair_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"([\u{4E00}-\u{9FFF}々]{2,3})\s*([ァ-ヶー]{2,6})")
+        // Захватываем полные токены кандзи и катаканы, чтобы длинные заимствования не обрезались
+        Regex::new(r"(?:^|[^\u{4E00}-\u{9FFF}々])([\u{4E00}-\u{9FFF}々]{2,})\s*([ァ-ヶー]{2,})")
             .expect("valid kanji_katakana_pair_regex")
     })
 }
@@ -92,7 +174,7 @@ fn kanji_katakana_pair_regex() -> &'static Regex {
 fn place_suffix_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"([\u{4E00}-\u{9FFF}々]{1,3}(?:村|町|市|県|区|駅|島|山|川|神社))")
+        Regex::new(r"(?:^|[^\u{4E00}-\u{9FFF}々])([\u{4E00}-\u{9FFF}々]{1,4}(?:村|町|市|県|区|駅|島|山|川|神社))")
             .expect("valid place_suffix_regex")
     })
 }
@@ -205,38 +287,71 @@ impl JmnedictDb {
                     continue;
                 }
                 if let Some(k1) = caps.get(1).map(|m| m.as_str()) {
-                    if let Some(r) = self.lookup_surname(k1) {
-                        push_lock(k1, r);
+                    if (2..=4).contains(&k1.chars().count()) && !is_common_non_name_kanji(k1) {
+                        if let Some(r) = self.lookup_surname(k1) {
+                            push_lock(k1, r);
+                        }
                     }
                 }
                 if let Some(k2) = caps.get(2).map(|m| m.as_str()) {
-                    if let Some(r) = self.lookup_given(k2) {
-                        push_lock(k2, r);
+                    if (2..=3).contains(&k2.chars().count()) && !is_common_non_name_kanji(k2) {
+                        if let Some(r) = self.lookup_given(k2) {
+                            push_lock(k2, r);
+                        }
                     }
                 }
             }
 
-            // 2. Самопредставление: `ボクは堀田キュウジ`, `俺は佐藤健太`
+            // 2. Самопредставление: `ボクは堀田キュウジ`, `俺は佐藤健太`, `私は佐藤です`
+            // Исключает обычные фразы вроде `私は未来から来ました` или `あたしは空中に…`
             for caps in self_intro_kanji_regex().captures_iter(line) {
-                if let Some(k1) = caps.get(1).map(|m| m.as_str()) {
-                    if let Some(r) = self.lookup_surname(k1) {
-                        push_lock(k1, r);
-                    } else if let Some(r) = self.lookup_given(k1) {
-                        push_lock(k1, r);
-                    }
+                let Some(m1) = caps.get(1) else {
+                    continue;
+                };
+                let k1 = m1.as_str();
+                if !(2..=4).contains(&k1.chars().count()) || is_common_non_name_kanji(k1) {
+                    continue;
                 }
-                if let Some(k2) = caps.get(2).map(|m| m.as_str()) {
-                    if let Some(r) = self.lookup_given(k2) {
-                        push_lock(k2, r);
+                if let Some(m2) = caps.get(2) {
+                    let k2 = m2.as_str();
+                    let tail = &line[m2.end()..];
+                    if !crate::names::is_valid_self_intro_tail(tail) {
+                        continue;
+                    }
+                    let k2_is_kata_name = crate::names::is_valid_katakana_given_name(k2);
+                    let k2_kanji_reading = if !k2_is_kata_name
+                        && (2..=3).contains(&k2.chars().count())
+                        && !is_common_non_name_kanji(k2)
+                    {
+                        self.lookup_given(k2)
+                    } else {
+                        None
+                    };
+                    if k2_is_kata_name || k2_kanji_reading.is_some() {
+                        if let Some(r) = self.lookup_surname(k1) {
+                            push_lock(k1, r);
+                        }
+                        if let Some(r2) = k2_kanji_reading {
+                            push_lock(k2, r2);
+                        }
+                    }
+                } else {
+                    let tail = &line[m1.end()..];
+                    if is_explicit_kanji_intro_tail(tail) {
+                        if let Some(r) = self.lookup_surname(k1).or_else(|| self.lookup_given(k1)) {
+                            push_lock(k1, r);
+                        }
                     }
                 }
             }
 
-            // 3. Обращения с суффиксами: `小村さん`, `堀田くん`, `美咲ちゃん`, `佐藤先生`
+            // 3. Обращения с суффиксами: `小村さん`, `堀田くん`, `美咲ちゃん`, `双葉ちゃん`, `佐藤先生`
             for caps in kanji_honorific_regex().captures_iter(line) {
                 if let Some(k) = caps.get(1).map(|m| m.as_str()) {
-                    if let Some(r) = self.lookup_surname(k).or_else(|| self.lookup_given(k)) {
-                        push_lock(k, r);
+                    if (2..=4).contains(&k.chars().count()) && !is_common_non_name_kanji(k) {
+                        if let Some(r) = self.lookup_surname(k).or_else(|| self.lookup_given(k)) {
+                            push_lock(k, r);
+                        }
                     }
                 }
             }
@@ -246,10 +361,19 @@ impl JmnedictDb {
                 let Some(k) = caps.get(1).map(|m| m.as_str()) else {
                     continue;
                 };
-                let Some(kata) = caps.get(2).map(|m| m.as_str()) else {
+                let Some(m_kata) = caps.get(2) else {
                     continue;
                 };
-                if crate::names::is_valid_katakana_given_name(kata) {
+                let kata = m_kata.as_str();
+                let tail = &line[m_kata.end()..];
+                let looks_like_loanword_usage = ["する", "した", "して", "され", "用", "的", "風", "感"]
+                    .iter()
+                    .any(|p| tail.starts_with(p));
+                if !looks_like_loanword_usage
+                    && (2..=3).contains(&k.chars().count())
+                    && !is_common_non_name_kanji(k)
+                    && crate::names::is_valid_katakana_given_name(kata)
+                {
                     if let Some(r) = self.lookup_surname(k) {
                         push_lock(k, r);
                     }
@@ -266,6 +390,16 @@ impl JmnedictDb {
             }
             for caps in place_suffix_regex().captures_iter(line) {
                 if let Some(pl) = caps.get(1).map(|m| m.as_str()) {
+                    if is_common_non_place_word(pl) || is_common_non_name_kanji(pl) {
+                        continue;
+                    }
+                    // Для 2-иероглифных слов с широкими суффиксами (`山`, `川`, `島`, `町`, `市`, `区`)
+                    // слишком много нарицательных существительных (`沢山`, `裏山`, `火山`, `小川`, `都市`, `地区`),
+                    // поэтому требуем >= 3 иероглифов (крупные 2-иероглифные города уже покрыты `MAJOR_PLACES`).
+                    let ambiguous_suffix = pl.ends_with(['山', '川', '島', '町', '市', '区']);
+                    if ambiguous_suffix && pl.chars().count() < 3 {
+                        continue;
+                    }
                     if let Some(r) = self.lookup_place(pl) {
                         push_lock(pl, r);
                     }
@@ -326,5 +460,30 @@ mod tests {
         }];
         let locks2 = db.extract_name_locks(&lines, &user);
         assert!(!locks2.iter().any(|g| g.src == "堀田"));
+    }
+
+    #[test]
+    fn jmnedict_rejects_common_nouns_in_self_intro_and_place_suffixes_while_keeping_real_names() {
+        let db = builtin_jmnedict_db();
+        let lines = vec![
+            "私は未来から来ました".to_string(),
+            "あたしは空中に立体映像がでてくる小さいテレビやったからなぁ…".to_string(),
+            "裏山のこの辺なら■も来ないかな…".to_string(),
+            "裕子のおまたから沢山のお汁がでていました…".to_string(),
+            "双葉ちゃんって言うのか".to_string(),
+            "僕は本当はユーコちゃんにこんな事したくない".to_string(),
+            "俺は男だろ性別違うじゃん!".to_string(),
+        ];
+        let locks = db.extract_name_locks(&lines, &[]);
+        assert!(
+            locks.iter().any(|g| g.src == "双葉" && g.dst == "Futaba"),
+            "real given name 双葉ちゃん should still lock: {locks:?}"
+        );
+        for bad in ["未来", "空中", "裏山", "沢山", "本当"] {
+            assert!(
+                !locks.iter().any(|g| g.src == bad),
+                "common word `{bad}` must NOT be auto-locked by JMnedict: {locks:?}"
+            );
+        }
     }
 }

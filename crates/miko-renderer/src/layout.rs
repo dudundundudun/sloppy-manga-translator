@@ -905,7 +905,7 @@ pub fn classify_bubble_role(
     if style_preset.eq_ignore_ascii_case("shout") {
         return BubbleTextRole::Shout;
     }
-    if style_preset.eq_ignore_ascii_case("whisper") {
+    if style_preset.eq_ignore_ascii_case("whisper") || style_preset.eq_ignore_ascii_case("aside") {
         return BubbleTextRole::Aside;
     }
     let trimmed = text.trim();
@@ -952,14 +952,17 @@ pub fn classify_bubble_role(
         return BubbleTextRole::Shout;
     }
 
-    if cw.max(ch) < 120 && word_cnt <= 2 && !has_double_bang && !has_single_bang {
+    // Только действительно крошечные тихие ремарки/вздохи без восклицаний и вопросов (`cw.max(ch) < 86`),
+    // чтобы обычные короткие бабблы вроде `Mom` (102×101) или `...what?` (84×134) оставались нормальным диалогом.
+    let has_question = trimmed.contains('?') || trimmed.contains('？');
+    if cw.max(ch) < 86 && word_cnt <= 2 && !has_double_bang && !has_single_bang && !has_question {
         return BubbleTextRole::Aside;
     }
 
     BubbleTextRole::Dialogue
 }
 
-/// Вычисляет единый базовый кегль диалога по стандарту сканлейта (~17 px для скана высотой 1650 px),
+/// Вычисляет единый базовый кегль диалога по стандарту сканлейта (~20 px для скана высотой 1650 px),
 /// оставляя воздух по краям баббла и корректно масштабируясь на двойные развороты, вебтуны и кропы.
 pub fn compute_page_target_base_fs(img_w: u32, img_h: u32, min_fs: i32, max_fs: i32) -> i32 {
     let max_dim = img_w.max(img_h);
@@ -976,10 +979,39 @@ pub fn compute_page_target_base_fs(img_w: u32, img_h: u32, min_fs: i32, max_fs: 
         img_h as f32
     };
 
-    let raw_target = (eff_h * 0.0106).round() as i32;
+    let raw_target = (eff_h * 0.0120).round() as i32;
     let lo = min_fs.clamp(8, 120);
     let hi = max_fs.clamp(lo, 200);
     raw_target.clamp(lo, hi)
+}
+
+/// Вычисляет верхний предел кегля для крупных просторных диалоговых бабблов (крупные овалы >= 2.8%
+/// площади страницы или заголовочные бабблы >= 4.8%), сохраняя единый базовый кегль `base_fs`
+/// для всех обычных диалогов страницы; правило «белого воздуха» (`<= 54%` полости) продолжает
+/// защищать текст от прилипания к стенкам.
+pub fn dialogue_spacious_cap_fs(
+    base_fs: i32,
+    cavity_area: usize,
+    cw: usize,
+    ch: usize,
+    page_area: usize,
+    page_h: usize,
+    max_fs: i32,
+) -> i32 {
+    if page_h < 680 || page_area == 0 {
+        return base_fs.min(max_fs);
+    }
+    let area_permille = cavity_area.saturating_mul(1000) / page_area;
+    let mult = if area_permille >= 48 && cw >= 220 && ch >= 240 {
+        1.35f32
+    } else if area_permille >= 28 && cw >= 195 && ch >= 220 {
+        1.22f32
+    } else {
+        1.0f32
+    };
+    ((base_fs as f32) * mult)
+        .round()
+        .clamp(base_fs as f32, max_fs.max(base_fs) as f32) as i32
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -989,11 +1021,12 @@ pub struct PageHarmonizeInput {
     pub is_fixed: bool,
     pub role: BubbleTextRole,
     pub cavity_area: usize,
+    pub cav_w: usize,
     pub cav_h: usize,
 }
 
 /// Гармонизирует кегли на странице вокруг якорного `anchor_fs`, удерживая обычный диалог в узком коридоре (±1..2 px)
-/// и позволяя крикам (`Shout`) выразительный акцент (+25..35%, либо до `max_fs` на гигантских криках во весь кадр).
+/// и позволяя крупным просторным овалам и крикам (`Shout`) выразительный акцент.
 pub fn harmonize_page_roles(
     items: &[PageHarmonizeInput],
     anchor_fs: i32,
@@ -1007,16 +1040,16 @@ pub fn harmonize_page_roles(
         return out;
     }
 
+    let lo_bound = min_fs.clamp(8, 120);
+    let hi_bound = max_fs.clamp(lo_bound, 200);
+    let anchor_clamped = anchor_fs.clamp(lo_bound, hi_bound);
+
     // Оцениваем реальную вместимость содержательных диалоговых бабблов страницы (>= 10 символов)
     let mut weighted: Vec<(i32, f32)> = items
         .iter()
         .filter(|it| !it.is_fixed && it.role == BubbleTextRole::Dialogue && it.chars >= 10)
-        .map(|it| (it.raw_fs, (it.chars as f32).sqrt().max(1.0)))
+        .map(|it| (it.raw_fs.min(anchor_clamped), (it.chars as f32).sqrt().max(1.0)))
         .collect();
-
-    let lo_bound = min_fs.clamp(8, 120);
-    let hi_bound = max_fs.clamp(lo_bound, 200);
-    let anchor_clamped = anchor_fs.clamp(lo_bound, hi_bound);
 
     let page_base_fs = if weighted.len() >= 2 {
         weighted.sort_by_key(|&(fs, _)| fs);
@@ -1044,11 +1077,19 @@ pub fn harmonize_page_roles(
             continue;
         }
         let cap = match it.role {
-            // Строгий единый стандарт для всего обычного диалога — без раздувания в крупных пустых бабблах
-            BubbleTextRole::Dialogue => page_base_fs,
+            // Единый стандарт для обычного диалога + мягкий запас для крупных просторных овалов
+            BubbleTextRole::Dialogue => dialogue_spacious_cap_fs(
+                page_base_fs,
+                it.cavity_area,
+                it.cav_w,
+                it.cav_h,
+                page_area,
+                page_h,
+                hi_bound,
+            ),
             BubbleTextRole::Shout => {
                 // Гигантский драматический крик (>27% высоты страницы или 1/14 площади) растёт до max_fs (32 px),
-                // обычные крики выделяются на +30% относительно основного диалога (~22 px при базе 17 px).
+                // обычные крики выделяются на +30% относительно основного диалога (~26 px при базе 20 px).
                 let is_mega_scream = page_h >= 680
                     && (it.cav_h * 100 >= page_h * 27 || it.cavity_area * 14 >= page_area.max(1));
                 if is_mega_scream {

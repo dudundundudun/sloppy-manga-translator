@@ -1,6 +1,7 @@
 use crate::layout::{
-    classify_bubble_role, compute_page_target_base_fs, harmonize_page_roles,
-    solve_bubble_layout_anchored, BubbleLayout, BubbleTextRole, PageHarmonizeInput,
+    classify_bubble_role, compute_page_target_base_fs, dialogue_spacious_cap_fs,
+    harmonize_page_roles, solve_bubble_layout_anchored, BubbleLayout, BubbleTextRole,
+    PageHarmonizeInput,
 };
 use crate::painter::{
     check_text_lines_wall_contact, draw_text_line_scaled, measure_text_width_scaled,
@@ -518,10 +519,19 @@ impl RustRendererEngine {
                 blk.overflow_mode.as_deref().unwrap_or(&opts.overflow_mode) != "overflow";
 
             let cavity_area = cavity.iter().filter(|&&v| v > 0).count();
-            // В Проходе 1 держим весь диалог строго у базового якорного кегля `anchor_fs`,
-            // не раздувая короткие реплики в больших бабблах; выше растут только крики (`Shout`).
+            // В Проходе 1 обычный диалог держится у базового якорного кегля `anchor_fs`,
+            // но крупные просторные овалы (`>= 2.8%` площади страницы) получают запас вверх
+            // под защитой правила «белого воздуха» (`<= 54%` полости).
             let pass1_max_fs = match role {
-                BubbleTextRole::Dialogue => anchor_fs.min(eff_max_fs),
+                BubbleTextRole::Dialogue => dialogue_spacious_cap_fs(
+                    anchor_fs,
+                    cavity_area,
+                    cw,
+                    ch,
+                    page_area,
+                    ih.max(1) as usize,
+                    eff_max_fs,
+                ),
                 BubbleTextRole::Shout => eff_max_fs,
                 BubbleTextRole::Aside => (anchor_fs - 2).clamp(eff_min_fs, eff_max_fs),
             }
@@ -547,9 +557,10 @@ impl RustRendererEngine {
             let is_fixed = blk.font_size.is_some();
 
             // Авто-спасатель мелкого шрифта (Auto-Rescue Pass < 1мс):
-            // срабатывает при провале кегля (`<= 13 px`) в узких колонках/разворотах (`cw >= 36 && ch >= 58`),
-            // мягко возвращая 2 px запаса эрозии строго внутри реальной светлой полости баббла без захода на чёрные стенки!
-            let rescue_floor = 13.max(eff_min_fs);
+            // срабатывает при провале кегля (`<= anchor_fs - 4`, например `<= 16 px` при базе 20)
+            // в узких колонках/малых бабблах вроде `...what?`, мягко возвращая 2 px запаса эрозии
+            // строго внутри реальной светлой полости баббла без захода на чёрные стенки!
+            let rescue_floor = (anchor_fs - 4).clamp(14, 16).max(eff_min_fs);
             if !is_fixed
                 && layout.font_size < pass1_max_fs
                 && layout.font_size <= rescue_floor
@@ -572,14 +583,14 @@ impl RustRendererEngine {
                 }
                 let extra_condense = if cw < 64 {
                     0.84f32
-                } else if cw < 80 && ch >= cw * 2 {
+                } else if cw < 88 && ch * 2 >= cw * 3 {
                     0.88f32
                 } else {
                     0.94f32
                 };
-                let rescue_lo = 14.min(pass1_max_fs);
-                let rescue_cap = (anchor_fs - 1).clamp(rescue_lo, pass1_max_fs);
-                let rescued = solve_bubble_layout_anchored(
+                let rescue_lo = (rescue_floor + 1).min(pass1_max_fs);
+                let rescue_cap = (anchor_fs - 1).clamp(rescue_lo.min(pass1_max_fs), pass1_max_fs);
+                let mut rescued = solve_bubble_layout_anchored(
                     &formatted,
                     &relaxed_mask,
                     cw,
@@ -596,6 +607,7 @@ impl RustRendererEngine {
                     && rescued.max_line_w <= (cw as f32) * 0.97
                     && rescued_h <= (ch as f32) * 0.94
                 {
+                    rescued.scale_x = (rescued.scale_x * extra_condense).clamp(0.78, 1.0);
                     layout = rescued;
                 }
             }
@@ -606,6 +618,7 @@ impl RustRendererEngine {
                 is_fixed,
                 role,
                 cavity_area,
+                cav_w: cw,
                 cav_h: ch,
             });
             prepared.push(PreparedBlock {

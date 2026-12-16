@@ -107,13 +107,26 @@ const KATAKANA_STOPLIST: &[&str] = &[
     "カラダ",
     "ココロ",
     "ロリコン",
+    "ロリ",
+    "ショタ",
+    "ショタコン",
+    "シスコン",
+    "マザコン",
+    "ファザコン",
+    "ブラコン",
+    "コン",
     "タイムマシン",
     "タイムパラドックス",
     "タイムトラベル",
     "タイムトラベラー",
+    "タイムトラベラ",
     "タイムワープ",
+    "タイムリミット",
     "ナノマシン",
     "ワープゾーン",
+    "スーパーコンピューター",
+    "コンピューター",
+    "コンピュータ",
     "スマホ",
     "テレビ",
     "パソコン",
@@ -139,6 +152,146 @@ const KATAKANA_STOPLIST: &[&str] = &[
     "オラ",
     "オラァ",
     "ピーマン",
+    "オタク",
+    "アニメキャラ",
+    "キャラクター",
+    "キャラ",
+    "エロゲ",
+    "エロマンガ",
+    "セフレ",
+    "ビッチ",
+    "ギャル",
+    "ヤンキー",
+    "アイドル",
+    "モデル",
+    "マネージャー",
+    "ドクター",
+    "ポリス",
+    "スパイ",
+    "エージェント",
+    "サイボーグ",
+    "アンドロイド",
+    "ロボット",
+    "エイリアン",
+    "パラドックス",
+    "ミッション",
+    "プロジェクト",
+    "ターゲット",
+    "パートナー",
+    "ライバル",
+    "マスター",
+    "スレーブ",
+    "ペット",
+    "プリンセス",
+    "プリンス",
+    "キング",
+    "クイーン",
+    "ナイト",
+    "ウィザード",
+    "サキュバス",
+    "インキュバス",
+    "ヴァンパイア",
+    "ゾンビ",
+    "ゴースト",
+    "デーモン",
+    "エンジェル",
+    "アヘガオ",
+    "イラマチオ",
+    "ソープ",
+    "デリヘル",
+    "ラブホ",
+    "ラブホテル",
+    "キャバクラ",
+    "ホスト",
+    "ナンパ",
+    "セクハラ",
+    "メンヘラ",
+    "ツンデレ",
+    "ヤンデレ",
+    "ムラムラ",
+    "イチャイチャ",
+    "ラブラブ",
+    "ピチピチ",
+    "ピッチピチ",
+    "ドストライク",
+    "ストライク",
+    "スーパー",
+    "ウルトラ",
+    "ハイパー",
+    "スペシャル",
+    "リアル",
+    "バーチャル",
+    "ネット",
+    "インターネット",
+    "アプリ",
+    "サイト",
+    "メール",
+    "カメラ",
+    "ビデオ",
+    "チェック",
+    "クリア",
+    "スタート",
+    "ストップ",
+    "ゴール",
+    "ランク",
+    "クラス",
+    "グループ",
+    "チーム",
+    "メンバー",
+    "リーダー",
+    "キャプテン",
+    "ボス",
+    "バイト",
+    "アルバイト",
+    "カップル",
+    "デート",
+    "ハグ",
+    "タッチ",
+    "プレイ",
+    "コース",
+    "メニュー",
+    "ルール",
+    "マナー",
+    "パターン",
+    "バランス",
+    "イメージ",
+    "テンション",
+    "リアクション",
+    "トラブル",
+    "アクシデント",
+    "ハプニング",
+    "サプライズ",
+    "イベント",
+    "キャンプ",
+    "プール",
+    "ビーチ",
+    "リゾート",
+    "マンション",
+    "アパート",
+    "リビング",
+    "キッチン",
+    "ベランダ",
+    "コンビニ",
+    "デパート",
+    "レストラン",
+    "カフェ",
+    "カラオケ",
+    "ファミレス",
+    "ゲーセン",
+    "パチンコ",
+    "クリニック",
+    "サロン",
+    "ジム",
+    "スタジオ",
+    "オフィス",
+    "スクール",
+    "キャンパス",
+    "クラスメイト",
+    "ルームメイト",
+    "プロポーズ",
+    "ベビー",
+    "キッズ",
+    "アダルト",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -463,25 +616,92 @@ const NON_NAME_HONORIFIC_STEMS: &[&str] = &[
 fn age_card_name_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?:[\u{4E00}-\u{9FFF}々]{1,4}\s*)?([ァ-ヶー]{2,7})\s*[（(](\d{1,2})[)）]")
-            .expect("valid age card regex")
+        Regex::new(
+            r"(?:^|[^ァ-ヶー])(?:[\u{4E00}-\u{9FFF}々]{1,4}\s*)?([ァ-ヶー]{2,})\s*[（(](\d{1,2})[)）]",
+        )
+        .expect("valid age card regex")
     })
 }
 
 fn self_intro_name_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?:ボク|僕|俺|オレ|私|あたし|ワタシ)は\s*(?:[\u{4E00}-\u{9FFF}々]{1,4}\s*)?([ァ-ヶー]{2,7})")
-            .expect("valid self intro regex")
+        // Захватываем полный катакана-токен (`{2,}` без обрезки по 7 символам), чтобы
+        // длинные заимствования вроде `タイムトラベラー` не превращались в обрубок `タイムトラベラ`
+        Regex::new(
+            r"(?:ボク|僕|俺|オレ|私|あたし|ワタシ)は\s*(?:[\u{4E00}-\u{9FFF}々]{1,4}\s*)?([ァ-ヶー]{2,})",
+        )
+        .expect("valid self intro regex")
+    })
+}
+
+fn called_name_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?:^|[^ァ-ヶー])([ァ-ヶー]{2,})(?:と言います|といいます|っていいます|と申します)")
+            .expect("valid called name regex")
     })
 }
 
 fn honorific_stem_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"([ァ-ヶー]{2,7})(?:さん|くん|君|ちゃん|様|さま|叔母さん|叔父さん|姉さん|兄さん|叔母|叔父)")
-            .expect("valid honorific stem regex")
+        // Левая граница `[^ァ-ヶー]` и полный захват `{2,}` защищают от отрезания хвоста длинных заимствований
+        Regex::new(
+            r"(?:^|[^ァ-ヶー])([ァ-ヶー]{2,})(?:さん|くん|君|ちゃん|様|さま|叔母さん|叔父さん|姉さん|兄さん|叔母|叔父)",
+        )
+        .expect("valid honorific stem regex")
     })
+}
+
+/// Проверяет, что хвост сразу после предполагаемого имени в самопредставлении (`私は…`, `ボクは…`)
+/// действительно похож на представление (конец фразы, пробел/перенос, пунктуация или связка `です`/`だ`/`と言います`),
+/// а не на падежную/служебную частицу (`から`, `に`, `へ`, `で`, `を`, `の`, `用`, `なの`).
+pub(crate) fn is_valid_self_intro_tail(tail: &str) -> bool {
+    let trimmed_ws = tail.trim_start_matches([' ', '\t', '　']);
+    if trimmed_ws.is_empty() {
+        return true;
+    }
+    if tail.starts_with(['\n', '\r']) {
+        return true;
+    }
+    const REJECT_PARTICLES: &[&str] = &[
+        "から", "まで", "より", "なの", "なん", "じゃ", "では", "みたい", "っぽ", "だけ", "しか",
+        "ばかり", "くらい", "ぐらい", "ほど", "用", "的", "の", "を", "に", "へ", "で", "が", "も",
+        "は",
+    ];
+    if tail.starts_with([' ', '\t', '　']) {
+        return !REJECT_PARTICLES.iter().any(|p| trimmed_ws.starts_with(p));
+    }
+    if trimmed_ws.starts_with([
+        '。', '、', '！', '!', '？', '?', '…', '」', '』', '）', ')', '・', '\n', '\r',
+    ]) {
+        return true;
+    }
+    const INTRO_ENDINGS: &[&str] = &[
+        "と言います",
+        "といいます",
+        "っていいます",
+        "と申します",
+        "って呼んで",
+        "ですっ",
+        "ですよ",
+        "ですね",
+        "です",
+        "だよ",
+        "だね",
+        "だぞ",
+        "だっ",
+        "だ",
+    ];
+    if INTRO_ENDINGS.iter().any(|ok| trimmed_ws.starts_with(ok)) {
+        // Исключаем глагольные/разговорные склейки вроде `だっけ`/`だけど`/`だろ`/`だから`/`だし`
+        let bad_da = ["だけど", "だから", "だろ", "だし", "だっけ", "だって", "だもん"]
+            .iter()
+            .any(|b| trimmed_ws.starts_with(b));
+        return !bad_da;
+    }
+    false
 }
 
 fn format_katakana_name_romaji(kata: &str) -> String {
@@ -587,11 +807,19 @@ pub fn extract_chapter_character_profiles(
         }
     }
 
-    // 2. Самопредставления (`ボクは堀田キュウジ`)
+    // 2. Самопредставления (`ボクは堀田キュウジ`, `タイムトラベラーのミクと言います`)
     for line in lines {
         for caps in self_intro_name_regex().captures_iter(line) {
-            if let Some(stem) = caps.get(1).map(|m| m.as_str()) {
-                add_entry(stem, None);
+            if let Some(m) = caps.get(1) {
+                let tail = &line[m.end()..];
+                if is_valid_self_intro_tail(tail) {
+                    add_entry(m.as_str(), None);
+                }
+            }
+        }
+        for caps in called_name_regex().captures_iter(line) {
+            if let Some(m) = caps.get(1) {
+                add_entry(m.as_str(), None);
             }
         }
     }
@@ -687,5 +915,33 @@ mod tests {
         }];
         let (entries_u, _) = extract_chapter_character_profiles(&lines, &user);
         assert!(!entries_u.iter().any(|e| e.src == "キュウジ"));
+    }
+
+    #[test]
+    fn chapter_profiles_rejects_truncated_loanwords_and_locks_explicit_called_names() {
+        let lines = vec![
+            "タイムトラベラーのミクと言います".to_string(),
+            "手のデバイスと私はタイムトラベラー用の遺伝子改造を受けています".to_string(),
+            "未来の俺はコンなのになんでに手出なんだ…?".to_string(),
+            "タイムトラベラーさん、すごい！".to_string(),
+            "タイムトラベラーさん、待って！".to_string(),
+            "よし…ロリコン辞めた".to_string(),
+        ];
+
+        let (entries, profiles) = extract_chapter_character_profiles(&lines, &[]);
+        let map: HashMap<&str, &str> = entries
+            .iter()
+            .map(|e| (e.src.as_str(), e.dst.as_str()))
+            .collect();
+
+        assert_eq!(map.get("ミク"), Some(&"Miku"));
+        assert!(!map.contains_key("タイムトラベラ"));
+        assert!(!map.contains_key("タイムトラベラー"));
+        assert!(!map.contains_key("イムトラベラー"));
+        assert!(!map.contains_key("コン"));
+        assert!(!map.contains_key("ロリコン"));
+        assert!(profiles.iter().any(|p| p == "ミク=Miku"));
+        assert!(!profiles.iter().any(|p| p.contains("Taimutorabera")));
+        assert!(!profiles.iter().any(|p| p.contains("Kon")));
     }
 }

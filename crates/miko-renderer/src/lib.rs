@@ -9,9 +9,10 @@ pub use engine::{
 };
 pub use layout::{
     classify_bubble_role, compute_page_target_base_fs, compute_scanline_chords,
-    find_optimal_box_center, harmonize_page_font_sizes, harmonize_page_roles, solve_bubble_layout,
-    solve_bubble_layout_anchored, solve_bubble_layout_scaled, solve_bubble_layout_with_options,
-    BubbleLayout, BubbleTextRole, PageHarmonizeInput,
+    dialogue_spacious_cap_fs, find_optimal_box_center, harmonize_page_font_sizes,
+    harmonize_page_roles, solve_bubble_layout, solve_bubble_layout_anchored,
+    solve_bubble_layout_scaled, solve_bubble_layout_with_options, BubbleLayout, BubbleTextRole,
+    PageHarmonizeInput,
 };
 pub use painter::{
     check_text_lines_wall_contact, draw_text_line, draw_text_line_scaled, measure_text_width,
@@ -754,8 +755,8 @@ mod tests {
     #[test]
     fn test_target_anchored_page_consistency_and_shout_hierarchy() {
         // На полноценной странице манги (1168x1650) весь обычный диалог (и короткий, и длинный)
-        // держится на едином базовом размере сканлейта (~17 px), ремарка в скобках ниже (~14 px),
-        // а крик "Whaaaaat?!" — отчётливо крупнее (~21–22 px)!
+        // держится на едином базовом размере сканлейта (~20 px), ремарка в скобках ниже (~16 px),
+        // а крик "Whaaaaat?!" — отчётливо крупнее (~25–26 px)!
         let fonts_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -825,15 +826,15 @@ mod tests {
         let fs_aside = blocks[4].rendered_font_size.unwrap();
 
         assert!(
-            (16..=18).contains(&fs_short),
-            "short dialogue must lock to pro base ~17px: fs_short={fs_short}"
+            (19..=21).contains(&fs_short),
+            "short dialogue must lock to pro base ~20px: fs_short={fs_short}"
         );
         assert!(
-            (16..=18).contains(&fs_long),
+            (19..=21).contains(&fs_long),
             "long dialogue out of pro base band: fs_long={fs_long}"
         );
         assert!(
-            fs_compound >= 15,
+            fs_compound >= 17,
             "great-granddaughter compound crushed font size: fs_compound={fs_compound}"
         );
         assert!(
@@ -841,12 +842,169 @@ mod tests {
             "dialogue sizes must stay virtually identical: short={fs_short} vs long={fs_long}"
         );
         assert!(
-            fs_aside <= fs_short - 2 && fs_aside >= 12,
+            fs_aside <= fs_short - 2 && fs_aside >= 14,
             "aside/whisper should be cleanly smaller than dialogue: aside={fs_aside} vs short={fs_short}"
         );
         assert!(
             fs_shout >= fs_short + 3,
             "shout should stand out above normal dialogue: shout={fs_shout} vs short={fs_short}"
+        );
+    }
+
+    #[test]
+    fn test_spacious_hero_ovals_and_small_question_bubbles_scale_naturally() {
+        // Регрессия 005.webp / 006.webp (1168x1650):
+        // - крупные овалы (`I have come from the future.`, `My name is Miku, a time traveler.`) не застревают в 17 px,
+        //   а масштабируются до ~23–27 px с чистым запасом белого воздуха;
+        // - короткие вопросы в небольших бабблах (`...what?`, `Mom`) не классифицируются как шёпот `Aside` и читаются крупнее 14 px.
+        let fonts_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("fonts");
+        let engine = RustRendererEngine::new(fonts_dir);
+
+        let img = image::RgbImage::from_pixel(1168, 1650, image::Rgb([255, 255, 255]));
+        let mut blocks = vec![
+            TextBlock {
+                id: 1,
+                bbox: [12, 0, 253, 398],
+                bubble_polygon: Some(vec![[22, 10], [243, 10], [243, 388], [22, 388]]),
+                original_text: "私は未来から来ました".into(),
+                translated_text: "I have come from the future.".into(),
+                ..Default::default()
+            },
+            TextBlock {
+                id: 2,
+                bbox: [9, 654, 325, 1091],
+                bubble_polygon: Some(vec![[24, 670], [310, 670], [310, 1075], [24, 1075]]),
+                original_text: "タイムトラベラーのミクと言います".into(),
+                translated_text: "My name is Miku, a time traveler.".into(),
+                ..Default::default()
+            },
+            TextBlock {
+                id: 3,
+                bbox: [974, 749, 1058, 883],
+                bubble_polygon: Some(vec![[978, 755], [1054, 755], [1054, 878], [978, 878]]),
+                original_text: "って?".into(),
+                translated_text: "...what?".into(),
+                ..Default::default()
+            },
+            TextBlock {
+                id: 4,
+                bbox: [500, 500, 602, 601],
+                bubble_polygon: Some(vec![[505, 505], [597, 505], [597, 596], [505, 596]]),
+                original_text: "ママ".into(),
+                translated_text: "Mom".into(),
+                ..Default::default()
+            },
+        ];
+
+        assert_eq!(
+            classify_bubble_role("...what?", "dialogue", 84, 134, false),
+            BubbleTextRole::Dialogue
+        );
+        assert_eq!(
+            classify_bubble_role("Mom", "dialogue", 102, 101, false),
+            BubbleTextRole::Dialogue
+        );
+
+        let opts = RenderOptions {
+            min_font_size: 12,
+            max_font_size: 32,
+            ..Default::default()
+        };
+        let _ = engine
+            .render_page(&img, &mut blocks, &opts)
+            .expect("render hero ovals & small bubbles");
+
+        let fs_future = blocks[0].rendered_font_size.unwrap();
+        let fs_miku = blocks[1].rendered_font_size.unwrap();
+        let fs_what = blocks[2].rendered_font_size.unwrap();
+        let fs_mom = blocks[3].rendered_font_size.unwrap();
+
+        assert!(
+            fs_future >= 23,
+            "large 241x398 oval should scale up above 20px base: got {fs_future}px"
+        );
+        assert!(
+            fs_miku >= 24,
+            "giant 316x437 oval should scale up cleanly: got {fs_miku}px"
+        );
+        assert!(
+            fs_what >= 15,
+            "small '...what?' bubble should stay readable (>=15px): got {fs_what}px"
+        );
+        assert!(
+            fs_mom >= 18,
+            "small 'Mom' bubble must not be downgraded to whisper: got {fs_mom}px"
+        );
+    }
+
+    #[test]
+    fn test_glued_em_dash_and_double_dash_wrap_cleanly_without_crushing_font_size() {
+        // Регрессия A/B-теста: в шрифте CC Wild Words длинное тире `—` заменяется на `--`,
+        // из-за чего `WHOAAAA--HEY?!` (005 #4) падал до 16 px, а `WHOA--SHE'S EXACTLY MY TYPE!!` (006 #4) — до 15 px.
+        assert_eq!(hyphenate_word("WAIT--WHAT?!"), vec!["WAIT--", "WHAT?!"]);
+        assert_eq!(hyphenate_word("WHOA--SHE'S"), vec!["WHOA--", "SHE'S"]);
+        assert_eq!(hyphenate_word("WAIT—WHAT?!"), vec!["WAIT—", "WHAT?!"]);
+        let scream_dash = hyphenate_word("WHOAAAA--HEY?!");
+        assert_eq!(scream_dash.join(""), "WHOAAAA--HEY?!");
+        assert_eq!(scream_dash.last().map(String::as_str), Some("HEY?!"));
+        assert!(scream_dash.len() >= 2);
+        // Хвостовая пунктуация после `--` не должна отрываться сиротой на новую строку
+        let trail_parts = hyphenate_word("WHOAAAAAA--?!");
+        assert!(
+            !trail_parts.iter().any(|p| p == "?!"),
+            "trailing punctuation must never be orphaned after '--': {trail_parts:?}"
+        );
+
+        let fonts_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("fonts");
+        let engine = RustRendererEngine::new(fonts_dir);
+
+        let img = image::RgbImage::from_pixel(1168, 1650, image::Rgb([255, 255, 255]));
+        let mut blocks = vec![
+            TextBlock {
+                id: 1,
+                bbox: [950, 874, 1153, 1566],
+                bubble_polygon: Some(vec![[965, 890], [1138, 890], [1138, 1550], [965, 1550]]),
+                original_text: "うおおおおおおい?!".into(),
+                translated_text: "WHOAAAA—HEY?!".into(),
+                ..Default::default()
+            },
+            TextBlock {
+                id: 2,
+                bbox: [926, 721, 1069, 1034],
+                bubble_polygon: Some(vec![[936, 735], [1059, 735], [1059, 1020], [936, 1020]]),
+                original_text: "うわーっめっちゃ俺好み!!".into(),
+                translated_text: "Whoa—she's exactly my type!!".into(),
+                ..Default::default()
+            },
+        ];
+        let opts = RenderOptions {
+            min_font_size: 12,
+            max_font_size: 32,
+            ..Default::default()
+        };
+        let _ = engine
+            .render_page(&img, &mut blocks, &opts)
+            .expect("render dash wrap regression");
+
+        let fs_scream = blocks[0].rendered_font_size.unwrap();
+        let fs_type = blocks[1].rendered_font_size.unwrap();
+        assert!(
+            fs_scream >= 24,
+            "WHOAAAA—HEY?! in tall shout bubble must wrap after '--' instead of shrinking to 16px: got {fs_scream}px"
+        );
+        assert!(
+            fs_type >= 20,
+            "Whoa—she's exactly my type!! must wrap after '--' instead of shrinking to 15px: got {fs_type}px"
         );
     }
 

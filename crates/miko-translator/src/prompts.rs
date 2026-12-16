@@ -25,6 +25,10 @@ Style & Localization Guidelines:\n\
 - Translate idioms, insults, and slang accurately by meaning rather than substituting unrelated slang (e.g., remote backwater ≠ dump), and never add rudeness or slang that is not in the original line.\n\
 - Preserve comic ellipses (`…`) faithfully both mid-sentence and at line ends — never turn mid-sentence `…` pauses into periods (`.`) before lowercase words or character names, and never collapse `…` before `?`/`!`.\n\
 - Use canonical official character and proper names when the series/parody is recognizable from SERIES / CHAPTER CONTEXT NOTES or RECENT CONTEXT (never invent lookalike names or translate character names literally).\n\
+- Never romanize/transliterate katakana loanwords (wasei-eigo like タイムトラベラー = time traveler, タイムパラドックス = time paradox), ordinary nouns (空中 = mid-air, 未来 = future, 沢山 = a lot), or Japanese sentence-ending particles (never tack -nanodesu/-desu/-nya onto English words); reserve romaji strictly for genuine proper names.\n\
+- A single Japanese sentence is often split across two consecutive bubbles (e.g., turn N ending on a particle/trail-off like が…っ / を… / で… and turn N+1 supplying the predicate like 沸いてきたああ!!). Read consecutive lines together so subject and verb carry naturally across the split without inventing a filler verb in turn N or dropping the real verb in turn N+1.\n\
+- Translate pure shock cries/interjections (うおおおおおい?!, うわあああ!!) as vivid exclamations (e.g., WHOA—HEY?!, WHOAAAA!!, AAAHHH!!) rather than repeating \"Whaaaat?!\" right after \"What?\". Distinguish より良い/より良き + noun (\"a better [noun]\") from V + より (\"rather than\" / \"instead of\").\n\
+- For censored squares (■/●): decode obvious partial-word censorship (お■んちん = cock/dick, セッ■ス = sex), and for genuinely redacted words or numbers (■歳, ■年前), preserve ■ cleanly instead of writing meta-brackets like [X] or [they].\n\
 - Keep character pronouns, speech quirks, and speaker tone consistent with RECENT CONTEXT.";
 
 fn default_true_bool() -> bool {
@@ -116,17 +120,56 @@ pub fn detect_source_language(texts: &[String]) -> &'static str {
     }
 }
 
+#[inline]
+fn is_katakana_token_char(c: char) -> bool {
+    ('\u{30A1}'..='\u{30FA}').contains(&c) || c == 'ー'
+}
+
+/// Проверяет наличие термина глоссария в исходной строке с учётом границ катакана-слов:
+/// `コン` не совпадёт внутри `ロリコン` или `コンピューター`, а `タイムトラベラ` — внутри `タイムトラベラー`.
+pub fn source_contains_glossary_term(src: &str, term: &str) -> bool {
+    let t = term.trim();
+    if t.is_empty() || src.is_empty() {
+        return false;
+    }
+    let pure_katakana = t.chars().all(|c| is_katakana_token_char(c) || c == '・');
+    if !pure_katakana {
+        return src.contains(t);
+    }
+    let mut offset = 0usize;
+    while let Some(rel) = src[offset..].find(t) {
+        let start = offset + rel;
+        let end = start + t.len();
+        let prev_is_kata = src[..start]
+            .chars()
+            .next_back()
+            .is_some_and(is_katakana_token_char);
+        let next_rest = &src[end..];
+        let next_is_kata = next_rest
+            .chars()
+            .next()
+            .is_some_and(is_katakana_token_char);
+        let next_is_kata_honorific = ["チャン", "サン", "クン", "サマ", "タチ", "ドノ"]
+            .iter()
+            .any(|h| next_rest.starts_with(h));
+        if !prev_is_kata && (!next_is_kata || next_is_kata_honorific) {
+            return true;
+        }
+        offset = start + t.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
 /// Отбирает из глоссария только термины, которые реально встречаются в исходниках текущей пачки.
 pub fn filter_matching_glossary(entries: &[GlossaryEntry], texts: &[String]) -> Vec<GlossaryEntry> {
     if entries.is_empty() || texts.is_empty() {
         return Vec::new();
     }
-    let joined = texts.join("\n");
     entries
         .iter()
         .filter(|e| {
             let s = e.src.trim();
-            !s.is_empty() && joined.contains(s)
+            !s.is_empty() && texts.iter().any(|line| source_contains_glossary_term(line, s))
         })
         .cloned()
         .collect()
@@ -217,7 +260,7 @@ pub fn compute_translation_cache_key_with_prompts(
         ver: if lang_trimmed == "romaji" {
             "romaji-reading-v1"
         } else {
-            "v7.3-dialogue-5"
+            "v7.4-dialogue-6"
         },
     };
     let bytes = serde_json::to_vec(&payload).unwrap_or_default();
@@ -637,6 +680,92 @@ pub fn detect_direct_address_qa_hints(items: &[(String, String, Option<usize>)])
     hints
 }
 
+/// Выявляет соседние бабблы, в которых одна японская фраза разорвана посередине на частице
+/// (`空中から夢のロリっ娘が…っ` → `ぴっちぴちの服で沸いてきたああ!!`), чтобы модель
+/// переводила их как единое связное предложение без выдуманного глагола в первом баббле.
+pub fn detect_split_sentence_hints(items: &[(String, String, Option<usize>)]) -> Vec<String> {
+    const DANGLING_ENDINGS: &[&str] = &[
+        "が…っ",
+        "が…",
+        "が...",
+        "が‥",
+        "を…っ",
+        "を…",
+        "を...",
+        "を‥",
+        "で…っ",
+        "で…",
+        "で...",
+        "で‥",
+        "に…っ",
+        "に…",
+        "に...",
+        "に‥",
+        "と…っ",
+        "と…",
+        "と...",
+        "と‥",
+        "の…っ",
+        "の…",
+        "の...",
+        "の‥",
+        "は…っ",
+        "は…",
+        "は...",
+        "は‥",
+    ];
+    const NON_CONTINUATION_STARTS: &[&str] = &[
+        "えっ",
+        "え…",
+        "あっ",
+        "あ…",
+        "はっ",
+        "はい",
+        "うん",
+        "いや",
+        "うわ",
+        "うお",
+        "なっ",
+        "何",
+        "って",
+        "ちょっ",
+        "待っ",
+        "やめ",
+    ];
+    let mut hints = Vec::new();
+    for pair in items.windows(2) {
+        let (k1, s1_raw, _) = &pair[0];
+        let (k2, s2_raw, _) = &pair[1];
+        let s1 = s1_raw.trim();
+        let s2 = s2_raw.trim();
+        if s1.chars().count() < 4 || s2.chars().count() < 4 {
+            continue;
+        }
+        let Some(matched_end) = DANGLING_ENDINGS.iter().find(|&&e| s1.ends_with(e)) else {
+            continue;
+        };
+        if s2.contains('？') || s2.contains('?') {
+            continue;
+        }
+        let s2_lead = s2.trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '「' | '『' | '（' | '(' | '…' | '‥' | '.')
+        });
+        if NON_CONTINUATION_STARTS
+            .iter()
+            .any(|st| s2_lead.starts_with(st))
+        {
+            continue;
+        }
+        hints.push(format!(
+            "Turns {k1}→{k2}: turn {k1} breaks mid-sentence on `{matched_end}` and continues directly into turn {k2}; translate them as one continuous sentence split across two bubbles without inventing a filler verb in turn {k1} or dropping the verb in turn {k2}."
+        ));
+        if hints.len() >= 4 {
+            break;
+        }
+    }
+    hints
+}
+
 /// Формирует system + user промпты с пользовательским System Prompt, 18+ преамбулой, заметками к главе,
 /// каноничным 18+ словарём (`ADULT MANGA CANON`), `CHAPTER BRIEF`, `UPCOMING LINES` и защищённым плоским JSON-контрактом.
 pub fn build_translation_prompts_with_config(
@@ -743,7 +872,8 @@ pub fn build_translation_prompts_with_config(
         }
     }
 
-    let dialogue_hints = detect_direct_address_qa_hints(items);
+    let mut dialogue_hints = detect_direct_address_qa_hints(items);
+    dialogue_hints.extend(detect_split_sentence_hints(items));
     if !dialogue_hints.is_empty() {
         body.push_str("\nDIALOGUE CONTINUITY HINTS:\n");
         for h in &dialogue_hints {
@@ -1322,5 +1452,41 @@ mod tests {
             ),
         ];
         assert!(detect_direct_address_qa_hints(&three_person_b).is_empty());
+    }
+
+    #[test]
+    fn katakana_boundary_glossary_and_split_sentence_hints_work() {
+        assert!(!source_contains_glossary_term(
+            "タイムトラベラーのミクと言います",
+            "タイムトラベラ"
+        ));
+        assert!(!source_contains_glossary_term("よし…ロリコン辞めた", "コン"));
+        assert!(source_contains_glossary_term(
+            "タイムトラベラーのミクと言います",
+            "ミク"
+        ));
+        assert!(source_contains_glossary_term("ミクちゃん", "ミク"));
+
+        let split_pair = vec![
+            ("0".to_string(), "空中から夢のロリっ娘が…っ".to_string(), None),
+            (
+                "1".to_string(),
+                "ぴっちぴちの服で沸いてきたああ!!".to_string(),
+                None,
+            ),
+        ];
+        let hints = detect_split_sentence_hints(&split_pair);
+        assert_eq!(hints.len(), 1);
+        assert!(hints[0].contains("Turns 0→1"));
+
+        let non_split = vec![
+            (
+                "0".to_string(),
+                "俺ぁ家族の為に一生懸命働くより良きパパと…".to_string(),
+                None,
+            ),
+            ("1".to_string(), "って?".to_string(), None),
+        ];
+        assert!(detect_split_sentence_hints(&non_split).is_empty());
     }
 }

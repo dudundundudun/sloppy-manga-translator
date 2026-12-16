@@ -1038,6 +1038,23 @@
       "priority": 95
     },
     {
+      "id": "grammar_yori_yoki",
+      "category": "grammar",
+      "jp": ["より良き", "より良い", "よりよい", "よりよき"],
+      "expand_kana": false,
+      "jp_regex": null,
+      "en": "a better / even better (modifier)",
+      "en_alts": ["better", "best"],
+      "forbid_en": [
+        "(?i)\\binstead\\s+of\\b",
+        "(?i)\\brather\\s+than\\b"
+      ],
+      "required_en_any": [],
+      "auto_fix": [],
+      "note": "より良き / より良い before a noun means 'a better [noun]' (comparative 'more good'), NEVER 'instead of' or 'rather than'!",
+      "priority": 92
+    },
+    {
       "id": "grammar_dake_shika",
       "category": "grammar",
       "jp": [],

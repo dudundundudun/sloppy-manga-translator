@@ -489,8 +489,8 @@ pub fn tokenize_word_for_wrap_with_id(
                 soft_hyphen_after: false,
                 is_scream_split: is_scream,
             });
-        } else if is_scream || part.ends_with('-') {
-            // Для звуковых протяжек и естественных составных дефисов мягкий '-' на стыке НЕ дописывается!
+        } else if is_scream || part.ends_with('-') || part.ends_with('—') {
+            // Для звуковых протяжек, составных дефисов и тире (`—` / `--`) мягкий '-' на стыке НЕ дописывается!
             out.push(WrapToken {
                 text: part,
                 word_id,
@@ -542,6 +542,46 @@ pub fn hyphenate_word(word: &str) -> Vec<String> {
 fn split_word_for_wrap(word: &str) -> (Vec<String>, bool) {
     if word.is_empty() {
         return (vec![word.to_string()], false);
+    }
+
+    // 0. Склеенные тире (`WHOAAAA--HEY?!`, `WHOA--SHE'S`, `WHOAAAA—HEY?!`, `Wait—what?!`):
+    // делим по границе тире (`—` или `--`), оставляя тире на конце левой части, чтобы
+    // пара слов через тире не превращалась в один неделимый блок и не роняла кегль.
+    // Защита `any(is_alphanumeric)` не даёт оторвать хвостовую пунктуацию (`WHOAAAAAA--?!`).
+    for dash in ["—", "--"] {
+        if word.contains(dash) && !word.starts_with(dash) && !word.ends_with(dash) {
+            let dash_parts: Vec<&str> = word.split(dash).filter(|p| !p.is_empty()).collect();
+            if dash_parts.len() >= 2
+                && dash_parts
+                    .iter()
+                    .all(|p| p.chars().any(|c| c.is_alphanumeric()))
+            {
+                let mut out = Vec::with_capacity(dash_parts.len() + 2);
+                let mut any_scream = false;
+                for (i, p) in dash_parts.iter().enumerate() {
+                    let is_last = i + 1 == dash_parts.len();
+                    if is_scream_stretch_word(p) {
+                        let (mut sub, sub_scream) = split_word_for_wrap(p);
+                        if sub_scream && sub.len() >= 2 {
+                            any_scream = true;
+                            if !is_last {
+                                if let Some(last_sub) = sub.last_mut() {
+                                    last_sub.push_str(dash);
+                                }
+                            }
+                            out.extend(sub);
+                            continue;
+                        }
+                    }
+                    if !is_last {
+                        out.push(format!("{p}{dash}"));
+                    } else {
+                        out.push((*p).to_string());
+                    }
+                }
+                return (out, any_scream);
+            }
+        }
     }
 
     // Разрешаем слоговой перенос длинных слов с апострофным окончанием ("Something's" -> ["Some", "thing's"], "EVERYTHING'S!"),
@@ -1062,7 +1102,8 @@ pub fn build_paragraph_wrap_tokens<F: Fn(&str) -> f32>(
     let words = preprocess_words_no_orphans(para);
     let mut tokens: Vec<WrapToken> = Vec::with_capacity(words.len());
     for (word_id, w) in words.iter().enumerate() {
-        let has_compound = w.contains('-') && !w.contains("--");
+        let has_compound = (w.contains('-') && !w.starts_with('-') && !w.ends_with('-'))
+            || (w.contains('—') && !w.starts_with('—') && !w.ends_with('—'));
         let is_scream = is_scream_stretch_word(w);
         let need_split = has_compound
             || ((allow_soft_hyphen || is_scream) && measure_width(w) > hyphen_threshold_px);

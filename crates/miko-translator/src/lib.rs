@@ -41,10 +41,11 @@ pub use prompts::{
     build_translation_prompts, build_translation_prompts_with_config,
     compose_context_with_series_hint, compute_translation_cache_key,
     compute_translation_cache_key_with_prompts, detect_direct_address_qa_hints,
-    detect_source_language, extract_series_hint_from_path, filter_matching_glossary,
-    has_foreign_script_leak, is_refusal_response, kana_to_romaji, parse_flat_json_translations,
-    parse_flat_json_translations_for_lang, restore_source_ellipses, target_lang_prompt_label,
-    PromptConfig, DEFAULT_ANTI_CENSORSHIP_PREAMBLE, DEFAULT_SYSTEM_STYLE_PROMPT,
+    detect_source_language, detect_split_sentence_hints, extract_series_hint_from_path,
+    filter_matching_glossary, has_foreign_script_leak, is_refusal_response, kana_to_romaji,
+    parse_flat_json_translations, parse_flat_json_translations_for_lang, restore_source_ellipses,
+    source_contains_glossary_term, target_lang_prompt_label, PromptConfig,
+    DEFAULT_ANTI_CENSORSHIP_PREAMBLE, DEFAULT_SYSTEM_STYLE_PROMPT,
 };
 pub use qa_lint::{lint_pair, QaIssue, QaKind, QaMode, QaResult};
 

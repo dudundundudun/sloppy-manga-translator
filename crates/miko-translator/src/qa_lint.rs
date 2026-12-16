@@ -1,6 +1,6 @@
 use crate::canon::{CanonCategory, CanonDb, CanonEntry};
 use crate::names::builtin_fandom_db;
-use crate::prompts::has_foreign_script_leak;
+use crate::prompts::{has_foreign_script_leak, source_contains_glossary_term};
 use miko_core::GlossaryEntry;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -342,7 +342,7 @@ pub fn lint_pair(
         }
         let g_src = g.src.trim();
         let g_dst = g.dst.trim();
-        if g_src.is_empty() || g_dst.is_empty() || !src_jp.contains(g_src) {
+        if g_src.is_empty() || g_dst.is_empty() || !source_contains_glossary_term(src_jp, g_src) {
             continue;
         }
         // Если авто-имя является короткой частью более длинного заблокированного имени в той же строке (напр. `キュウ` внутри `キュウジ`), не требуем его отдельно
