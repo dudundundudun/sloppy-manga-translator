@@ -1039,7 +1039,7 @@ async fn update_settings(
         if !matches!(m.as_str(), "off" | "fix" | "fix_and_retry") {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({"detail": "Недопустимый qa_linter_mode (допустимо: off, fix, fix_and_retry)"})),
+                Json(json!({"detail": "Неизвестный режим автопроверки перевода (допустимо: Выключена [off], Исправлять опечатки [fix] или Исправлять и перепереводить [fix_and_retry])"})),
             )
                 .into_response();
         }

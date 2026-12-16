@@ -305,6 +305,7 @@
   style.id = "mt-floating-styles";
   style.textContent = `
     #mt-floating-panel {
+      color-scheme: dark;
       position: fixed;
       top: 14px;
       right: 18px;
@@ -317,12 +318,19 @@
       font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       font-size: 13px;
       box-shadow: 0 16px 42px rgba(0, 0, 0, 0.78);
-      border: 1px solid rgba(255, 255, 255, 0.16);
+      border: 1px solid rgba(255, 255, 255, 0.22);
       backdrop-filter: blur(16px);
-      width: 356px;
+      width: min(356px, calc(100vw - 16px));
+      max-width: calc(100vw - 16px);
+      box-sizing: border-box;
       max-height: calc(100vh - 28px);
       overflow: hidden;
       user-select: none;
+    }
+    @media (max-width: 400px) {
+      #mt-floating-panel {
+        right: 8px;
+      }
     }
     #mt-floating-panel.mt-open {
       display: flex !important;
@@ -370,7 +378,7 @@
       pointer-events: none;
     }
     .mt-ver-tag {
-      font-size: 10px;
+      font-size: 11px;
       font-weight: 700;
       padding: 1px 5px;
       border-radius: 5px;
@@ -420,7 +428,7 @@
     .mt-select, .mt-input {
       background: #1c1d29;
       color: #fff;
-      border: 1px solid rgba(255, 255, 255, 0.2);
+      border: 1px solid rgba(255, 255, 255, 0.3);
       border-radius: 7px;
       padding: 5px 8px;
       font-size: 12px;
@@ -432,6 +440,17 @@
     }
     .mt-select:focus, .mt-input:focus {
       border-color: #818cf8;
+    }
+    .mt-select:focus-visible,
+    .mt-input:focus-visible,
+    .mt-model-search:focus-visible,
+    .mt-btn:focus-visible,
+    .mt-icon-btn:focus-visible,
+    .mt-pill-btn:focus-visible,
+    .mt-model-item:focus-visible,
+    #mt-active-model-bar:focus-visible {
+      outline: 2px solid #a5b4fc;
+      outline-offset: 2px;
     }
     .mt-input {
       cursor: text;
@@ -472,7 +491,7 @@
       min-width: 0;
     }
     .mt-provider-badge {
-      font-size: 10px;
+      font-size: 11px;
       font-weight: 700;
       padding: 1.5px 6px;
       border-radius: 5px;
@@ -505,8 +524,8 @@
       text-overflow: ellipsis;
     }
     #mt-active-model-sub {
-      font-size: 10.5px;
-      color: #9ca3af;
+      font-size: 11.5px;
+      color: #b4bcd0;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -530,10 +549,10 @@
     .mt-pill-btn {
       background: rgba(255, 255, 255, 0.06);
       color: #d1d5db;
-      border: 1px solid rgba(255, 255, 255, 0.14);
+      border: 1px solid rgba(255, 255, 255, 0.16);
       border-radius: 7px;
       padding: 5px 3px;
-      font-size: 10.5px;
+      font-size: 11.5px;
       font-weight: 600;
       cursor: pointer;
       text-align: center;
@@ -610,11 +629,11 @@
       border-color: #818cf8;
     }
     .mt-model-group-title {
-      font-size: 10px;
+      font-size: 11px;
       font-weight: 700;
       text-transform: uppercase;
       letter-spacing: 0.4px;
-      color: #9ca3af;
+      color: #b4bcd0;
       padding: 4px 4px 2px 4px;
       border-top: 1px solid rgba(255, 255, 255, 0.07);
       margin-top: 2px;
@@ -663,7 +682,7 @@
       flex: 1;
     }
     .mt-model-item-tag {
-      font-size: 10px;
+      font-size: 11px;
       padding: 1px 5px;
       border-radius: 4px;
       background: rgba(255, 255, 255, 0.1);
@@ -809,35 +828,44 @@
   `;
   uiRoot.appendChild(style);
 
+  const extVersion =
+    (typeof chrome !== "undefined" &&
+      chrome.runtime &&
+      typeof chrome.runtime.getManifest === "function" &&
+      chrome.runtime.getManifest().version) ||
+    "7.4.0";
+
   const panel = document.createElement("div");
   panel.id = "mt-floating-panel";
+  panel.setAttribute("role", "dialog");
+  panel.setAttribute("aria-label", "Панель Manga Translator");
   panel.innerHTML = `
     <div id="mt-header-drag" class="mt-header-row" title="Перетащите за шапку в удобное место экрана">
       <div class="mt-title">
         <span id="mt-server-dot" class="mt-server-dot" title="Статус локального сервера"></span>
         <span>Manga Translator</span>
-        <span class="mt-ver-tag">v6.1.0</span>
+        <span class="mt-ver-tag">v${extVersion}</span>
       </div>
       <div style="display:flex; gap:4px;">
-        <button id="mt-web-ui-btn" class="mt-icon-btn" title="Открыть локальную Веб-Студию (http://127.0.0.1:8000/)">🌐</button>
-        <button id="mt-refresh-btn" class="mt-icon-btn" title="Обновить статус и список моделей">🔄</button>
-        <button id="mt-settings-toggle" class="mt-icon-btn" title="Настройки API, шрифта, фильтрации и сохранений">⚙️</button>
-        <button id="mt-minimize-btn" class="mt-icon-btn" title="Свернуть/развернуть панель">—</button>
-        <button id="mt-close-panel-btn" class="mt-icon-btn" title="Скрыть окно">✕</button>
+        <button id="mt-web-ui-btn" type="button" class="mt-icon-btn" aria-label="Открыть локальную Веб-Студию" title="Открыть локальную Веб-Студию (http://127.0.0.1:8000/)">🌐</button>
+        <button id="mt-refresh-btn" type="button" class="mt-icon-btn" aria-label="Обновить статус и список моделей" title="Обновить статус и список моделей">🔄</button>
+        <button id="mt-settings-toggle" type="button" class="mt-icon-btn" aria-label="Настройки перевода" title="Настройки API, шрифта, фильтрации и сохранений">⚙️</button>
+        <button id="mt-minimize-btn" type="button" class="mt-icon-btn" aria-label="Свернуть или развернуть панель" title="Свернуть/развернуть панель">—</button>
+        <button id="mt-close-panel-btn" type="button" class="mt-icon-btn" aria-label="Скрыть панель" title="Скрыть окно (Esc)">✕</button>
       </div>
     </div>
 
     <div id="mt-panel-body">
       <div class="mt-row">
-        <span class="mt-label">Языки:</span>
-        <select id="mt-source-lang" class="mt-select" title="Язык оригинала">
+        <label class="mt-label" for="mt-source-lang">Языки:</label>
+        <select id="mt-source-lang" class="mt-select" aria-label="Язык оригинала" title="Язык оригинала">
           <option value="auto">Авто · OCR JA</option>
           <option value="ja">🇯🇵 Японский</option>
           <option value="ko">⚠ Корейский</option>
           <option value="zh">⚠ Китайский</option>
         </select>
-        <span style="color:#6b7280; font-size:12px;">→</span>
-        <select id="mt-target-lang" class="mt-select" title="Язык перевода">
+        <span style="color:#9ca3af; font-size:12px;" aria-hidden="true">→</span>
+        <select id="mt-target-lang" class="mt-select" aria-label="Язык перевода" title="Язык перевода">
           <option value="en">🇬🇧 English</option>
           <option value="ru">🇷🇺 Русский</option>
           <option value="romaji">🔤 Romaji</option>
@@ -854,7 +882,7 @@
       <div id="mt-ocr-advice" role="status" style="font-size:12px;line-height:1.45;margin-bottom:8px"></div>
 
       <div class="mt-row">
-        <span class="mt-label">Режим:</span>
+        <label class="mt-label" for="mt-pipeline-mode">Режим:</label>
         <select id="mt-pipeline-mode" class="mt-select" title="Режим работы пайплайна (Стандарт / Максимум HQ)">
           <option value="balanced">⚖️ Стандарт (Быстрый и чистый)</option>
           <option value="ultra">💎 Максимум (HQ + Deep Redraw)</option>
@@ -862,7 +890,7 @@
       </div>
 
       <!-- Карточка текущей ИИ-модели -->
-      <div id="mt-active-model-bar" title="Нажмите, чтобы выбрать любую облачную или локальную ИИ-модель">
+      <div id="mt-active-model-bar" role="button" tabindex="0" aria-expanded="false" aria-controls="mt-custom-model-picker" title="Нажмите, чтобы выбрать любую облачную или локальную ИИ-модель">
         <div class="mt-model-bar-left">
           <div class="mt-model-bar-top">
             <span id="mt-provider-badge" class="mt-provider-badge auto">✨ АВТО</span>
@@ -870,7 +898,7 @@
           </div>
           <div id="mt-active-model-sub">Проверка доступных моделей...</div>
         </div>
-        <span id="mt-model-chevron" class="mt-model-bar-chevron">📋 ▾</span>
+        <span id="mt-model-chevron" class="mt-model-bar-chevron" aria-hidden="true">📋 ▾</span>
       </div>
 
       <!-- 5 четких кнопок быстрого переключения без конфликтов подсветки -->
@@ -884,7 +912,7 @@
 
       <!-- Выпадающий список всех моделей с поиском и категориями -->
       <div id="mt-custom-model-picker">
-        <input id="mt-model-search-input" class="mt-model-search" type="text" placeholder="🔍 Поиск модели (qwen, shisa, deepseek, gemma)..." />
+        <input id="mt-model-search-input" aria-label="Поиск модели перевода" class="mt-model-search" type="text" placeholder="🔍 Поиск модели (qwen, shisa, deepseek, gemma)..." />
         <div id="mt-model-list-items" style="display:flex; flex-direction:column; gap:4px;"></div>
       </div>
 
@@ -934,33 +962,33 @@
           </label>
         </div>
         <div class="mt-row" id="mt-save-dir-row">
-          <span class="mt-label" title="Папка автосохранения манги из браузера">Папка:</span>
+          <label class="mt-label" for="mt-web-save-dir" title="Папка автосохранения манги из браузера">Папка:</label>
           <input id="mt-web-save-dir" class="mt-input" type="text" placeholder="По умолчанию: Saved_Manga" />
-          <button id="mt-pick-save-dir-btn" type="button" class="mt-icon-btn" title="Выбрать папку на компьютере">📁</button>
+          <button id="mt-pick-save-dir-btn" type="button" class="mt-icon-btn" aria-label="Выбрать папку на компьютере" title="Выбрать папку на компьютере">📁</button>
         </div>
         <div class="mt-row">
-          <span class="mt-label">Cloud API URL:</span>
+          <label class="mt-label" for="mt-unsloth-url">Cloud API URL:</label>
           <input id="mt-unsloth-url" class="mt-input" type="text" placeholder="https://moduleapi.pro/v1" />
         </div>
         <div class="mt-row">
-          <span class="mt-label">API Key:</span>
+          <label class="mt-label" for="mt-unsloth-key">API Key:</label>
           <input id="mt-unsloth-key" class="mt-input" type="password" autocomplete="off" placeholder="Оставьте пустым, чтобы не менять" />
-          <button id="mt-clear-key-btn" type="button" class="mt-icon-btn" title="Очистить API Key на сервере">✖</button>
+          <button id="mt-clear-key-btn" type="button" class="mt-icon-btn" aria-label="Очистить API-ключ на сервере" title="Очистить API Key на сервере">✖</button>
         </div>
         <div class="mt-row">
-          <span class="mt-label">ID модели:</span>
+          <label class="mt-label" for="mt-manual-model">ID модели:</label>
           <input id="mt-manual-model" class="mt-input" type="text" placeholder="auto или ollama::qwen4:35b-a3b" />
         </div>
         <div class="mt-row">
-          <span class="mt-label">Мин. шрифт: <b id="mt-min-font-val">12</b>px</span>
+          <label class="mt-label" for="mt-min-font-slider">Мин. шрифт: <b id="mt-min-font-val">12</b>px</label>
           <input id="mt-min-font-slider" type="range" min="8" max="36" step="1" value="12" style="flex:1;" />
         </div>
         <div class="mt-row">
-          <span class="mt-label">Макс. шрифт: <b id="mt-font-val">32</b>px</span>
+          <label class="mt-label" for="mt-font-slider">Макс. шрифт: <b id="mt-font-val">32</b>px</label>
           <input id="mt-font-slider" type="range" min="14" max="64" step="2" value="32" style="flex:1;" />
         </div>
         <div class="mt-row">
-          <span class="mt-label">Переполнение:</span>
+          <label class="mt-label" for="mt-overflow-mode-sel">Переполнение:</label>
           <select id="mt-overflow-mode-sel" class="mt-select">
             <option value="shrink">📐 Уменьшать шрифт (внутри баббла)</option>
             <option value="expand_bubble">🎈 Расширять тесный баббл</option>
@@ -968,7 +996,7 @@
           </select>
         </div>
         <div class="mt-row">
-          <span class="mt-label">Объем текста:</span>
+          <label class="mt-label" for="mt-filter-mode-sel">Объем текста:</label>
           <select id="mt-filter-mode-sel" class="mt-select">
             <option value="dialogue_only">💬 Только диалоги (без вздохов/SFX)</option>
             <option value="bubbles_no_sighs">💭 Диалоги + фон (без вздохов/SFX)</option>
@@ -1002,7 +1030,7 @@
           </label>
         </div>
         <div class="mt-row">
-          <span class="mt-label">Профиль:</span>
+          <label class="mt-label" for="mt-translation-profile-sel">Профиль:</label>
           <select id="mt-translation-profile-sel" class="mt-select" title="Профиль пакетного перевода папки">
             <option value="eco_book">💎 Эконом + Книга (1–2 запроса)</option>
             <option value="balanced">⚖️ Баланс (пачки по 15 стр.)</option>
@@ -1057,7 +1085,7 @@
   const fabLauncher = document.createElement("button");
   fabLauncher.id = "mt-fab-launcher";
   fabLauncher.type = "button";
-  fabLauncher.title = "Открыть панель Manga Translator v6.1.0 (Alt+T — перевести страницу)";
+  fabLauncher.title = `Открыть панель Manga Translator v${extVersion} (Alt+T — перевести страницу)`;
   fabLauncher.innerHTML = `<span>🉐</span><span>Переводчик</span>`;
   uiRoot.appendChild(fabLauncher);
 
@@ -1082,6 +1110,16 @@
 
   ["mousedown", "mouseup", "click", "dblclick", "keydown"].forEach((evtName) => {
     panel.addEventListener(evtName, (e) => {
+      if (evtName === "keydown" && e.key === "Escape") {
+        e.preventDefault();
+        if (customModelPicker && customModelPicker.style.display === "flex") {
+          setModelPickerOpen(false);
+          activeModelBar?.focus();
+        } else {
+          setPanelOpenState(false);
+          fabLauncher?.focus();
+        }
+      }
       e.stopPropagation();
     });
   });
@@ -1524,18 +1562,28 @@
   function setModelPickerOpen(openState) {
     customModelPicker.style.display = openState ? "flex" : "none";
     activeModelBar.classList.toggle("mt-open", openState);
+    activeModelBar.setAttribute("aria-expanded", openState ? "true" : "false");
     modelChevron.textContent = openState ? "📋 ▴" : "📋 ▾";
     if (openState) {
       renderCustomModelList(availableModelsCache, resolvedServerModel);
     }
   }
 
-  activeModelBar.addEventListener("click", () => {
+  function toggleModelPickerFromBar() {
     const isHidden =
       customModelPicker.style.display === "none" || !customModelPicker.style.display;
     setModelPickerOpen(isHidden);
     if (isHidden) {
       checkServerAndLoadModels(true, true);
+      requestAnimationFrame(() => modelSearchInput?.focus());
+    }
+  }
+
+  activeModelBar.addEventListener("click", toggleModelPickerFromBar);
+  activeModelBar.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      toggleModelPickerFromBar();
     }
   });
 

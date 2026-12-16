@@ -107,18 +107,23 @@ pub fn has_cyrillic_custom_font(fonts_dir: &Path) -> bool {
         .any(|f| cache.font_supports_text(Path::new(&f.path), "Привет мир"))
 }
 
+fn clean_display_path(raw: &str) -> String {
+    raw.strip_prefix(r"\\?\").unwrap_or(raw).to_string()
+}
+
 pub fn build_font_status(fonts_dir: &Path, available_fonts: &[FontInfo]) -> Value {
     let cache = FontCache::new();
     let has_custom = !available_fonts.is_empty();
     let has_cyrillic = available_fonts
         .iter()
         .any(|f| cache.font_supports_text(Path::new(&f.path), "Привет мир"));
-    let first_font = available_fonts.first().map(|f| f.path.clone());
+    let first_font = available_fonts.first().map(|f| clean_display_path(&f.path));
+    let clean_dir = clean_display_path(&fonts_dir.to_string_lossy());
     json!({
         "has_custom_fonts": has_custom,
         "has_cyrillic_font": has_cyrillic,
         "installed_count": available_fonts.len(),
-        "fonts_dir": fonts_dir.to_string_lossy().to_string(),
+        "fonts_dir": clean_dir,
         "active_default_font": first_font,
     })
 }

@@ -70,7 +70,7 @@ pub const PRIVILEGED_ENDPOINTS: &[&str] = &[
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum SecurityError {
-    #[error("Поле {field} содержит небезопасный UNC/сетевой путь или NUL-байт")]
+    #[error("Сетевые папки (\\\\сервер\\папка) и недопустимые символы в пути отключены в целях безопасности ({field}). Скопируйте папку на локальный диск компьютера.")]
     UnsafeUncPath { field: String },
     #[error("Корневая директория диска запрещена")]
     FilesystemRootForbidden,

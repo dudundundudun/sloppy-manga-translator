@@ -4,6 +4,9 @@
   <meta charset="utf-8" />
   <title>Miko-chan Manga Studio — Доступ CORS</title>
   <style>
+    :root {
+      color-scheme: dark;
+    }
     body {
       margin: 0;
       padding: 18px;
@@ -52,12 +55,19 @@
       cursor: pointer;
     }
     #btn-grant {
-      background: #ff6ea8;
+      background: #be185d;
       color: #ffffff;
+    }
+    #btn-grant:hover {
+      background: #db2777;
     }
     #btn-cancel {
       background: #2c324d;
       color: #dce2f5;
+    }
+    button:focus-visible {
+      outline: 2px solid #f472b6;
+      outline-offset: 2px;
     }
     #status {
       margin-top: 12px;

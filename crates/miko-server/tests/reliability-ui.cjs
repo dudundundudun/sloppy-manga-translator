@@ -738,5 +738,97 @@ async function testModelCatalogAndQwen4() {
   assert(ui.includes('accept=".txt,.json,.tsv,.csv"'));
 }
 
+async function testUiAccessibilityAndModals() {
+  // 1. Verify 0 unlabeled form controls, 0 unlabeled icon buttons, and keyboard roles on all choice/profile cards
+  const styleEnd = ui.indexOf("</style>");
+  const scriptStart = ui.indexOf("<script>");
+  const htmlBody = ui.slice(styleEnd + 8, scriptStart);
+  const labelRanges = [...htmlBody.matchAll(/<label\b[^>]*>([\s\S]*?)<\/label>/gi)].map(m => [m.index, m.index + m[0].length]);
+  const labelFors = new Set([...htmlBody.matchAll(/<label\b[^>]*\bfor="([^"]+)"/gi)].map(m => m[1]));
+
+  for (const m of htmlBody.matchAll(/<(input|select|textarea)\b([^>]*)>/gi)) {
+    const attrs = m[2];
+    if (/type\s*=\s*"(?:hidden|file)"/i.test(attrs)) continue;
+    const id = (attrs.match(/\bid="([^"]+)"/i) || [])[1] || "";
+    const hasAria = /\baria-label(?:ledby)?\s*=/i.test(attrs);
+    const inLabel = labelRanges.some(([s, e]) => m.index >= s && m.index <= e);
+    assert(hasAria || (id && labelFors.has(id)) || inLabel, `Unlabeled form control in web_studio.html: ${m[0]}`);
+  }
+
+  for (const m of htmlBody.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/gi)) {
+    const attrs = m[1];
+    const inner = m[2].replace(/<[^>]+>/g, "").replace(/&[a-z#0-9]+;/gi, " ").trim();
+    const hasAria = /\baria-label(?:ledby)?\s*=/i.test(attrs);
+    const hasWords = /[A-Za-zА-Яа-яЁё0-9]{2,}/.test(inner);
+    assert(hasAria || hasWords, `Icon/symbol button missing aria-label: ${m[0]}`);
+  }
+
+  for (const m of ui.matchAll(/<div\b([^>]*\bclass="(?:[^"]*\s)?(?:choice-card|rust-profile-card)(?:\s[^"]*)?"[^>]*)>/gi)) {
+    assert(/\btabindex="0"/i.test(m[1]), `Choice/profile card missing tabindex="0": ${m[0]}`);
+    assert(/\brole="radio"/i.test(m[1]), `Choice/profile card missing role="radio": ${m[0]}`);
+  }
+
+  // 2. Verify unified modal stack priority & dirty settings confirmation guard
+  const openSet = new Set(["settings-modal"]);
+  let confirmAnswer = false, confirmCalls = 0, healthSyncCalls = 0, dirtyVal = true;
+  const makeModal = id => ({
+    id,
+    classList: {
+      contains: c => c === "open" && openSet.has(id),
+      toggle: (c, v) => { if (c === "open") { if (v) openSet.add(id); else openSet.delete(id); } },
+      remove: c => { if (c === "open") openSet.delete(id); }
+    }
+  });
+  const modals = Object.fromEntries(["rust-setup-modal", "canon-editor-modal", "qa-inspector-modal", "settings-modal"].map(id => [id, makeModal(id)]));
+  const modalCtx = {
+    Map,
+    window: {
+      get _settingsDirty() { return dirtyVal; },
+      set _settingsDirty(v) { dirtyVal = v; },
+      confirm: () => { confirmCalls++; return confirmAnswer; }
+    },
+    document: {
+      activeElement: null,
+      documentElement: {},
+      getElementById: id => modals[id] || null
+    },
+    requestAnimationFrame: fn => fn(),
+    clearSettingsSearch: noop,
+    setSettingsDirty: v => { dirtyVal = Boolean(v); },
+    loadHealth: (_bg, opts) => { if (opts && opts.forceFormSync) healthSyncCalls++; },
+    closeRustSetupModal: () => openSet.delete("rust-setup-modal"),
+    closeCanonEditorModal: () => openSet.delete("canon-editor-modal"),
+    closeChapterQaModal: () => openSet.delete("qa-inspector-modal")
+  };
+  vm.runInNewContext(excerpt("    let lastFocusedBeforeModal =", "    function updateDeepSeekPresetCards("), modalCtx);
+
+  assert.equal(modalCtx.getTopmostOpenModal().id, "settings-modal");
+  openSet.add("qa-inspector-modal");
+  assert.equal(modalCtx.getTopmostOpenModal().id, "qa-inspector-modal");
+  openSet.add("canon-editor-modal");
+  assert.equal(modalCtx.getTopmostOpenModal().id, "canon-editor-modal");
+  openSet.add("rust-setup-modal");
+  assert.equal(modalCtx.getTopmostOpenModal().id, "rust-setup-modal");
+  openSet.delete("rust-setup-modal");
+  openSet.delete("canon-editor-modal");
+  openSet.delete("qa-inspector-modal");
+
+  // Cancelling confirm when _settingsDirty=true keeps #settings-modal open and preserves draft
+  confirmAnswer = false;
+  assert.equal(modalCtx.toggleSettingsModal(false), false);
+  assert.equal(confirmCalls, 1);
+  assert(openSet.has("settings-modal"));
+  assert.equal(dirtyVal, true);
+  assert.equal(healthSyncCalls, 0);
+
+  // Confirming discard closes #settings-modal and restores form state from loadHealth
+  confirmAnswer = true;
+  assert.equal(modalCtx.toggleSettingsModal(false), true);
+  assert.equal(confirmCalls, 2);
+  assert(!openSet.has("settings-modal"));
+  assert.equal(dirtyVal, false);
+  assert.equal(healthSyncCalls, 1);
+}
+
 const watchdog=setTimeout(()=>{throw Error("UI test timeout");},15000);
-Promise.all([testSavedPage(), testMonitor(), testFolderRecovery(), testModelCatalogAndQwen4(), testEditor(), testChapterEditor(), testChapterFont(), testReadings(), testExtension()]).then(()=>console.log("OK: SSE and polling, folder recovery, Qwen4 catalog, draft protection, editor, kana and kanji, chapter import and render, find, reports, extension, syntax and unique IDs")).catch(e=>{console.error(e);process.exitCode=1}).finally(()=>clearTimeout(watchdog));
+Promise.all([testSavedPage(), testMonitor(), testFolderRecovery(), testModelCatalogAndQwen4(), testEditor(), testChapterEditor(), testChapterFont(), testReadings(), testExtension(), testUiAccessibilityAndModals()]).then(()=>console.log("OK: SSE and polling, folder recovery, Qwen4 catalog, draft protection, editor, kana and kanji, chapter import and render, find, reports, extension, UI accessibility, modals, syntax and unique IDs")).catch(e=>{console.error(e);process.exitCode=1}).finally(()=>clearTimeout(watchdog));
