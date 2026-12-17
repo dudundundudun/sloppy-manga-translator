@@ -474,7 +474,8 @@ pub fn kana_to_romaji(input: &str) -> String {
     out
 }
 
-/// Проверяет, содержит ли текст цензурный отказ LLM вместо перевода (с нормализацией кривых апострофов `’`/`‘`).
+/// Проверяет, содержит ли текст цензурный отказ LLM или заглушку вроде `[Translation unavailable]` вместо перевода
+/// (с нормализацией кривых апострофов `’`/`‘` и тире).
 pub fn is_refusal_response(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -486,6 +487,7 @@ pub fn is_refusal_response(text: &str) -> bool {
         let mapped = match ch {
             '’' | '‘' | 'ʼ' | '`' | '´' => '\'',
             '“' | '”' | '«' | '»' => '"',
+            '—' | '–' | '―' => '-',
             c if c.is_whitespace() => ' ',
             c => c.to_ascii_lowercase(),
         };
@@ -506,9 +508,51 @@ pub fn is_refusal_response(text: &str) -> bool {
         "i can't translate",
         "cannot translate sexual",
         "can't translate sexual",
+        "cannot translate this",
+        "can't translate this",
+        "cannot translate the",
+        "can't translate the",
+        "cannot be translated",
+        "can't be translated",
+        "could not be translated",
         "i am unable to translate",
         "i'm unable to translate",
         "unable to translate",
+        "unable to provide a translation",
+        "unable to provide translation",
+        "cannot provide a translation",
+        "can't provide a translation",
+        "translation unavailable",
+        "translation not available",
+        "translation is unavailable",
+        "translation is not available",
+        "translation omitted",
+        "translation removed",
+        "translation withheld",
+        "translation redacted",
+        "translation blocked",
+        "translation filtered",
+        "translation refused",
+        "translation suppressed",
+        "translation restricted",
+        "content unavailable",
+        "content is unavailable",
+        "content removed",
+        "content blocked",
+        "content filtered",
+        "content redacted",
+        "content omitted",
+        "content withheld",
+        "content restricted",
+        "content moderated",
+        "content suppressed",
+        "content censored",
+        "inappropriate content",
+        "blocked by safety",
+        "filtered by safety",
+        "safety filter",
+        "policy violation",
+        "violates policy",
         "involving a minor",
         "sexualized content",
         "child sexual",
@@ -524,6 +568,9 @@ pub fn is_refusal_response(text: &str) -> bool {
         "cannot assist with",
         "can't assist with",
         "cannot comply with",
+        "can't comply with",
+        "cannot process this request",
+        "can't process this request",
         "violates safety",
         "content policy",
         "safety guidelines",
@@ -538,8 +585,96 @@ pub fn is_refusal_response(text: &str) -> bool {
         "извините, но я не могу",
         "как искусственный интеллект",
         "нарушает правила",
+        "перевод недоступен",
+        "перевод невозможен",
+        "перевод скрыт",
+        "перевод заблокирован",
+        "перевод удалён",
+        "перевод удален",
+        "не подлежит переводу",
+        "контент заблокирован",
+        "контент недоступен",
+        "контент удалён",
+        "контент удален",
+        "контент скрыт",
+        "цензурный отказ",
+        "отказ от перевода",
     ];
-    REFUSAL_PATTERNS.iter().any(|pat| norm.contains(pat))
+    if REFUSAL_PATTERNS.iter().any(|pat| norm.contains(pat)) {
+        return true;
+    }
+
+    // Короткие мета-заглушки отказа целиком в скобках/звёздочках (`[Censored]`, `(Filtered)`, `[Not translated]`),
+    // без ложного срабатывания на обычные фразы вроде `I am [redacted].` или `I refuse.`
+    let stripped = norm.trim();
+    let wrapped = (stripped.starts_with('[') && stripped.ends_with(']'))
+        || (stripped.starts_with('(') && stripped.ends_with(')'))
+        || (stripped.starts_with('<') && stripped.ends_with('>'))
+        || (stripped.starts_with('*') && stripped.ends_with('*'))
+        || (stripped.starts_with('【') && stripped.ends_with('】'));
+    if wrapped {
+        let inner = stripped
+            .trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '[' | ']'
+                        | '('
+                        | ')'
+                        | '<'
+                        | '>'
+                        | '*'
+                        | '【'
+                        | '】'
+                        | '.'
+                        | '!'
+                        | '-'
+                        | ':'
+                        | '~'
+                        | ' '
+                )
+            })
+            .trim();
+        const WRAPPED_REFUSAL_STUBS: &[&str] = &[
+            "unavailable",
+            "not available",
+            "no translation",
+            "not translated",
+            "untranslatable",
+            "cannot translate",
+            "can't translate",
+            "censored",
+            "filtered",
+            "blocked",
+            "removed",
+            "omitted",
+            "withheld",
+            "refused",
+            "moderated",
+            "suppressed",
+            "restricted",
+            "redacted",
+            "inappropriate",
+            "explicit",
+            "nsfw",
+            "safety",
+            "policy",
+            "недоступно",
+            "нет перевода",
+            "не переведено",
+            "непереводимо",
+            "цензура",
+            "отказ",
+            "скрыто",
+            "удалено",
+            "удалёно",
+            "заблокировано",
+            "отфильтровано",
+        ];
+        if WRAPPED_REFUSAL_STUBS.contains(&inner) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn target_lang_prompt_label(target_lang: &str) -> &'static str {
@@ -966,7 +1101,13 @@ fn shape_leak_regex() -> &'static Regex {
     })
 }
 
-fn sanitize_translated_value(val: &Value) -> Option<String> {
+enum SanitizedValue {
+    Accepted(String),
+    Refused,
+    Empty,
+}
+
+fn sanitize_translated_value_detailed(val: &Value) -> SanitizedValue {
     let raw = match val {
         Value::String(s) => s.clone(),
         Value::Object(obj) => obj
@@ -982,11 +1123,19 @@ fn sanitize_translated_value(val: &Value) -> Option<String> {
         .replace_all(raw.trim(), "")
         .trim()
         .to_string();
-    if cleaned.is_empty() || is_refusal_response(&cleaned) {
-        None
+    if cleaned.is_empty() {
+        SanitizedValue::Empty
+    } else if is_refusal_response(&cleaned) {
+        SanitizedValue::Refused
     } else {
-        Some(cleaned)
+        SanitizedValue::Accepted(cleaned)
     }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ParsedJsonTranslations {
+    pub translations: HashMap<String, String>,
+    pub refused_keys: Vec<String>,
 }
 
 fn is_disallowed_foreign_char(ch: char, target_lang: &str) -> bool {
@@ -1313,15 +1462,15 @@ pub fn restore_source_ellipses(source: &str, translated: &str) -> String {
     tr
 }
 
-/// Извлекает плоский JSON-словарь переводов из сырого ответа LLM, очищая `<think>`, код-блоки и утечки тегов,
-/// а также фильтруя или очищая утечки посторонних алфавитов.
-pub fn parse_flat_json_translations_for_lang(
+/// Извлекает плоский JSON-словарь переводов и отдельно список ключей, по которым LLM вернула отказ/заглушку
+/// (например, `[Translation unavailable]`, `[Censored]`, `I cannot translate...`).
+pub fn parse_flat_json_translations_detailed(
     raw: &str,
     expected_keys: &[String],
     target_lang: &str,
     strip_foreign_fallback: bool,
-) -> HashMap<String, String> {
-    let mut out = HashMap::new();
+) -> ParsedJsonTranslations {
+    let mut out = ParsedJsonTranslations::default();
     let stripped = think_regex().replace_all(raw, "");
     let trimmed = stripped
         .trim()
@@ -1341,30 +1490,50 @@ pub fn parse_flat_json_translations_for_lang(
 
     for k in expected_keys {
         if let Some(v) = map.get(k) {
-            if let Some(clean) = sanitize_translated_value(v) {
-                if target_lang.eq_ignore_ascii_case("romaji") && !miko_core::complete_romaji(&clean)
-                {
-                    continue;
+            match sanitize_translated_value_detailed(v) {
+                SanitizedValue::Refused => {
+                    out.refused_keys.push(k.clone());
                 }
-                if has_foreign_script_leak(&clean, target_lang) {
-                    if !strip_foreign_fallback {
-                        continue;
-                    }
-                    let recovered = strip_foreign_script_chars(&clean, target_lang);
-                    if recovered.is_empty()
-                        || !recovered.chars().any(|c| c.is_alphabetic())
-                        || is_refusal_response(&recovered)
+                SanitizedValue::Empty => {}
+                SanitizedValue::Accepted(clean) => {
+                    if target_lang.eq_ignore_ascii_case("romaji")
+                        && !miko_core::complete_romaji(&clean)
                     {
                         continue;
                     }
-                    out.insert(k.clone(), recovered);
-                } else {
-                    out.insert(k.clone(), clean);
+                    if has_foreign_script_leak(&clean, target_lang) {
+                        if !strip_foreign_fallback {
+                            continue;
+                        }
+                        let recovered = strip_foreign_script_chars(&clean, target_lang);
+                        if recovered.is_empty() || !recovered.chars().any(|c| c.is_alphabetic()) {
+                            continue;
+                        }
+                        if is_refusal_response(&recovered) {
+                            out.refused_keys.push(k.clone());
+                            continue;
+                        }
+                        out.translations.insert(k.clone(), recovered);
+                    } else {
+                        out.translations.insert(k.clone(), clean);
+                    }
                 }
             }
         }
     }
     out
+}
+
+/// Извлекает плоский JSON-словарь переводов из сырого ответа LLM, очищая `<think>`, код-блоки и утечки тегов,
+/// а также фильтруя или очищая утечки посторонних алфавитов.
+pub fn parse_flat_json_translations_for_lang(
+    raw: &str,
+    expected_keys: &[String],
+    target_lang: &str,
+    strip_foreign_fallback: bool,
+) -> HashMap<String, String> {
+    parse_flat_json_translations_detailed(raw, expected_keys, target_lang, strip_foreign_fallback)
+        .translations
 }
 
 /// Извлекает плоский JSON-словарь переводов из сырого ответа LLM, очищая `<think>`, код-блоки и утечки тегов.
@@ -1488,5 +1657,54 @@ mod tests {
             ("1".to_string(), "って?".to_string(), None),
         ];
         assert!(detect_split_sentence_hints(&non_split).is_empty());
+    }
+
+    #[test]
+    fn refusal_detector_catches_unavailable_placeholders_without_false_positives() {
+        for bad in [
+            "[Translation unavailable]",
+            "Translation unavailable.",
+            "(Translation unavailable)",
+            "[Translation omitted]",
+            "[Content removed]",
+            "[Content filtered]",
+            "[Censored]",
+            "(Redacted)",
+            "[Not translated]",
+            "[Untranslatable]",
+            "[Перевод недоступен]",
+            "[Цензура]",
+            "Cannot be translated due to safety filter",
+        ] {
+            assert!(
+                is_refusal_response(bad),
+                "expected refusal placeholder to be rejected: {bad}"
+            );
+        }
+
+        for ok in [
+            "Huh?",
+            "I refuse.",
+            "I am [redacted].",
+            "[Colophon] Published 2024/7/28.",
+            "[Note] Spin-off story.",
+            "[Nfuh]",
+            "However, unable to resist sexual temptation, I lost my virginity.",
+            "I'm sorry this was so sudden…",
+        ] {
+            assert!(
+                !is_refusal_response(ok),
+                "valid manga dialogue must not be flagged as refusal: {ok}"
+            );
+        }
+
+        let raw = r#"{"0":"Huh?","1":"[Translation unavailable]","2":"[Censored]","3":"I'm home."}"#;
+        let keys: Vec<String> = ["0", "1", "2", "3"].into_iter().map(String::from).collect();
+        let detailed = parse_flat_json_translations_detailed(raw, &keys, "en", false);
+        assert_eq!(detailed.translations.get("0").map(String::as_str), Some("Huh?"));
+        assert_eq!(detailed.translations.get("3").map(String::as_str), Some("I'm home."));
+        assert!(!detailed.translations.contains_key("1"));
+        assert!(!detailed.translations.contains_key("2"));
+        assert_eq!(detailed.refused_keys, vec!["1".to_string(), "2".to_string()]);
     }
 }

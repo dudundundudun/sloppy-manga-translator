@@ -227,7 +227,7 @@ impl StudioDb {
         &self,
         is_bad: F,
     ) -> Result<usize, StorageError> {
-        const POLICY: i64 = 1;
+        const POLICY: i64 = 2;
         let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch(

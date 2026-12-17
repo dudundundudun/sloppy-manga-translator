@@ -102,6 +102,7 @@ pub fn info(m: &Value, key: &str) -> Value {
                 && {
                     let tr = b["translated_text"].as_str().unwrap_or("").trim();
                     tr.is_empty()
+                        || miko_translator::is_refusal_response(tr)
                         || (lang.eq_ignore_ascii_case("romaji") && !miko_core::complete_romaji(tr))
                 }
         })
@@ -447,7 +448,7 @@ fn apply_page(m: &mut Value, item: &mut StagedPage) -> io::Result<Value> {
             ("romaji", "romaji_text"),
         ] {
             let text = b[k].as_str().unwrap_or("").trim();
-            if !text.is_empty() {
+            if !text.is_empty() && !miko_translator::is_refusal_response(text) {
                 entries.push((format!("{l}||{orig}"), json!(text)));
             }
         }

@@ -170,7 +170,10 @@ pub(crate) fn is_page_fully_translated_in_manifest(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
-        if tr.is_empty() || (is_romaji && !miko_core::complete_romaji(tr)) {
+        if tr.is_empty()
+            || miko_translator::is_refusal_response(tr)
+            || (is_romaji && !miko_core::complete_romaji(tr))
+        {
             return false;
         }
     }

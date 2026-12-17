@@ -43,8 +43,9 @@ pub use prompts::{
     compute_translation_cache_key_with_prompts, detect_direct_address_qa_hints,
     detect_source_language, detect_split_sentence_hints, extract_series_hint_from_path,
     filter_matching_glossary, has_foreign_script_leak, is_refusal_response, kana_to_romaji,
-    parse_flat_json_translations, parse_flat_json_translations_for_lang, restore_source_ellipses,
-    source_contains_glossary_term, target_lang_prompt_label, PromptConfig,
+    parse_flat_json_translations, parse_flat_json_translations_detailed,
+    parse_flat_json_translations_for_lang, restore_source_ellipses,
+    source_contains_glossary_term, target_lang_prompt_label, ParsedJsonTranslations, PromptConfig,
     DEFAULT_ANTI_CENSORSHIP_PREAMBLE, DEFAULT_SYSTEM_STYLE_PROMPT,
 };
 pub use qa_lint::{lint_pair, QaIssue, QaKind, QaMode, QaResult};
@@ -2618,5 +2619,168 @@ mod tests {
         assert_eq!(res.blocks[0].translated_text, "Too close...");
         assert_eq!(res.blocks[1].translated_text, "Huh?!");
         assert_eq!(res.blocks[2].translated_text, "*Ba-dump*");
+    }
+
+    #[tokio::test]
+    async fn cloud_translation_unavailable_placeholder_routes_to_local_in_split_and_prefetch() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Mock Cloud: returns valid JSON where key "1" (`でるっ`) has `[Translation unavailable]`.
+        let cloud_calls = Arc::new(Mutex::new(0usize));
+        let cloud_calls_srv = cloud_calls.clone();
+        let cloud_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind cloud");
+        let cloud_addr = cloud_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((mut sock, _)) = cloud_listener.accept().await {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    *cloud_calls_srv.lock().unwrap() += 1;
+                    let body = r#"{"choices":[{"message":{"content":"{\"0\":\"Huh?\",\"1\":\"[Translation unavailable]\"}"}}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        // 2. Mock Local Ollama: translates the refused line locally without censorship.
+        let local_calls = Arc::new(Mutex::new(0usize));
+        let local_calls_srv = local_calls.clone();
+        let ollama_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ollama");
+        let ollama_addr = ollama_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..6 {
+                if let Ok((mut sock, _)) = ollama_listener.accept().await {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req_str.starts_with("GET /api/tags") {
+                        r#"{"models":[{"name":"gemma4-26b-heretic:Q8_0"}]}"#
+                    } else {
+                        *local_calls_srv.lock().unwrap() += 1;
+                        r#"{"message":{"content":"{\"0\":\"I'm cumming!\"}"}}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let db = miko_core::StudioDb::open_in_memory().expect("db");
+        let tr = RustTranslator::new(Some(format!("http://{ollama_addr}")));
+        let blocks = vec![
+            miko_core::TextBlock {
+                id: 1,
+                bbox: [10, 10, 150, 120],
+                original_text: "どうしたの?".into(),
+                ..Default::default()
+            },
+            miko_core::TextBlock {
+                id: 2,
+                bbox: [10, 140, 150, 260],
+                original_text: "でるっ".into(),
+                ..Default::default()
+            },
+        ];
+
+        // Case A: Split 18+ foreground batch — cloud translates "0", refuses "1" inline -> local translates "1".
+        let res = tr
+            .translate_blocks(
+                TranslateBatchRequest {
+                    blocks: blocks.clone(),
+                    target_lang: "en".into(),
+                    model: "unsloth::gemini-3.8-flash".into(),
+                    fallback_model: "ollama::gemma4-26b-heretic:Q8_0".into(),
+                    cloud_url: format!("http://{cloud_addr}/v1"),
+                    cloud_api_key: "sk-test".into(),
+                    split_nsfw_phrases_to_local: true,
+                    fast_dict_enabled: false,
+                    ..Default::default()
+                },
+                Some(&db),
+            )
+            .await
+            .expect("split 18+ fallback succeeds");
+        assert_eq!(res.blocks[0].translated_text, "Huh?");
+        assert!(!res.blocks[0].translation_local);
+        assert_eq!(res.blocks[1].translated_text, "I'm cumming!");
+        assert!(res.blocks[1].translation_local);
+        assert_eq!(
+            *cloud_calls.lock().unwrap(),
+            1,
+            "inline refusal must not trigger extra cloud micro-retry"
+        );
+        assert_eq!(*local_calls.lock().unwrap(), 1);
+
+        // Case B: Background cloud prefetch (`prefetch_cloud_only = true`) rejects `[Translation unavailable]`,
+        // reports `cloud_refused_indices = [1]` with only 1 cloud call, and foreground `force_local_indices`
+        // routes it directly to local without another cloud round-trip.
+        let pf_db = miko_core::StudioDb::open_in_memory().expect("pf_db");
+        *cloud_calls.lock().unwrap() = 0;
+        *local_calls.lock().unwrap() = 0;
+        let pf = tr
+            .translate_blocks(
+                TranslateBatchRequest {
+                    blocks: blocks.clone(),
+                    target_lang: "en".into(),
+                    model: "unsloth::gemini-3.8-flash".into(),
+                    fallback_model: "ollama::gemma4-26b-heretic:Q8_0".into(),
+                    cloud_only_no_local_fallback: true,
+                    prefetch_cloud_only: true,
+                    cloud_url: format!("http://{cloud_addr}/v1"),
+                    cloud_api_key: "sk-test".into(),
+                    split_nsfw_phrases_to_local: true,
+                    fast_dict_enabled: false,
+                    ..Default::default()
+                },
+                Some(&pf_db),
+            )
+            .await
+            .expect("prefetch ok");
+        assert_eq!(pf.blocks[0].translated_text, "Huh?");
+        assert!(pf.blocks[1].translated_text.is_empty());
+        assert_eq!(pf.cloud_refused_indices, vec![1]);
+        assert_eq!(*cloud_calls.lock().unwrap(), 1);
+        assert_eq!(*local_calls.lock().unwrap(), 0);
+
+        // Foreground takes only the refused block with `force_local_indices = {0}` -> goes straight to local.
+        let mut force_local = std::collections::HashSet::new();
+        force_local.insert(0usize);
+        let fg = tr
+            .translate_blocks(
+                TranslateBatchRequest {
+                    blocks: vec![blocks[1].clone()],
+                    target_lang: "en".into(),
+                    model: "unsloth::gemini-3.8-flash".into(),
+                    fallback_model: "ollama::gemma4-26b-heretic:Q8_0".into(),
+                    cloud_url: format!("http://{cloud_addr}/v1"),
+                    cloud_api_key: "sk-test".into(),
+                    split_nsfw_phrases_to_local: true,
+                    force_local_indices: force_local,
+                    fast_dict_enabled: false,
+                    ..Default::default()
+                },
+                Some(&pf_db),
+            )
+            .await
+            .expect("foreground local routing ok");
+        assert_eq!(fg.blocks[0].translated_text, "I'm cumming!");
+        assert!(fg.blocks[0].translation_local);
+        assert_eq!(
+            *cloud_calls.lock().unwrap(),
+            1,
+            "foreground must not re-send prefetch-refused block to cloud"
+        );
+        assert_eq!(*local_calls.lock().unwrap(), 1);
     }
 }

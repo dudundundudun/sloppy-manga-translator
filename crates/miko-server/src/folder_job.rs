@@ -327,11 +327,12 @@ fn compute_ocr_opts_sig(opts: &OcrOptions, lang: &str) -> String {
 }
 
 pub(crate) fn needs_translation(b: &TextBlock, lang: &str) -> bool {
+    let tr = b.translated_text.trim();
     !b.is_deleted
         && !b.original_text.trim().is_empty()
-        && (b.translated_text.trim().is_empty()
-            || (lang.eq_ignore_ascii_case("romaji")
-                && !miko_core::complete_romaji(&b.translated_text)))
+        && (tr.is_empty()
+            || miko_translator::is_refusal_response(tr)
+            || (lang.eq_ignore_ascii_case("romaji") && !miko_core::complete_romaji(tr)))
         && !miko_core::is_text_already_in_target_lang(b.original_text.trim(), lang)
 }
 
@@ -591,13 +592,18 @@ async fn process_batches(
     let mut logged_fallback_warn = false;
 
     type PrefetchedTurn = ((usize, usize), String, String);
+    #[derive(Default)]
+    struct PrefetchOutput {
+        translated: Vec<PrefetchedTurn>,
+        refused: std::collections::HashSet<(usize, usize)>,
+    }
     struct PendingCloudPrefetch {
         model_used: String,
         triggered: Arc<AtomicBool>,
         trigger: Arc<tokio::sync::Notify>,
         abort_untriggered: Arc<AtomicBool>,
         abort_notify: Arc<tokio::sync::Notify>,
-        handle: tokio::task::JoinHandle<Vec<PrefetchedTurn>>,
+        handle: tokio::task::JoinHandle<PrefetchOutput>,
     }
     let mut pending_prefetch: Option<PendingCloudPrefetch> = None;
 
@@ -1221,6 +1227,7 @@ async fn process_batches(
 
     'batch_loop: for batch_idx in 0..num_batches_iter {
         let mut prefetched = HashMap::new();
+        let mut prefetched_refused = std::collections::HashSet::new();
         if let Some(pf) = pending_prefetch.take() {
             if !pf.triggered.load(AtomicOrd::SeqCst) {
                 pf.abort_untriggered.store(true, AtomicOrd::SeqCst);
@@ -1233,7 +1240,7 @@ async fn process_batches(
                     );
                 });
             }
-            if let Ok(pairs) = pf.handle.await {
+            if let Ok(pf_out) = pf.handle.await {
                 let cur_model_now = state
                     .folder_dynamic_model
                     .read()
@@ -1247,11 +1254,15 @@ async fn process_batches(
                             .unwrap_or_default()
                     });
                 if cur_model_now == pf.model_used {
-                    for (position, orig, tr) in pairs {
-                        if !orig.trim().is_empty() && !tr.trim().is_empty() {
+                    for (position, orig, tr) in pf_out.translated {
+                        if !orig.trim().is_empty()
+                            && !tr.trim().is_empty()
+                            && !miko_translator::is_refusal_response(&tr)
+                        {
                             prefetched.insert(position, (orig, tr));
                         }
                     }
+                    prefetched_refused = pf_out.refused;
                 }
             }
         }
@@ -1455,12 +1466,12 @@ async fn process_batches(
             }
         }
 
-        // Older manifests may have stored unconverted kanji as a finished translation.
-        if opts.target_lang.eq_ignore_ascii_case("romaji") {
-            for block in &mut combined_blocks {
-                if needs_translation(block, "romaji") {
-                    block.translated_text.clear()
-                }
+        // Older manifests may have stored unconverted kanji or refusal placeholders like `[Translation unavailable]`.
+        for block in &mut combined_blocks {
+            if needs_translation(block, &opts.target_lang)
+                && !block.translated_text.trim().is_empty()
+            {
+                block.translated_text.clear();
             }
         }
         let to_translate_indices: Vec<usize> = combined_blocks
@@ -1477,6 +1488,7 @@ async fn process_batches(
         {
             if !b.is_deleted
                 && !b.translated_text.trim().is_empty()
+                && !miko_translator::is_refusal_response(&b.translated_text)
                 && !b.original_text.trim().is_empty()
             {
                 rolling_context.push((
@@ -1667,14 +1679,14 @@ async fn process_batches(
                         let handle = tokio::spawn(async move {
                             tokio::select! {
                                 biased;
-                                _ = st_pf.folder_stop_notify.notified() => return Vec::new(),
-                                _ = abort_not_w.notified() => return Vec::new(),
+                                _ = st_pf.folder_stop_notify.notified() => return PrefetchOutput::default(),
+                                _ = abort_not_w.notified() => return PrefetchOutput::default(),
                                 _ = trig_w.notified() => {}
                             }
                             if abort_flag_w.load(AtomicOrd::SeqCst)
                                 || st_pf.folder_stop_flag.load(AtomicOrd::SeqCst)
                             {
-                                return Vec::new();
+                                return PrefetchOutput::default();
                             }
                             let live_cfg = st_pf
                                 .config
@@ -1697,7 +1709,7 @@ async fn process_batches(
                                 || strip_model_prefix(&live_model).1
                                     != strip_model_prefix(&pf_model).1
                             {
-                                return Vec::new();
+                                return PrefetchOutput::default();
                             }
 
                             let pf_cnt = pf_blocks.len();
@@ -1715,6 +1727,7 @@ async fn process_batches(
                                 turn_scopes: pf_scopes,
                                 model: live_model,
                                 cloud_only_no_local_fallback: true,
+                                prefetch_cloud_only: true,
                                 cloud_url: live_cfg.unsloth_url,
                                 cloud_api_key: live_cfg.unsloth_api_key,
                                 lookahead_lines: next_lookahead,
@@ -1737,33 +1750,48 @@ async fn process_batches(
                                 .await
                             {
                                 Ok(res) => {
-                                    let out: Vec<_> = res
-                                        .blocks
-                                        .into_iter()
-                                        .zip(pf_positions)
-                                        .filter_map(|(b, position)| {
-                                            let o = b.original_text.trim().to_string();
-                                            let t = b.translated_text.trim().to_string();
-                                            if !o.is_empty() && !t.is_empty() {
-                                                Some((position, o, t))
+                                    let mut refused = std::collections::HashSet::new();
+                                    for idx in res.cloud_refused_indices {
+                                        if let Some(&pos) = pf_positions.get(idx) {
+                                            refused.insert(pos);
+                                        }
+                                    }
+                                    let mut translated = Vec::new();
+                                    for (b, position) in res.blocks.into_iter().zip(pf_positions) {
+                                        let o = b.original_text.trim().to_string();
+                                        let t = b.translated_text.trim().to_string();
+                                        if !o.is_empty() && !t.is_empty() {
+                                            if miko_translator::is_refusal_response(&t) {
+                                                refused.insert(position);
                                             } else {
-                                                None
+                                                translated.push((position, o, t));
                                             }
-                                        })
-                                        .collect();
-                                    if !out.is_empty() {
+                                        }
+                                    }
+                                    if !translated.is_empty() || !refused.is_empty() {
+                                        let refused_note = if !refused.is_empty() {
+                                            format!(
+                                                ", отказов облака: {} → локальная ИИ",
+                                                refused.len()
+                                            )
+                                        } else {
+                                            String::new()
+                                        };
                                         push_live_event_only(
                                             &st_pf,
                                             &run_id_pf,
                                             &format!(
-                                                "✓ Конвейер: облако в фоне завершило пачку {pf_b_num}/{pf_b_tot} (+{} фраз)",
-                                                out.len()
+                                                "✓ Конвейер: облако в фоне завершило пачку {pf_b_num}/{pf_b_tot} (+{} фраз{refused_note})",
+                                                translated.len()
                                             ),
                                         );
                                     }
-                                    out
+                                    PrefetchOutput {
+                                        translated,
+                                        refused,
+                                    }
                                 }
-                                Err(_) => Vec::new(),
+                                Err(_) => PrefetchOutput::default(),
                             }
                         });
                         Some(PendingCloudPrefetch {
@@ -1852,16 +1880,21 @@ async fn process_batches(
                     state.folder_stop_notify.clone(),
                 );
                 let mut scopes = Vec::with_capacity(req_blocks.len());
+                let mut force_local_indices = std::collections::HashSet::new();
                 for (p, &(start, len)) in prepared_pages.iter().zip(&page_slices) {
                     for i in 0..len {
-                        if to_translate_indices.binary_search(&(start + i)).is_ok() {
+                        if let Ok(req_pos) = to_translate_indices.binary_search(&(start + i)) {
                             scopes.push(turn_scope(&opts.source_dir, p, i, &cur_cfg, &neighbors));
+                            if prefetched_refused.contains(&(p.global_idx, i)) {
+                                force_local_indices.insert(req_pos);
+                            }
                         }
                     }
                 }
                 let request = TranslateBatchRequest {
                     blocks: req_blocks,
                     turn_scopes: scopes,
+                    force_local_indices,
                     ..template.clone()
                 };
                 let tr_fut = state.translator.translate_blocks_with_control(
@@ -4478,6 +4511,28 @@ mod tests {
         assert!(is_page_fully_translated_in_manifest(
             &same_lang, "001.webp", &dest, "en"
         ));
+
+        let refusal_placeholder = json!({
+            "pages": {
+                "001.webp": {
+                    "blocks": [
+                        {"id": 1, "original_text": "え?", "translated_text": "Huh?", "is_deleted": false},
+                        {"id": 2, "original_text": "でるっ", "translated_text": "[Translation unavailable]", "is_deleted": false}
+                    ]
+                }
+            }
+        });
+        assert!(
+            !is_page_fully_translated_in_manifest(&refusal_placeholder, "001.webp", &dest, "en"),
+            "page with [Translation unavailable] must not be treated as fully translated"
+        );
+        let refused_blk = TextBlock {
+            id: 2,
+            original_text: "でるっ".into(),
+            translated_text: "[Translation unavailable]".into(),
+            ..Default::default()
+        };
+        assert!(needs_translation(&refused_blk, "en"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -6,7 +6,8 @@ use crate::local_models::inference_profile_for_model;
 use crate::prompts::{
     build_translation_prompts_with_config, compute_translation_cache_key_with_prompts,
     detect_source_language, is_refusal_response, kana_to_romaji,
-    parse_flat_json_translations_for_lang, restore_source_ellipses, PromptConfig,
+    parse_flat_json_translations_detailed, parse_flat_json_translations_for_lang,
+    restore_source_ellipses, PromptConfig,
 };
 use crate::qa_lint::{lint_pair, QaIssue, QaMode, QaResult};
 use crate::EndpointCircuitBreaker;
@@ -15,7 +16,7 @@ use miko_core::{is_text_already_in_target_lang, CanonOverride, GlossaryEntry, St
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -307,6 +308,12 @@ pub struct TranslateBatchRequest {
     pub canon_overrides: Vec<CanonOverride>,
     pub force_local_nsfw_bypass: bool,
     pub split_nsfw_phrases_to_local: bool,
+    /// Фоновый предперевод следующей пачки в облаке: не тратим время на повтор таймаутов и
+    /// повтор отказных фраз в облаке — отдаём их обратно для локального перевода.
+    pub prefetch_cloud_only: bool,
+    /// Индексы блоков, которые облако уже отклонило (например, при фоновом предпереводе) —
+    /// отправляются напрямую в локальную модель без повторного запроса к облаку.
+    pub force_local_indices: HashSet<usize>,
     pub bypass_target_lang_skip: bool,
     pub local_num_ctx: u32,
     pub llamacpp_n_cpu_moe: u32,
@@ -340,6 +347,8 @@ impl Default for TranslateBatchRequest {
             canon_overrides: Vec::new(),
             force_local_nsfw_bypass: false,
             split_nsfw_phrases_to_local: false,
+            prefetch_cloud_only: false,
+            force_local_indices: HashSet::new(),
             bypass_target_lang_skip: false,
             local_num_ctx: 0,
             llamacpp_n_cpu_moe: 0,
@@ -462,6 +471,7 @@ pub struct TranslateBatchResult {
     pub elapsed_ms: u128,
     pub censored_fallback: bool,
     pub untranslated_count: usize,
+    pub cloud_refused_indices: Vec<usize>,
     pub qa_issues: Vec<(usize, QaIssue)>,
     pub qa_fixed: usize,
     pub qa_retried: usize,
@@ -586,6 +596,8 @@ struct UniqueBatchItem {
     budget: Option<usize>,
     block_indices: Vec<usize>,
     is_nsfw: bool,
+    cloud_refused: bool,
+    cloud_refused_inline: bool,
     translated: Option<(String, String)>,
 }
 
@@ -1688,6 +1700,7 @@ impl RustTranslator {
         }
 
         let mut untranslated_count = 0usize;
+        let mut cloud_refused_indices: Vec<usize> = Vec::new();
         if !missing_indices.is_empty() {
             // Each bubble is a separate turn, even when the OCR text repeats.
             let mut unique_items = Vec::with_capacity(missing_indices.len());
@@ -1703,7 +1716,10 @@ impl RustTranslator {
                     raw_budget.clamp(18, 95)
                 };
                 unique_items.push(UniqueBatchItem {
-                    is_nsfw: is_explicit_nsfw_line(canon_db, &src),
+                    is_nsfw: is_explicit_nsfw_line(canon_db, &src)
+                        || req.force_local_indices.contains(&b_idx),
+                    cloud_refused: false,
+                    cloud_refused_inline: false,
                     src,
                     budget: Some(blk_budget),
                     block_indices: vec![b_idx],
@@ -1950,6 +1966,8 @@ impl RustTranslator {
                             );
                         }
                     }
+                } else if u_item.cloud_refused {
+                    cloud_refused_indices.extend_from_slice(&u_item.block_indices);
                 }
             }
 
@@ -1960,7 +1978,11 @@ impl RustTranslator {
                 .filter(|&&i| !blocks[i].translated_text.trim().is_empty())
                 .count();
             untranslated_count = missing_indices.len().saturating_sub(translated_now);
-            if translated_now == 0 && t_lang != "romaji" && !run_ctrl.is_cancelled() {
+            if translated_now == 0
+                && t_lang != "romaji"
+                && !run_ctrl.is_cancelled()
+                && !(req.prefetch_cloud_only && !cloud_refused_indices.is_empty())
+            {
                 return Err(TranslatorError::UnavailableOrRefused);
             }
         }
@@ -1976,6 +1998,7 @@ impl RustTranslator {
             elapsed_ms: t0.elapsed().as_millis(),
             censored_fallback,
             untranslated_count,
+            cloud_refused_indices,
             qa_issues,
             qa_fixed,
             qa_retried,
@@ -2111,7 +2134,7 @@ impl RustTranslator {
         let cloud_url = cfg.req.cloud_url.as_str();
         let cloud_api_key = cfg.req.cloud_api_key.as_str();
         let cloud_model = cfg.cloud_model;
-        let retry_on_timeout = !cfg.allow_local;
+        let retry_on_timeout = !cfg.allow_local && !cfg.req.prefetch_cloud_only;
 
         let mut stream = stream::iter(specs.into_iter().map(|spec| async move {
             if cfg.ctrl.is_cancelled() || self.cloud_breaker.is_open() {
@@ -2191,7 +2214,14 @@ impl RustTranslator {
     ) -> bool {
         let missing_items: Vec<(String, String, Option<usize>)> = items
             .iter()
-            .filter(|(k, _, _)| !parsed_map.contains_key(k))
+            .filter(|(k, _, _)| {
+                !parsed_map.contains_key(k)
+                    && !k
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|pos| chunk_orig_indices.get(pos))
+                        .is_some_and(|&oi| unique_items[oi].cloud_refused_inline)
+            })
             .cloned()
             .collect();
         if missing_items.len() < CLOUD_REFUSAL_SUBSPLIT_MIN_MISSING
@@ -2261,18 +2291,28 @@ impl RustTranslator {
             *st.api_calls += 1;
             match cloud_res {
                 Ok(raw) => {
-                    let m = parse_flat_json_translations_for_lang(
+                    let parsed = parse_flat_json_translations_detailed(
                         &raw,
                         &sub_keys,
                         cfg.t_lang,
                         false,
                     );
+                    for rk in &parsed.refused_keys {
+                        if let Ok(pos) = rk.parse::<usize>() {
+                            if let Some(&oi) = chunk_orig_indices.get(pos) {
+                                unique_items[oi].cloud_refused = true;
+                                unique_items[oi].cloud_refused_inline = true;
+                            }
+                        }
+                    }
+                    let m = parsed.translations;
                     if !m.is_empty() {
                         self.cloud_breaker.record_success();
                         *st.cloud_used_any = true;
                         for (k, v) in m {
                             if let Ok(pos) = k.parse::<usize>() {
                                 if let Some(&oi) = chunk_orig_indices.get(pos) {
+                                    unique_items[oi].cloud_refused = false;
                                     rescued_phrases += unique_items[oi].block_indices.len();
                                 }
                             }
@@ -2285,9 +2325,25 @@ impl RustTranslator {
                             chunk_orig_indices,
                             parsed_map,
                         );
+                    } else if !parsed.refused_keys.is_empty() || is_refusal_response(&raw) {
+                        for k in &sub_keys {
+                            if let Ok(pos) = k.parse::<usize>() {
+                                if let Some(&oi) = chunk_orig_indices.get(pos) {
+                                    unique_items[oi].cloud_refused = true;
+                                }
+                            }
+                        }
                     }
                 }
-                Err(TranslatorError::Refused) => {}
+                Err(TranslatorError::Refused) => {
+                    for k in &sub_keys {
+                        if let Ok(pos) = k.parse::<usize>() {
+                            if let Some(&oi) = chunk_orig_indices.get(pos) {
+                                unique_items[oi].cloud_refused = true;
+                            }
+                        }
+                    }
+                }
                 Err(err) => {
                     tracing::warn!("Облачный подчанк при дроблении отказа не ответил: {}", err);
                     self.cloud_breaker.record_failure();
@@ -2326,7 +2382,7 @@ impl RustTranslator {
         cloud_res: Result<String, TranslatorError>,
         expected_keys: &[String],
         chunk_orig_indices: &[usize],
-        unique_items: &[UniqueBatchItem],
+        unique_items: &mut [UniqueBatchItem],
         chunk_idx: usize,
         total_chunks: usize,
         cloud_chunk_phrases: usize,
@@ -2343,13 +2399,23 @@ impl RustTranslator {
 
         match cloud_res {
             Ok(raw) => {
-                let m = parse_flat_json_translations_for_lang(
+                let parsed = parse_flat_json_translations_detailed(
                     &raw,
                     expected_keys,
                     cfg.t_lang,
                     false,
                 );
-                let raw_has_refusal = is_refusal_response(&raw);
+                let refused_keys = parsed.refused_keys;
+                for rk in &refused_keys {
+                    if let Ok(pos) = rk.parse::<usize>() {
+                        if let Some(&oi) = chunk_orig_indices.get(pos) {
+                            unique_items[oi].cloud_refused = true;
+                            unique_items[oi].cloud_refused_inline = true;
+                        }
+                    }
+                }
+                let m = parsed.translations;
+                let raw_has_refusal = !refused_keys.is_empty() || is_refusal_response(&raw);
                 if !m.is_empty() {
                     cloud_got_some = true;
                     *st.cloud_used_any = true;
@@ -2361,6 +2427,21 @@ impl RustTranslator {
                     } else {
                         if raw_has_refusal {
                             cloud_censored_chunk = true;
+                            if !refused_keys.is_empty() {
+                                tracing::info!(
+                                    "Облако ({}) вернуло заглушку отказа на {} фраз(ах) в чанке {}/{} — переводим их локально",
+                                    cfg.cloud_model,
+                                    refused_keys.len(),
+                                    chunk_idx + 1,
+                                    total_chunks
+                                );
+                            } else {
+                                for (pos, &oi) in chunk_orig_indices.iter().enumerate() {
+                                    if !m.contains_key(&pos.to_string()) {
+                                        unique_items[oi].cloud_refused = true;
+                                    }
+                                }
+                            }
                         }
                         if cfg.allow_local {
                             *st.censored_fallback = true;
@@ -2380,6 +2461,14 @@ impl RustTranslator {
                         .map(|(_, &orig_idx)| unique_items[orig_idx].block_indices.len())
                         .sum();
                     let short_cm = strip_model_prefix(cfg.cloud_model).1;
+                    let refusal_note = if !refused_keys.is_empty() {
+                        format!(
+                            " · 🚫 отказ облака на {} фраз → локальная ИИ",
+                            refused_keys.len()
+                        )
+                    } else {
+                        String::new()
+                    };
                     emit_chunk_progress_with_extra(
                         cfg,
                         unique_items,
@@ -2395,7 +2484,7 @@ impl RustTranslator {
                         *st.censored_fallback,
                         false,
                         Some(format!(
-                            "✓ Облако ({short_cm}): чанк {}/{total_chunks} → {got_now}/{cloud_chunk_phrases} фраз за {elapsed_sec:.1}с",
+                            "✓ Облако ({short_cm}): чанк {}/{total_chunks} → {got_now}/{cloud_chunk_phrases} фраз за {elapsed_sec:.1}с{refusal_note}",
                             chunk_idx + 1,
                         )),
                     );
@@ -2423,6 +2512,9 @@ impl RustTranslator {
                 } else {
                     cloud_censored_chunk = true;
                     *st.censored_fallback = true;
+                    for &oi in chunk_orig_indices {
+                        unique_items[oi].cloud_refused = true;
+                    }
                     let refusal_ev = if trip_censorship_breaker
                         && cfg.allow_local
                         && self.censorship_breaker.record_failure()
@@ -2460,6 +2552,9 @@ impl RustTranslator {
             Err(TranslatorError::Refused) => {
                 cloud_censored_chunk = true;
                 *st.censored_fallback = true;
+                for &oi in chunk_orig_indices {
+                    unique_items[oi].cloud_refused = true;
+                }
                 let refusal_ev = if trip_censorship_breaker
                     && cfg.allow_local
                     && self.censorship_breaker.record_failure()
@@ -2596,7 +2691,7 @@ impl RustTranslator {
                     cfg.cloud_model,
                     &sys_p,
                     &user_p,
-                    !cfg.allow_local,
+                    !cfg.allow_local && !cfg.req.prefetch_cloud_only,
                 ))
                 .await
             {
@@ -2965,7 +3060,9 @@ impl RustTranslator {
                 && !self.cloud_breaker.is_open()
                 && !cfg.ctrl.is_cancelled()
                 && ((!cloud_censored_chunk && cloud_got_some)
-                    || (!cfg.allow_local && missing_items.len() <= 24));
+                    || (!cfg.allow_local
+                        && !cfg.req.prefetch_cloud_only
+                        && missing_items.len() <= 24));
             let micro_sz = if !cfg.allow_local && cloud_censored_chunk {
                 4
             } else if !allow_cloud_micro && cfg.allow_local {
@@ -3003,7 +3100,7 @@ impl RustTranslator {
                             cfg.cloud_model,
                             &mr_sys,
                             &mr_user,
-                            !cfg.allow_local,
+                            !cfg.allow_local && !cfg.req.prefetch_cloud_only,
                         ))
                         .await
                     else {
@@ -3012,16 +3109,33 @@ impl RustTranslator {
                     *st.api_calls += 1;
                     match cloud_res {
                         Ok(raw) => {
-                            let m = parse_flat_json_translations_for_lang(
+                            let parsed = parse_flat_json_translations_detailed(
                                 &raw,
                                 &sub_keys,
                                 cfg.t_lang,
                                 false,
                             );
+                            for rk in &parsed.refused_keys {
+                                if let Ok(pos) = rk.parse::<usize>() {
+                                    if let Some(&oi) = chunk_orig_indices.get(pos) {
+                                        unique_items[oi].cloud_refused = true;
+                                        unique_items[oi].cloud_refused_inline = true;
+                                    }
+                                }
+                            }
+                            if !parsed.refused_keys.is_empty() {
+                                *st.censored_fallback = true;
+                            }
+                            let m = parsed.translations;
                             if !m.is_empty() {
                                 self.cloud_breaker.record_success();
                                 *st.cloud_used_any = true;
                                 for (k, v) in m {
+                                    if let Ok(pos) = k.parse::<usize>() {
+                                        if let Some(&oi) = chunk_orig_indices.get(pos) {
+                                            unique_items[oi].cloud_refused = false;
+                                        }
+                                    }
                                     parsed_map.insert(k, (v, cfg.cloud_model.to_string()));
                                 }
                                 commit_parsed_items_and_cache(
@@ -3030,12 +3144,26 @@ impl RustTranslator {
                                     chunk_orig_indices,
                                     &parsed_map,
                                 );
-                            } else if is_refusal_response(&raw) {
+                            } else if !parsed.refused_keys.is_empty() || is_refusal_response(&raw) {
                                 *st.censored_fallback = true;
+                                for k in &sub_keys {
+                                    if let Ok(pos) = k.parse::<usize>() {
+                                        if let Some(&oi) = chunk_orig_indices.get(pos) {
+                                            unique_items[oi].cloud_refused = true;
+                                        }
+                                    }
+                                }
                             }
                         }
                         Err(TranslatorError::Refused) => {
                             *st.censored_fallback = true;
+                            for k in &sub_keys {
+                                if let Ok(pos) = k.parse::<usize>() {
+                                    if let Some(&oi) = chunk_orig_indices.get(pos) {
+                                        unique_items[oi].cloud_refused = true;
+                                    }
+                                }
+                            }
                         }
                         Err(err) => {
                             tracing::warn!("Облачный micro_retry не ответил: {}", err);
@@ -3281,7 +3409,7 @@ impl RustTranslator {
                             cfg.cloud_model,
                             &q_sys,
                             &q_user,
-                            !cfg.allow_local,
+                            !cfg.allow_local && !cfg.req.prefetch_cloud_only,
                         ))
                         .await
                     {

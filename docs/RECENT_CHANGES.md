@@ -11,6 +11,20 @@
 
 ## Последние изменения
 
+### 2026-12-17 · v7.4.3 — Фильтрация скрытых отказов облака (`[Translation unavailable]`) с автопереводом локально и оптимизация фонового предперевода
+
+- **Детекция заглушек отказа и детальный парсер JSON (`crates/miko-translator/src/{prompts,lib}.rs`):**
+  - В `is_refusal_response()` добавлены скрытые отказы-заглушки облачных моделей (`[Translation unavailable]`, `translation omitted/removed/filtered/blocked`, `content unavailable/removed/filtered`, `safety filter`, русские аналоги, а также короткие целиком обёрнутые мета-заглушки `[Censored]`/`(Redacted)`/`[Not translated]` без ложных срабатываний на обычные реплики вроде `I am [redacted].` или `I refuse.`). Проверено по всей реальной базе кэша (`41 437` строк): 100% точность (6 из 6 заглушек, 0 ложных срабатываний).
+  - Добавлен `parse_flat_json_translations_detailed()` → `ParsedJsonTranslations { translations, refused_keys }`, чтобы при частичном отказе внутри валидного JSON сразу знать, какие именно ключи облако заменило заглушкой.
+- **Прямой маршрут отказных фраз в локальную модель и ускорение фонового предперевода (`crates/miko-translator/src/client.rs`, `crates/miko-server/src/folder_job.rs`):**
+  - В `TranslateBatchRequest` добавлены `prefetch_cloud_only` и `force_local_indices`, в `TranslateBatchResult` — `cloud_refused_indices`.
+  - При частичном отказе облака внутри JSON (`[Translation unavailable]` и аналоги) удачные фразы сохраняются, а отказные не попадают в кэш и сразу уходят в локальную 18+ модель без лишнего повторного `micro_retry` или subsplit к облаку.
+  - Фоновый предперевод следующей пачки (`PendingCloudPrefetch`) больше не вешает пайплайн на двойном 90-секундном таймауте (`retry_on_timeout`) и `micro_retry` отказных фраз, а передаёт список отказных позиций в следующую пачку через `force_local_indices` — они переводятся локально в одном запросе с явными 18+ фразами.
+- **Очистка кэша и защита манифестов/инспектора (`crates/miko-core/src/storage.rs`, `crates/miko-server/src/{folder_job,folder_index,page_store,translation,compat}.rs`):**
+  - Политика `StudioDb::purge_refusal_cache` поднята `POLICY: 1 → 2` (уже очистила 6 старых записей `[Translation unavailable]` из `.miko/miko_studio.db`).
+  - `needs_translation`, `is_page_fully_translated_in_manifest`, `page_store::info`, `phrase_cache`, `rolling_context` и Инспектор качества (`compat.rs`) теперь считают заглушки отказа непереведёнными — при допереводе главы проблемные страницы перепереводятся автоматически.
+- **Проверка:** добавлены регрессионные тесты в `miko-translator` (`refusal_detector_catches_unavailable_placeholders_without_false_positives`, `cloud_translation_unavailable_placeholder_routes_to_local_in_split_and_prefetch`) и `miko-server` (`test_is_page_fully_translated_in_manifest_handles_untranslated_blocks`). Прошли `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (198/198, 4 opt-in), `node crates/miko-server/tests/reliability-ui.cjs`, релизная сборка `target/release/miko-studio-rs.exe --self-check`.
+
 ### 2026-12-16 · v7.4.3 (2c2dde4) — Исправление перелистывания `PageUp`/`PageDown`/`←`/`→`, редизайн Настроек и Моделей, удаление навязанного DeepSeek и закрытие аудита UI (`UI2-00`–`UI2-13`)
 
 - **Исправление регрессии горячих клавиш (`web_studio.html`, `UI2-00`):** из проверки открытых поповеров (`isAnyFloatingPopoverOpen` / `getOpenFloatingDetailsPopover`) и `Escape` исключён `#bento-left details[open]`, который ложно срабатывал на скрытом `<details id="lm-events-wrap" open>` и блокировал все хоткеи холста. Перелистывание страниц манги на `PageUp`/`PageDown` (включая боковые кнопки мыши) и `ArrowLeft`/`ArrowRight` выделено в отдельный блок, работающий даже при фокусе на списке страниц `#bento-left` или тулбаре `.viewer-toolbar` (с защитой от перехвата внутри текстовых полей, ползунков `range`, `#inline-bubble-popup` и открытых модалок/поповеров); `Escape` также закрывает `#kitsune-context-menu`.

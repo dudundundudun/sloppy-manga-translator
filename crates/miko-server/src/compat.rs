@@ -823,9 +823,14 @@ pub async fn chapter_qa_check(
                 continue;
             }
             let tr = b.translated_text.trim();
-            if tr.is_empty() {
+            if tr.is_empty() || miko_translator::is_refusal_response(tr) {
                 if folder_job::needs_translation(b, &t_lang) {
-                    issues.push(json!({"page":fname,"page_index":idx+1,"source_path":img_path,"dest_path":out_dir.join(&fname),"block_id":b.id,"kind":"missing_translation","original_text":b.original_text,"text":"","reason":"Отсутствует перевод реплики"}));
+                    let reason = if tr.is_empty() {
+                        "Отсутствует перевод реплики"
+                    } else {
+                        "Облако вернуло отказ/заглушку вместо перевода (требуется локальный доперевод)"
+                    };
+                    issues.push(json!({"page":fname,"page_index":idx+1,"source_path":img_path,"dest_path":out_dir.join(&fname),"block_id":b.id,"kind":"missing_translation","original_text":b.original_text,"text":tr,"reason":reason}));
                 }
                 continue;
             }

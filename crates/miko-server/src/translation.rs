@@ -180,7 +180,11 @@ pub fn previous(manifest: &Value, dir: &Path, before: &str) -> History {
             for b in blocks.iter().rev() {
                 let o = b["original_text"].as_str().unwrap_or("").trim();
                 let t = b["translated_text"].as_str().unwrap_or("").trim();
-                if b["is_deleted"] != true && !o.is_empty() && !t.is_empty() {
+                if b["is_deleted"] != true
+                    && !o.is_empty()
+                    && !t.is_empty()
+                    && !miko_translator::is_refusal_response(t)
+                {
                     rows.push((format!("{o} => {t}"), b["translation_local"] == true));
                 }
                 if rows.len() == 16 {
