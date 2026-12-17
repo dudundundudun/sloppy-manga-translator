@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use thiserror::Error;
 
-pub const CLEAN_ALGO_VERSION: &str = "rust_lama_v5";
+pub const CLEAN_ALGO_VERSION: &str = "rust_lama_v6";
 
 #[derive(Debug, Error)]
 pub enum CleanerError {
@@ -1276,6 +1276,151 @@ fn build_tract_b_crop_mask(
     (out, None)
 }
 
+/// Detect dark lettering with a printed white border. A segmentation polygon
+/// can be the outline of the lettering itself. In that case filling its inside
+/// with white leaves the Japanese silhouette on the artwork.
+fn outlined_text_mask(
+    rgb: &[u8],
+    w: usize,
+    h: usize,
+    rect: [i32; 4],
+    b: &TextBlock,
+) -> Option<Vec<u8>> {
+    if (!b.is_free_text && b.bubble_polygon.is_none())
+        || b.clean_bbox_modified
+        || b.mask_dilate.is_some()
+        || w < 16
+        || h < 16
+        || w * h > 1_000_000
+    {
+        return None;
+    }
+    let [x, y, r, d] = b.text_bbox.unwrap_or(b.bbox);
+    let x0 = (x - rect[0]).clamp(0, w as i32) as usize;
+    let x1 = (r - rect[0]).clamp(0, w as i32) as usize;
+    let y0 = (y - rect[1]).clamp(0, h as i32) as usize;
+    let y1 = (d - rect[1]).clamp(0, h as i32) as usize;
+    if x1 <= x0 + 8 || y1 <= y0 + 12 {
+        return None;
+    }
+    let gray: Vec<_> = rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|c| rgb_lum(c[0], c[1], c[2]))
+        .collect();
+    let area = (x1 - x0) * (y1 - y0);
+    let mut gray_bg = 0;
+    let mut bright = 0;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let v = gray[y * w + x];
+            gray_bg += usize::from((115..218).contains(&v));
+            bright += usize::from(v > 232);
+        }
+    }
+    // White cavities stay on their geometry-protected path.
+    if bright * 12 < area || (!b.is_free_text && (gray_bg * 6 < area || bright * 10 > area * 7)) {
+        return None;
+    }
+    let dark: Vec<_> = gray
+        .iter()
+        .map(|&v| if v < 125 { 255 } else { 0 })
+        .collect();
+    let cc = connected_components(&dark, w, h);
+    let scale = ((x1 - x0).min(y1 - y0) / 10).clamp(7, 11);
+    let mut allowed = vec![false; cc.stats.len() + 1];
+    for c in &cc.stats {
+        if c.left + 2 >= x0
+            && c.top + 2 >= y0
+            && c.left + c.width <= x1 + 2
+            && c.top + c.height <= y1 + 2
+            && c.area >= 3
+            && c.area * 10 < area
+            && c.width.max(c.height) <= scale * 9
+        {
+            allowed[c.label as usize] = true;
+        }
+    }
+    let strokes: Vec<u8> = cc
+        .labels
+        .iter()
+        .map(|&l| if allowed[l as usize] { 255 } else { 0 })
+        .collect();
+    if strokes.iter().filter(|&&v| v > 0).count() < 32 {
+        return None;
+    }
+    let near = dilate_ellipse(&strokes, w, h, 3);
+    let mut white = 0;
+    let mut ring = 0;
+    for i in 0..w * h {
+        if near[i] > 0 && strokes[i] == 0 {
+            ring += 1;
+            white += usize::from(gray[i] > 225);
+        }
+    }
+    if white < 40 || white * 10 < ring * 6 {
+        return None;
+    }
+    let zone = dilate_ellipse(&strokes, w, h, scale);
+    let mut mask = strokes;
+    // Only grow through light pixels. Require a darker background just
+    // beyond the outline so an adjoining white face remains untouched.
+    let mut halo = 0;
+    for i in 0..w * h {
+        if zone[i] == 0 || mask[i] > 0 || gray[i] < 190 {
+            continue;
+        }
+        let (x, y) = (i % w, i / w);
+        let edge = [
+            i.saturating_sub(scale.min(x)),
+            i + scale.min(w - x - 1),
+            i - w * scale.min(y),
+            i + w * scale.min(h - y - 1),
+        ];
+        if edge.iter().any(|&j| gray[j] < 210 && zone[j] == 0) || near[i] > 0 {
+            mask[i] = 255;
+            if near[i] == 0 {
+                halo += 1;
+            }
+        }
+    }
+    if halo < area / 100 || halo < 20 {
+        return None;
+    }
+    // Complete isolated white islands only when they surround detected
+    // strokes. Never flood out into the white page or the face behind them.
+    let white_plane: Vec<_> = gray
+        .iter()
+        .map(|&v| if v >= 215 { 255 } else { 0 })
+        .collect();
+    let whites = connected_components(&white_plane, w, h);
+    let mut hits = vec![0usize; whites.stats.len() + 1];
+    for (i, &label) in whites.labels.iter().enumerate() {
+        if label > 0 && mask[i] > 0 {
+            hits[label as usize] += 1;
+        }
+    }
+    let mut fill = vec![false; hits.len()];
+    for c in &whites.stats {
+        if c.left > 1
+            && c.top > 1
+            && c.left + c.width < w - 1
+            && c.top + c.height < h - 1
+            && c.area < area / 2
+            && hits[c.label as usize] * 3 >= c.area
+        {
+            fill[c.label as usize] = true;
+        }
+    }
+    for (i, &label) in whites.labels.iter().enumerate() {
+        if fill[label as usize] {
+            mask[i] = 255;
+        }
+    }
+    Some(dilate_ellipse(&mask, w, h, 2))
+}
+
 fn fill_masked_with_rgb(rgb: &mut [u8], mask: &[u8], color: [u8; 3]) {
     for (i, &m) in mask.iter().enumerate() {
         if m > 0 {
@@ -1590,7 +1735,9 @@ impl RustCleanerEngine {
             let crop_rgb = copy_crop_rgb(img, rect);
             let nn_crop = nn_slice.map(|nm| copy_crop_u8(nm, wu, rect));
 
-            let crop_mask = if let Some(ref poly) = cpoly {
+            let crop_mask = if let Some(mask) = outlined_text_mask(&crop_rgb, cw, ch, rect, blk) {
+                mask
+            } else if let Some(ref poly) = cpoly {
                 let (m, _) = build_tract_a_crop_mask(
                     &crop_rgb,
                     cw,
@@ -1778,7 +1925,11 @@ impl RustCleanerEngine {
             let orig_crop_rgb = copy_crop_rgb(img, rect);
             let nn_crop = nn_slice.map(|nm| copy_crop_u8(nm, wu, rect));
             let mut tract_b_safe_cav: Option<Vec<u8>> = None;
-            let mut crop_mask = if let Some(ref poly) = cpoly {
+            let outlined = outlined_text_mask(&orig_crop_rgb, cw, ch, rect, blk);
+            let cpoly = cpoly.filter(|_| outlined.is_none());
+            let mut crop_mask = if let Some(mask) = outlined {
+                mask
+            } else if let Some(ref poly) = cpoly {
                 let (m, _) = build_tract_a_crop_mask(
                     &orig_crop_rgb,
                     cw,
@@ -2140,4 +2291,36 @@ impl RustCleanerEngine {
             },
         }
     }
+}
+
+#[test]
+fn outline_on_gray_is_removed_without_touching_neighbor_or_white_balloon() {
+    let (w, h) = (92, 140);
+    let mut pixels = vec![170; w * h * 3];
+    for y in (25..115).step_by(20) {
+        for row in y - 5..y + 13 {
+            for x in 35..53 {
+                let i = 3 * (row * w + x);
+                pixels[i..i + 3].fill(if (40..48).contains(&x) && (y..y + 8).contains(&row) {
+                    0
+                } else {
+                    255
+                });
+            }
+        }
+    }
+    let b = TextBlock {
+        bbox: [15, 15, 77, 125],
+        bubble_polygon: Some(vec![[15, 15], [77, 15], [77, 125], [15, 125]]),
+        ..Default::default()
+    };
+    let mask = outlined_text_mask(&pixels, w, h, [0, 0, 92, 140], &b).unwrap();
+    assert_eq!(mask[25 * w + 35], 255);
+    assert_eq!(mask[25 * w + 10], 0);
+    for p in &mut pixels {
+        if *p == 170 {
+            *p = 255;
+        }
+    }
+    assert!(outlined_text_mask(&pixels, w, h, [0, 0, 92, 140], &b).is_none());
 }

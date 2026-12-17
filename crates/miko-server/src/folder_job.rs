@@ -87,13 +87,41 @@ fn turn_scope(
     hex::encode(Sha256::digest(identity.to_string().as_bytes()))
 }
 
-pub(crate) fn local_review_enabled(cfg: &miko_core::AppConfig, model: &str, lang: &str) -> bool {
+fn review_requested(cfg: &miko_core::AppConfig, lang: &str) -> bool {
     matches!(
         cfg.pipeline_mode.as_str(),
         "ultra" | "accuracy" | "hq" | "max" | "high"
     ) && matches!(cfg.ultra_proofread_mode.as_str(), "full" | "selective")
-        && matches!(strip_model_prefix(model).0, Some("llamacpp" | "ollama"))
         && matches!(lang, "en" | "ru")
+}
+
+pub(crate) fn local_review_enabled(cfg: &miko_core::AppConfig, model: &str, lang: &str) -> bool {
+    review_requested(cfg, lang)
+        && matches!(strip_model_prefix(model).0, Some("llamacpp" | "ollama"))
+}
+
+pub(crate) fn uncertain_subject(src: &str, draft: &str) -> bool {
+    let second = draft.split(|c: char| !c.is_alphabetic()).any(|w| {
+        matches!(
+            w.to_lowercase().as_str(),
+            "you" | "your" | "ты" | "вы" | "тебя" | "вам"
+        )
+    });
+    second
+        && [
+            "邪魔",
+            "よろしく",
+            "っていうか",
+            "というか",
+            "頼む",
+            "預か",
+            "任せ",
+        ]
+        .iter()
+        .any(|t| src.contains(t))
+        && !["君", "お前", "あなた", "あんた"]
+            .iter()
+            .any(|t| src.contains(t))
 }
 
 pub(crate) fn review_candidate(block: &TextBlock, full: bool) -> bool {
@@ -103,6 +131,10 @@ pub(crate) fn review_candidate(block: &TextBlock, full: bool) -> bool {
         && !draft.is_empty()
         && !src.is_empty()
         && (full
+            || block.furigana.is_some()
+            || block.recovered_text
+            || uncertain_subject(src, draft)
+            || block.confidence < 0.60
             || src.chars().count() <= 8
             || src.chars().count() >= 30
             || draft.chars().count() > 64
@@ -136,6 +168,9 @@ pub(crate) fn page_thumbnail(rgb: &image::RgbImage) -> Option<String> {
 #[derive(Default)]
 struct ReviewState {
     pending: std::collections::BTreeSet<usize>,
+    checked: usize,
+    corrected: usize,
+    errors: usize,
     visual: std::collections::HashSet<usize>,
 }
 
@@ -257,7 +292,12 @@ async fn review_batch(
                 tokio::select! {
                     _ = &mut abort => { skipped = true; break 'pages; }
                     result = ctrl.await_or_cancel(review) => match result {
-                        Some(Ok(count)) => { reviewed += 1; changed += count; progress.pending.retain(|i|*i<first||*i>=end); }
+                        Some(Ok(count)) => {
+                            progress.checked += editable.iter().filter(|&&v| v).count();
+                            reviewed += 1;
+                            changed += count;
+                            progress.pending.retain(|i| *i < first || *i >= end);
+                        }
                         Some(Err(_)) => { failed += 1; }
                         None => break 'pages,
                     }
@@ -273,6 +313,8 @@ async fn review_batch(
                 .drain(..req.context_lines.len().saturating_sub(12));
         }
     }
+    progress.corrected = changed;
+    progress.errors = failed;
     if !ctrl.is_cancelled() {
         progress.pending.clear();
     }
@@ -314,7 +356,7 @@ pub(crate) fn unix_ts_now() -> i64 {
 
 fn compute_ocr_opts_sig(opts: &OcrOptions, lang: &str) -> String {
     let raw = format!(
-        "strips-v1|lang={lang}|free={}|mode={}|min={}|sfx={}|sighs={}|rtl={}",
+        "strips-ruby-v2|lang={lang}|free={}|mode={}|min={}|sfx={}|sighs={}|rtl={}",
         opts.detect_free_text,
         opts.text_filter_mode.trim().to_ascii_lowercase(),
         opts.min_text_length,
@@ -434,6 +476,9 @@ async fn process_batches(
     overrides: Option<TranslateFolderPayload>,
 ) -> Result<BatchFolderReport, String> {
     let t_batch = Instant::now();
+    state.begin_memory_report();
+    let (mut checked, mut corrected, mut review_errors) = (0, 0, 0);
+    let mut hybrid_reviewer: Option<(String, Option<String>)> = None;
     std::fs::create_dir_all(&opts.output_dir).map_err(|e| e.to_string())?;
     let _ = state.allowed_roots.register_root(&opts.source_dir);
     let _ = state.allowed_roots.register_root(&opts.output_dir);
@@ -1446,6 +1491,7 @@ async fn process_batches(
         // A prefetch result belongs only to its own page and bubble, even when
         // another speaker says the same thing later in the chapter.
         let mut prefetch_hits = 0;
+        let mut prefetched_indices = Vec::new();
         for (p, &(start, len)) in prepared_pages.iter().zip(&page_slices) {
             for (i, b) in combined_blocks[start..start + len].iter_mut().enumerate() {
                 if b.is_deleted || !b.translated_text.trim().is_empty() {
@@ -1459,6 +1505,7 @@ async fn process_batches(
                             b.romaji_text = kana_to_romaji(&src);
                         }
                         prefetch_hits += 1;
+                        prefetched_indices.push(start + i);
                     }
                 }
             }
@@ -1497,8 +1544,31 @@ async fn process_batches(
         }
         rolling_context.drain(..rolling_context.len().saturating_sub(16));
         let mut progress = ReviewState::default();
-        let review_enabled = opts.mock_text.is_none()
-            && local_review_enabled(&cur_cfg, &active_model, &opts.target_lang);
+        let mut reviewer = None;
+        if opts.mock_text.is_none()
+            && local_review_enabled(&cur_cfg, &active_model, &opts.target_lang)
+        {
+            reviewer = Some(active_model.clone());
+        } else if opts.mock_text.is_none()
+            && !cloud_only
+            && review_requested(&cur_cfg, &opts.target_lang)
+        {
+            let pref = &cur_cfg.local_fallback_model_multilang;
+            if hybrid_reviewer.as_ref().is_none_or(|(key, _)| key != pref) {
+                let found = state.translator.review_target(pref).await;
+                if found.is_none() {
+                    push_folder_state(&state, |j| {
+                        j.logs.push(
+                            "[Вычитка] Локальная модель недоступна. Сохраняю исходный перевод."
+                                .into(),
+                        )
+                    });
+                }
+                hybrid_reviewer = Some((pref.clone(), found));
+            }
+            reviewer = hybrid_reviewer.as_ref().and_then(|(_, m)| m.clone());
+        }
+        let review_enabled = reviewer.is_some();
         if review_enabled && !opts.force_retranslate {
             for (p, &(start, len)) in prepared_pages.iter().zip(&page_slices) {
                 if !p.from_saved_manifest {
@@ -2048,20 +2118,23 @@ async fn process_batches(
             }
 
             let fallback_local_review = !review_enabled
+                && !cloud_only
                 && opts.mock_text.is_none()
                 && local_review_enabled(&cur_cfg, &active_model, &opts.target_lang);
             if review_enabled || fallback_local_review {
-                if fallback_local_review {
-                    template.model = active_model.clone();
-                }
-                progress
-                    .pending
-                    .extend(to_translate_indices.iter().copied().filter(|&i| {
-                        review_candidate(
-                            &combined_blocks[i],
-                            cur_cfg.ultra_proofread_mode == "full",
-                        )
-                    }));
+                template.model = reviewer.unwrap_or_else(|| active_model.clone());
+                progress.pending.extend(
+                    to_translate_indices
+                        .iter()
+                        .chain(&prefetched_indices)
+                        .copied()
+                        .filter(|&i| {
+                            review_candidate(
+                                &combined_blocks[i],
+                                cur_cfg.ultra_proofread_mode == "full",
+                            )
+                        }),
+                );
                 if !progress.pending.is_empty() && !state.folder_stop_flag.load(AtomicOrd::SeqCst) {
                     let start_review = Instant::now();
                     review_batch(
@@ -2077,6 +2150,9 @@ async fn process_batches(
                     )
                     .await;
                     let review_ms = start_review.elapsed().as_millis();
+                    checked += progress.checked;
+                    corrected += progress.corrected;
+                    review_errors += progress.errors;
                     timings.review_ms += review_ms;
                     batch_llm_ms += review_ms;
                 }
@@ -2589,6 +2665,10 @@ async fn process_batches(
     }
     let total_ms = t_batch.elapsed().as_millis();
     let total_el = t_batch.elapsed().as_secs();
+    let memory = state.finish_memory_report();
+    let report = json!({"memory":memory,"checked":checked,"corrected":corrected,"review_errors":review_errors,
+        "review_ms":timings.review_ms,"elapsed_ms":total_ms,"status":final_status,"timestamp":unix_ts_now()});
+    let report_saved = store::metadata(&opts.output_dir, &json!({"quality_run":report})).is_ok();
     let mut final_logs_snapshot: Vec<String> = Vec::new();
     push_folder_state(&state, |j| {
         j.status = final_status.clone();
@@ -2600,6 +2680,13 @@ async fn process_batches(
         j.phase = final_status.clone();
         j.message=format!("{} · готово {ready}/{total}, ошибок {failed_pages}, без перевода {missing_blocks} реплик. Время {total_el} с",
             match final_status.as_str(){"completed"=>"Глава завершена","partial"=>"Есть пропуски","stopped"=>"Остановлено",_=>"Ошибка перевода"});
+        j.message.push_str(&format!(
+            " · вычитано {checked}, правок {corrected}, ошибок вычитки {review_errors}"
+        ));
+        if !report_saved {
+            j.logs.push("Не удалось сохранить сводку запуска".into());
+        }
+        j.logs.push(format!("[Память] {memory}"));
         let msg_clone = j.message.clone();
         j.logs.push(msg_clone.clone());
         final_logs_snapshot = j.logs.clone();

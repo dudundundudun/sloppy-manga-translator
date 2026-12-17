@@ -5675,7 +5675,7 @@
     <div class="settings-modal" id="qa-inspector-modal-box" style="max-width:740px; width:94vw; max-height:84vh; display:flex; flex-direction:column;" role="dialog" aria-modal="true" aria-labelledby="qa-inspector-modal-title">
       <div class="modal-header">
         <div class="modal-header-title">
-          <span id="qa-inspector-modal-title">🔍 QA-инспектор главы (шрифты, 18+ канон и имена)</span>
+          <span id="qa-inspector-modal-title">🔍 Проверка главы</span>
         </div>
         <div style="display:flex; align-items:center; gap:6px;">
           <label style="font-size:11.5px; color:var(--text-muted); display:inline-flex; align-items:center; gap:4px;">
@@ -5699,6 +5699,11 @@
         </div>
       </div>
 
+      <div id="qa-run-line" style="padding:0 16px 6px; font-size:12px; color:var(--text-secondary)"></div>
+      <details id="qa-names" style="margin:0 16px 6px">
+        <summary style="cursor:pointer; color:var(--mint);font-size:13px">Персонажи и чтения</summary>
+        <div id="qa-name-list" style="max-height:24vh;overflow:auto;font-size:12px"></div>
+      </details>
       <div id="qa-issues-container" style="padding:12px 16px; overflow-y:auto; display:flex; flex-direction:column; gap:7px; flex:1;">
         <div style="color:var(--text-muted); text-align:center; padding:24px;">Нажмите «QA», чтобы просканировать переведённые страницы.</div>
       </div>
@@ -6024,9 +6029,10 @@
                         <label for="sel-ultra-proofread-mode">Вычитка в режиме «Максимум»:</label>
                         <select id="sel-ultra-proofread-mode" onchange="setSettingsDirty(true)">
                           <option value="off">Выключена</option>
-                          <option value="selective" selected>Короткие, длинные и спорные реплики</option>
+                          <option value="selective" selected>Выборочно · имена, контекст, длина и сомнительный OCR</option>
                           <option value="full">Все новые реплики</option>
                         </select>
+                        <small>Вычитка выполняется локально. Для облачных черновиков используется резервная модель, если разрешена локальная обработка.</small>
                       </div>
                     </div>
                   </div>
@@ -11153,7 +11159,15 @@ Style & Localization Guidelines:
         unknown:"Автоконтроль памяти недоступен. Очередь работает в обычном режиме"};
       const fit = data.active_reserve_mib ? "Цель загруженной модели — " + data.active_reserve_mib + " МиБ" :
         data.model ? "Движок запущен без автоподбора резерва" : "Сохранено " + data.reserve_mib + " МиБ";
-      byId("gpu-policy").textContent = [fit, data.action || policy[data.pressure],data.operation].filter(Boolean).join(" · ");
+      const l = data.loads;
+      const launch = l?.starts ? [
+        "Запусков за сеанс " + l.starts + " · коррекций " + l.adjustments,
+        l.last_ms ? "Загрузка " + (l.last_ms / 1000).toFixed(1) + " с" : "",
+        l.cpu_moe ? "Слоёв MoE в ОЗУ " + l.cpu_moe : "",
+        l.fit_rejected ? "Движок отклонил автоподбор" : "",
+        l.free_after_mib == null ? "" : "После загрузки свободно " + l.free_after_mib + " из целевых " + l.target_mib + " МиБ" + (l.free_after_mib < l.target_mib ? " (ниже цели)" : "")
+      ].filter(Boolean).join(" · ") : "";
+      byId("gpu-policy").textContent = [fit, launch, data.action || policy[data.pressure],data.operation].filter(Boolean).join(" · ");
       byId("gpu-log").textContent = data.logging ? "Журнал gpu.jsonl обновляется каждые 2 с. До 50 МиБ с архивом." : "Не удалось записать журнал GPU.";
     }
     async function refreshResources() {
@@ -18910,6 +18924,65 @@ Style & Localization Guidelines:
     }
 
     let qaSeq = 0;
+    function qualitySummary(data) {
+      const info = ["Вне облачков " + (data.outside || 0), "Найдено повторно " + (data.recovered || 0), "Страниц без текста " + (data.blank_pages || 0)];
+      const run = data.quality_run;
+      if (run) {
+        info.push("Последний запуск", "вычитано " + run.checked + " · исправлено " + run.corrected + " · ошибок вычитки " + run.review_errors);
+        const m = run.memory;
+        if (m) {
+          info.push("запусков модели " + m.starts + " · коррекций " + m.adjustments);
+          if (m.min_vram_mib != null) info.push("минимум свободной VRAM " + m.min_vram_mib + " МиБ · ниже цели " + m.below_target + " из " + m.samples + " замеров · критических " + m.critical_samples);
+          if (m.min_ram_mib != null) info.push("минимум свободной ОЗУ " + m.min_ram_mib + " МиБ");
+        }
+      }
+      return info.join(" · ");
+    }
+
+    function renderChapterNames(items, folder, lang) {
+      const get = id => document.getElementById(id);
+      const root = get("qa-name-list"), details = get("qa-names");
+      root.replaceChildren();
+      details.hidden = !items.length;
+      details.querySelector("summary").textContent = "Персонажи и чтения (" + items.length + ")";
+      for (const item of items) {
+        const row = document.createElement("div");
+        row.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;align-items:center;padding:6px 0;border-bottom:1px solid var(--border)";
+        const label = document.createElement("strong");
+        label.textContent = [item.src, ...(item.readings || []), item.dst || "Проверить чтение"].join(" · ");
+        row.appendChild(label);
+        const action = (caption, title, fn) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "pill-btn";
+          btn.textContent = caption;
+          btn.title = title;
+          btn.onclick = () => { if (currentFolder === folder && targetLang === lang) fn(); };
+          row.appendChild(btn);
+        };
+        action("В словарь", "Проверить имя и выбрать, где его закрепить", () => {
+          closeChapterQaModal();
+          openChapterToolsModal("glossary");
+          get("sel-gloss-scope").value = "folder";
+          get("inp-gloss-src").value = item.src;
+          get("inp-gloss-note").value = item.note || "";
+          get("inp-gloss-dst").value = item.dst || "";
+          get("inp-gloss-dst").focus();
+        });
+        if (item.dst) action("Заменить…", "Сначала проверьте совпадения в переводе", () => {
+          closeChapterQaModal();
+          openChapterToolsModal("glossary");
+          get("inp-find-text").value = item.dst;
+          get("inp-replace-text").value = "";
+          get("inp-replace-text").focus();
+        });
+        for (const use of item.uses) {
+          action("стр. " + use.page_index + " №" + use.block_id, use.text, () => openQaBlock({...use, folder, lang}));
+        }
+        root.appendChild(row);
+      }
+    }
+
     async function openChapterQaInspector(silentBadgeOnly = false) {
       if (!currentFolder) {
         if (!silentBadgeOnly) sayMiko("Сначала выберите папку с переведённой мангой слева 📁");
@@ -18923,6 +18996,9 @@ Style & Localization Guidelines:
       if (!silentBadgeOnly && modal) {
         const wasClosed = !modal.classList.contains("open");
         if (wasClosed) rememberModalOpener("qa-inspector-modal");
+        document.getElementById("qa-run-line").textContent = "";
+        document.getElementById("qa-names").hidden = true;
+        if (listEl) listEl.replaceChildren();
         modal.classList.add("open");
         if (sumEl) sumEl.textContent = "⏳ Проверяю размеры шрифтов и укладку по всей главе...";
         if (wasClosed) focusDialogOnOpen("qa-inspector-modal-box", "#qa-threshold-sel");
@@ -18938,7 +19014,7 @@ Style & Localization Guidelines:
             tiny_threshold_px: thr
           })
         });
-        if (!res.ok) return;
+        if (!res.ok) throw new Error("QA " + res.status);
         const data = await res.json();
         if (folder !== currentFolder || lang !== targetLang || seq !== qaSeq) return;
         lastQaIssues = (data.issues || []).map(issue => ({ ...issue, folder, lang }));
@@ -18954,13 +19030,15 @@ Style & Localization Guidelines:
           }
         }
         if (silentBadgeOnly) return;
+        document.getElementById("qa-run-line").textContent = qualitySummary(data);
+        renderChapterNames(data.characters || [], folder, lang);
 
         if (sumEl) {
-          sumEl.innerHTML = `Страниц: <b>${data.translated_pages}/${data.total_pages}</b> · Блоков: <b>${data.total_blocks}</b> · Средний кегль: <b style="color:var(--mint);">${data.median_font_size || "—"} px</b> · Замечаний: <b style="color:${lastQaIssues.length ? "#fbbf24" : "var(--mint)"};">${lastQaIssues.length}</b>`;
+          sumEl.innerHTML = `Страниц: <b>${data.translated_pages}/${data.total_pages}</b> · Блоков: <b>${data.total_blocks}</b> · Медиана кегля <b style="color:var(--mint);">${data.median_font_size || "—"} px</b> · Замечаний: <b style="color:${lastQaIssues.length ? "#fbbf24" : "var(--mint)"};">${lastQaIssues.length}</b>`;
         }
         if (!listEl) return;
         if (lastQaIssues.length === 0) {
-          listEl.innerHTML = `<div style="text-align:center; padding:28px; color:var(--mint); font-weight:700;">✅ Отлично! Во всей главе нет ошибок 18+ канона, имён или слишком мелкого шрифта (&gt; ${thr} px).</div>`;
+          listEl.innerHTML = `<div style="text-align:center; padding:28px; color:var(--mint); font-weight:700;">Автопроверка не нашла замечаний в сохранённых блоках. Пропуски OCR можно проверить по оригиналу.</div>`;
           return;
         }
 
@@ -18969,9 +19047,22 @@ Style & Localization Guidelines:
           const card = document.createElement("div");
           card.className = "qa-issue-card";
           card.onclick = () => jumpToQaIssue(idx);
-          const isTextQa = ["canon_slang", "name_drift", "grammar_anchor", "style_ban"].includes(iss.kind);
+          if (["duplicate","ocr_noise","reading_conflict"].includes(iss.kind)) {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "pill-btn";
+            button.style.cssText = "white-space:normal;text-align:left";
+            button.textContent = "Стр. " + iss.page_index + " №" + iss.block_id + " · " + iss.reason + "  «" + (iss.original_text || "") + "»  → Открыть";
+            card.appendChild(button);
+            listEl.appendChild(card);
+            return;
+          }
+          const isTextQa = ["canon_slang","name_drift","grammar_anchor","style_ban","subject","script","missing_translation"].includes(iss.kind);
           if (isTextQa) {
             const kindMeta = {
+              subject: {label:"Кто о ком говорит",bg:"#443425",fg:"#fed7aa",bd:"#986747"},
+              script: {label:"Язык",bg:"#443425",fg:"#fed7aa",bd:"#986747"},
+              missing_translation: {label:"Нет перевода",bg:"#443425",fg:"#fed7aa",bd:"#986747"},
               canon_slang: { label: "🔞 18+ Канон", bg: "rgba(244,114,182,0.18)", fg: "#fbcfe8", bd: "rgba(244,114,182,0.45)" },
               name_drift: { label: "👤 Имя", bg: "rgba(56,189,248,0.18)", fg: "#bae6fd", bd: "rgba(56,189,248,0.45)" },
               grammar_anchor: { label: "⚠️ Грамматика", bg: "rgba(251,146,60,0.2)", fg: "#fed7aa", bd: "rgba(251,146,60,0.48)" },
@@ -19019,12 +19110,16 @@ Style & Localization Guidelines:
           listEl.appendChild(card);
         });
       } catch (err) {
+        if (seq === qaSeq && !silentBadgeOnly && sumEl) sumEl.textContent = "Не удалось загрузить проверку главы.";
         console.warn("QA check failed:", err);
       }
     }
 
     async function jumpToQaIssue(idx) {
-      const iss = lastQaIssues[idx];
+      return openQaBlock(lastQaIssues[idx]);
+    }
+
+    async function openQaBlock(iss) {
       if (!iss) return;
       if (iss.folder !== currentFolder || iss.lang !== targetLang) return;
       closeChapterQaModal();

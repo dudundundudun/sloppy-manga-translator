@@ -93,19 +93,53 @@ impl ChapterAnalysis {
             }
         }
 
+        // A printed reading takes precedence over an inferred dictionary reading.
+        // Conflicting readings remain visible for manual review instead of voting.
+        let mut readings = std::collections::BTreeMap::<&str, HashSet<&str>>::new();
+        for b in blocks.iter().filter(|b| !b.is_deleted) {
+            if let Some([src, kana]) = &b.furigana {
+                if b.original_text.starts_with(src) && !src.is_empty() {
+                    readings.entry(src).or_default().insert(kana);
+                }
+            }
+        }
+        let mut ambiguous = HashSet::new();
+        for (src, variants) in readings {
+            if variants.len() != 1 {
+                ambiguous.insert(src);
+                name_lock.retain(|g| g.src != src);
+                continue;
+            }
+            let kana = variants.into_iter().next().unwrap();
+            let mut dst = crate::kana_to_romaji(kana);
+            if !(2..=24).contains(&dst.len()) || !dst.bytes().all(|c| c.is_ascii_alphabetic()) {
+                continue;
+            }
+            dst[..1].make_ascii_uppercase();
+            name_lock.retain(|g| g.src != src);
+            name_lock.push(GlossaryEntry {
+                src: src.into(),
+                note: format!("auto-lock:furigana={kana};romaji={dst}"),
+                dst,
+            });
+        }
+
         if jmnedict_enabled && !lines.is_empty() {
             let jm_locks = builtin_jmnedict_db().extract_name_locks(&lines, &name_lock);
             if !jm_locks.is_empty() {
                 let mut existing_srcs: HashSet<String> =
                     name_lock.iter().map(|g| g.src.clone()).collect();
                 for entry in jm_locks {
-                    if existing_srcs.insert(entry.src.clone()) {
+                    if !ambiguous.contains(entry.src.as_str())
+                        && existing_srcs.insert(entry.src.clone())
+                    {
                         name_lock.push(entry);
                     }
                 }
             }
         }
 
+        name_lock.sort_by_key(|g| std::cmp::Reverse(g.src.len()));
         let hits = match_canon(canon, &lines);
         let canon_hit_ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
 
@@ -270,5 +304,45 @@ mod tests {
         assert!(brief.contains("ハナ=Hana (14)"));
         assert!(brief.contains("Locked names:"));
         assert!(brief.chars().count() <= 600);
+    }
+}
+
+#[cfg(test)]
+mod ruby_tests {
+    use super::*;
+    #[test]
+    fn printed_reading_precedes_shorter_variant() {
+        let block = |name: &str, kana: &str| TextBlock {
+            original_text: format!("{name}!?"),
+            furigana: Some([name.into(), kana.into()]),
+            ..Default::default()
+        };
+        let mut page = vec![
+            block("懐宝", "なほ"),
+            block("愛懐宝", "おなほ"),
+            block("愛凛愛", "ありあ"),
+        ];
+        let analyze = |p: &[TextBlock]| {
+            ChapterAnalysis::build_with_options(
+                p,
+                None,
+                crate::builtin_canon_en(),
+                crate::builtin_fandom_db(),
+                false,
+            )
+            .name_lock
+        };
+        let locks = analyze(&page);
+        for (src, dst) in [("懐宝", "Naho"), ("愛懐宝", "Onaho"), ("愛凛愛", "Aria")] {
+            let terms = crate::filter_matching_glossary(&locks, &[src.into()]);
+            assert_eq!(terms.len(), 1);
+            assert_eq!(terms[0].dst, dst);
+        }
+        assert_eq!(
+            crate::filter_matching_glossary(&locks, &["懐宝、愛懐宝".into()]).len(),
+            2
+        );
+        page.push(block("懐宝", "かいほ"));
+        assert!(!analyze(&page).iter().any(|g| g.src == "懐宝"));
     }
 }

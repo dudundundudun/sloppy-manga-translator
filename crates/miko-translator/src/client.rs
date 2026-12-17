@@ -1261,6 +1261,26 @@ impl RustTranslator {
         }
     }
 
+    pub async fn review_target(&self, fallback: &str) -> Option<String> {
+        let (prefix, name) = strip_model_prefix(fallback);
+        if prefix == Some("llamacpp") {
+            return (self.llamacpp.is_installed() && self.llamacpp.resolve_gguf_path(name).is_ok())
+                .then(|| fallback.to_string());
+        }
+        if prefix == Some("ollama") {
+            return self
+                .ensure_ollama_models()
+                .await
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(name))
+                .then(|| fallback.to_string());
+        }
+        self.resolve_local_target(false, false, "", fallback)
+            .await
+            .0
+            .map(|target| target.model_id())
+    }
+
     async fn resolve_local_target(
         &self,
         is_explicit_ollama: bool,

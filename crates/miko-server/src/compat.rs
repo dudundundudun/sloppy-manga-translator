@@ -713,6 +713,21 @@ fn has_glued_dots(text: &str) -> bool {
     false
 }
 
+fn possible_name(s: &str) -> Option<&str> {
+    let src = s.trim_end_matches(['…', '、', '。', '!', '?', '！', '？']);
+    ((2..=4).contains(&src.chars().count())
+        && src.len() < s.len()
+        && src.chars().all(|c| matches!(c, '一'..='龯')))
+    .then_some(src)
+}
+
+fn likely_ocr_noise(src: &str) -> bool {
+    let trimmed = src.trim_matches(|c: char| !c.is_alphanumeric());
+    trimmed.len() == 1
+        && trimmed.as_bytes()[0].is_ascii_lowercase()
+        && !matches!(trimmed, "a" | "i")
+}
+
 pub async fn chapter_qa_check(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<ChapterQaPayload>,
@@ -744,28 +759,13 @@ pub async fn chapter_qa_check(
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let is_en_canon = t_lang.trim().eq_ignore_ascii_case("en") && cfg.adult_canon_en;
-    let qa_glossary = if is_en_canon {
-        let global_g = state
-            .db
-            .load_glossary("global")
-            .unwrap_or_else(|_| cfg.glossary.clone());
-        let folder_g = state
-            .db
-            .load_glossary(&format!(
-                "folder:{}",
-                src_dir.to_string_lossy().trim().to_ascii_lowercase()
-            ))
-            .unwrap_or_default();
-        let user_g = miko_translator::merge_glossaries(&global_g, &folder_g);
-        let auto_lock: Vec<miko_core::GlossaryEntry> = manifest
-            .get("name_lock")
-            .cloned()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-        miko_translator::merge_glossaries(&auto_lock, &user_g)
-    } else {
-        Vec::new()
-    };
+    let locks: Vec<miko_core::GlossaryEntry> =
+        serde_json::from_value(manifest["name_lock"].clone()).unwrap_or_default();
+    let qa_glossary = crate::translation::glossary(&state, &cfg, Some(&src_dir), &locks);
+    let mut names = std::collections::BTreeMap::<String, Value>::new();
+    let mut recovered = 0;
+    let mut outside = 0;
+    let mut blank = 0;
     let canon_db_opt = if is_en_canon {
         let ov = state.db.load_canon_overrides("en").unwrap_or_default();
         Some(miko_translator::merge_overrides(
@@ -816,11 +816,96 @@ pub async fn chapter_qa_check(
             page_fs_list[page_fs_list.len() / 2]
         };
 
-        for b in &blocks {
+        if !blocks
+            .iter()
+            .any(|b| !b.is_deleted && !b.original_text.trim().is_empty())
+        {
+            blank += 1;
+        }
+        for (index, b) in blocks.iter().enumerate() {
             if b.is_deleted {
                 continue;
             }
             let tr = b.translated_text.trim();
+            let src = b.original_text.trim();
+            recovered += usize::from(b.recovered_text);
+            outside += usize::from(b.is_free_text);
+            let mut flag = |kind: &str, reason: &str| {
+                issues.push(json!({
+                "page":fname,"page_index":idx+1,"source_path":img_path,"dest_path":out_dir.join(&fname),
+                "block_id":b.id,"kind":kind,"reason":reason,"original_text":src,"text":tr
+            }))
+            };
+            if let Some(other) = blocks[..index]
+                .iter()
+                .find(|prev| miko_ocr::pipeline::nested_duplicate(prev, b))
+            {
+                flag(
+                    "duplicate",
+                    &format!(
+                        "Этот текст уже есть в рамке №{}. Проверьте наложение перед удалением.",
+                        other.id
+                    ),
+                );
+            }
+            if likely_ocr_noise(src) {
+                flag(
+                    "ocr_noise",
+                    "Одиночная латинская буква. Проверьте, есть ли здесь реплика.",
+                );
+            }
+            if folder_job::uncertain_subject(src, tr) {
+                flag("subject","К кому относится фраза? Проверьте, не перепутаны ли собеседник и тот, о ком говорят.");
+            }
+            if !tr.is_empty() && miko_translator::has_foreign_script_leak(tr, &t_lang) {
+                flag("script", "В переводе остались символы другого языка.");
+            }
+            let mut found = std::collections::BTreeSet::new();
+            if let Some([name, _]) = &b.furigana {
+                found.insert(name.as_str());
+            }
+            if let Some(candidate) = possible_name(src) {
+                found.insert(candidate);
+            }
+            for g in &locks {
+                if !g.src.is_empty() && src.contains(&g.src) {
+                    found.insert(&g.src);
+                }
+            }
+            for name in found {
+                if name.is_empty() || !src.contains(name) {
+                    continue;
+                }
+                let entry = qa_glossary.iter().find(|g| g.src == name);
+                let dst = entry.map(|g| g.dst.as_str()).unwrap_or("");
+                if entry.is_some()
+                    && miko_translator::filter_matching_glossary(&qa_glossary, &[src.into()])
+                        .iter()
+                        .all(|g| g.src != name)
+                {
+                    continue;
+                }
+                let item = names.entry(name.to_string()).or_insert_with(|| {
+                    json!({
+                        "src":name,"dst":dst,"note":entry.map(|g|&g.note),"readings":[],"uses":[]
+                    })
+                });
+                if let Some([_, kana]) = b.furigana.as_ref().filter(|[k, _]| k == name) {
+                    let list = item["readings"].as_array_mut().unwrap();
+                    if !list.iter().any(|v| v == kana) {
+                        list.push(json!(kana));
+                    }
+                    if list.len() > 1 {
+                        flag(
+                            "reading_conflict",
+                            "В главе встречаются разные чтения этого имени. Проверьте фуригану.",
+                        );
+                    }
+                }
+                if let Some(uses) = item["uses"].as_array_mut() {
+                    uses.push(json!({"page":fname,"page_index":idx+1,"block_id":b.id,"text":tr}));
+                }
+            }
             if tr.is_empty() || miko_translator::is_refusal_response(tr) {
                 if folder_job::needs_translation(b, &t_lang) {
                     let reason = if tr.is_empty() {
@@ -929,6 +1014,9 @@ pub async fn chapter_qa_check(
         "status": "ok",
         "total_pages": images.len(),
         "translated_pages": translated_pages,
+        "quality_run":manifest.get("quality_run"),
+        "characters":names.into_values().collect::<Vec<_>>(),
+        "recovered":recovered,"outside":outside,"blank_pages":blank,
         "total_blocks": all_fs.len(),
         "median_font_size": median_fs,
         "min_rendered_font_size": min_fs,
@@ -1270,4 +1358,22 @@ pub async fn chapter_qa_autofix(
         "fixed_blocks": fixed_blocks,
     }))
     .into_response()
+}
+
+#[test]
+fn chapter_flags_suspicious_single_letters_and_name_calls() {
+    assert!(likely_ocr_noise("j?"));
+    assert!(!likely_ocr_noise("I!"));
+    assert!(!likely_ocr_noise("…"));
+    assert_eq!(possible_name("愛凛愛…?"), Some("愛凛愛"));
+    assert_eq!(possible_name("懐宝!?"), Some("懐宝"));
+    assert_eq!(possible_name("行くよ！"), None);
+    assert!(folder_job::uncertain_subject(
+        "というか邪魔になった後よろしく",
+        "Actually you're in the way"
+    ));
+    assert!(!folder_job::uncertain_subject(
+        "君が邪魔",
+        "You're in the way"
+    ));
 }

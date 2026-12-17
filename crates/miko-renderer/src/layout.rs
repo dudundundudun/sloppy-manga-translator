@@ -613,7 +613,14 @@ pub fn solve_bubble_layout_anchored<F: Fn(&str, f32, f32) -> f32>(
         } else {
             (ref_w as f32 * 0.025).clamp(1.5, 2.8)
         };
-        let wrap_ratio = if require_breathing_room { 0.80 } else { 0.90 };
+        let short = text.split_whitespace().count() <= 2 && text.chars().count() <= 14;
+        let wrap_ratio = if short && allow_condense {
+            0.94
+        } else if require_breathing_room {
+            0.80
+        } else {
+            0.90
+        };
         let target_wrap_w = (ref_w as f32 * wrap_ratio).max(20.0);
         let mut lines = auto_diamond_wrap_lines_opts(text, target_wrap_w, allow_soft_hyphen, |s| {
             measure_scaled(s, fs_f, scale_x)
@@ -812,6 +819,12 @@ pub fn solve_bubble_layout_anchored<F: Fn(&str, f32, f32) -> f32>(
             let (ok_s, lay_s) = try_fs_with_params(fs, 0.94, 1.12, true, allow_soft_hyphen);
             if ok_s {
                 return (true, lay_s);
+            }
+        }
+        if allow_condense && text.split_whitespace().count() <= 2 && text.chars().count() <= 14 {
+            let (ok, lay) = try_fs_with_params(fs, 0.88, 1.10, false, false);
+            if ok {
+                return (true, lay);
             }
         }
         (false, lay1)

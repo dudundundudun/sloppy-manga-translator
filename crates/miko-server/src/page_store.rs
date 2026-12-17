@@ -275,6 +275,7 @@ pub fn metadata(dir: &Path, updated: &Value) -> Result<(), String> {
                 "target_lang",
                 "ocr_prepass",
                 "chapter_analysis",
+                "quality_run",
                 "name_lock",
             ] {
                 if updated.get(k).is_some() {

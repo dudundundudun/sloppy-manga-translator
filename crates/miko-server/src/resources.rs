@@ -52,6 +52,58 @@ fn classify_error(line: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Default, serde::Serialize)]
+pub(crate) struct ChapterMemory {
+    min_vram_mib: Option<u64>,
+    min_ram_mib: Option<u64>,
+    samples: u64,
+    critical_samples: u64,
+    below_target: u64,
+    starts: u64,
+    adjustments: u64,
+}
+
+impl ChapterMemory {
+    fn observe(&mut self, s: &gpu::Sample, target: u32) {
+        if let Some(m) = s.free_mib {
+            self.samples += 1;
+            self.min_vram_mib = Some(m.min(self.min_vram_mib.unwrap_or(m)));
+            self.critical_samples += u64::from(m < 1024);
+            self.below_target += u64::from(m < u64::from(target));
+        }
+        if let Some((total, used)) = s.ram_total_mib.zip(s.ram_used_mib) {
+            let m = total.saturating_sub(used);
+            self.min_ram_mib = Some(m.min(self.min_ram_mib.unwrap_or(m)));
+        }
+    }
+}
+impl AppState {
+    pub(crate) fn begin_memory_report(&self) {
+        let loads = self.translator.llamacpp().load_stats();
+        *self
+            .chapter_memory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = ChapterMemory {
+            starts: loads.starts,
+            adjustments: loads.adjustments,
+            ..Default::default()
+        };
+    }
+
+    pub(crate) fn finish_memory_report(&self) -> Value {
+        let loads = self.translator.llamacpp().load_stats();
+        let mut result = std::mem::take(
+            &mut *self
+                .chapter_memory
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        result.starts = loads.starts.saturating_sub(result.starts);
+        result.adjustments = loads.adjustments.saturating_sub(result.adjustments);
+        json!(result)
+    }
+}
+
 fn record(state: &AppState) -> Value {
     let gpu = gpu::sample();
     let manager = state.translator.llamacpp();
@@ -59,6 +111,13 @@ fn record(state: &AppState) -> Value {
     let model = manager.loaded_model();
     let job = state.folder_job.read().unwrap_or_else(|e| e.into_inner());
     let active = matches!(job.status.as_str(), "starting" | "running" | "stopping");
+    if active {
+        state
+            .chapter_memory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observe(&gpu, manager.reserve_mib());
+    }
     // Do not log pages, request bodies, paths, error text, prompts or credentials.
     let error = job
         .logs
@@ -71,7 +130,7 @@ fn record(state: &AppState) -> Value {
         "ts":now(),"pressure":gpu::pressure(gpu.free_mib),"gpu":gpu,
         "operation":device.owner.as_deref().map(|s|s.split(" · ").filter(|part|!part.contains(['/', '\\'])).take(2).collect::<Vec<_>>().join(" · ")),
         "queue":device.queued.len(),"stage":stage,"status":job.status,"done":job.done,
-        "error":error,"reserve_mib":manager.reserve_mib(),
+        "error":error,"reserve_mib":manager.reserve_mib(), "loads":manager.load_stats(),
         "model":model.as_ref().map(|(name,_)|name.rsplit(['/', '\\']).next().unwrap_or("")),
         "active_reserve_mib":model.as_ref().and_then(|(_,r)|*r),
         "ocr_loaded":state.ocr_engine.try_lock().ok().map(|g|g.is_some()),
@@ -242,4 +301,29 @@ mod tests {
         );
         fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[test]
+fn memory_report_counts_only_available_sensors() {
+    let mut report = ChapterMemory::default();
+    report.observe(&gpu::Sample::default(), 2048);
+    for free in [4096, 1024, 523] {
+        report.observe(
+            &gpu::Sample {
+                free_mib: Some(free),
+                ram_total_mib: Some(8192),
+                ram_used_mib: Some(7647),
+                ..Default::default()
+            },
+            2048,
+        );
+    }
+    assert_eq!(
+        (report.min_vram_mib, report.min_ram_mib),
+        (Some(523), Some(545))
+    );
+    assert_eq!(
+        (report.samples, report.below_target, report.critical_samples),
+        (3, 2, 1)
+    );
 }

@@ -160,6 +160,22 @@ pub fn source_contains_glossary_term(src: &str, term: &str) -> bool {
     false
 }
 
+/// Do not apply a short reading inside a different full name. An independent
+/// mention of the short form in the same sentence is still significant.
+pub(crate) fn standalone_term(line: &str, term: &str, entries: &[GlossaryEntry]) -> bool {
+    source_contains_glossary_term(line, term)
+        && line.match_indices(term).any(|(i, _)| {
+            !entries.iter().any(|g| {
+                let other = g.src.trim();
+                other.len() > term.len()
+                    && other.contains(term)
+                    && line
+                        .match_indices(other)
+                        .any(|(j, _)| j <= i && j + other.len() >= i + term.len())
+            })
+        })
+}
+
 /// Отбирает из глоссария только термины, которые реально встречаются в исходниках текущей пачки.
 pub fn filter_matching_glossary(entries: &[GlossaryEntry], texts: &[String]) -> Vec<GlossaryEntry> {
     if entries.is_empty() || texts.is_empty() {
@@ -169,7 +185,7 @@ pub fn filter_matching_glossary(entries: &[GlossaryEntry], texts: &[String]) -> 
         .iter()
         .filter(|e| {
             let s = e.src.trim();
-            !s.is_empty() && texts.iter().any(|line| source_contains_glossary_term(line, s))
+            !s.is_empty() && texts.iter().any(|line| standalone_term(line, s, entries))
         })
         .cloned()
         .collect()
@@ -260,7 +276,7 @@ pub fn compute_translation_cache_key_with_prompts(
         ver: if lang_trimmed == "romaji" {
             "romaji-reading-v1"
         } else {
-            "v7.4-dialogue-6"
+            "v7.4-dialogue-7"
         },
     };
     let bytes = serde_json::to_vec(&payload).unwrap_or_default();
@@ -943,6 +959,7 @@ pub fn build_translation_prompts_with_config(
         body.push_str(&format!("\nTarget translation language: {lang_label}.\n"));
     }
 
+    body.push_str("\nFor omitted Japanese subjects, track speaker, addressee and third parties separately across turns. An imperative directed at someone does not imply they are the subject of the preceding clause. Preserve ambiguity where evidence is insufficient. Honor printed name readings and distinctions between similar names, including deliberate misnamings.\n");
     let brief_trimmed = prompt_cfg.chapter_brief.trim();
     if !brief_trimmed.is_empty() {
         body.push('\n');

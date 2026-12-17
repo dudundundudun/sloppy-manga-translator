@@ -8,6 +8,14 @@ for (const name of ["background","content","grant"]) new vm.Script(fs.readFileSy
 const ids = [...ui.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi,"").matchAll(/\sid="([^"]+)"/g)].map(m=>m[1]);
 assert.equal(ids.length,new Set(ids).size);
 
+{
+  const ctx = {};
+  vm.runInNewContext(excerpt("function qualitySummary(", "function renderChapterNames("), ctx);
+  assert(!ctx.qualitySummary({}).includes("undefined"));
+  const s = ctx.qualitySummary({recovered:1,quality_run:{checked:12,corrected:3,review_errors:0,
+    memory:{starts:2,adjustments:1,min_vram_mib:0,min_ram_mib:545,below_target:6,samples:8,critical_samples:2}}});
+  assert.match(s,/вычитано 12.*VRAM 0 МиБ.*6 из 8.*критических 2.*545 МиБ/);
+}
 function excerpt(start, end) {
   const a=ui.indexOf(start), b=ui.indexOf(end,a+1);
   assert(a>=0 && b>a,start);

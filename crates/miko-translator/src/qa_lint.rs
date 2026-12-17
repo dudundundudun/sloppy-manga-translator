@@ -345,13 +345,7 @@ pub fn lint_pair(
         if g_src.is_empty() || g_dst.is_empty() || !source_contains_glossary_term(src_jp, g_src) {
             continue;
         }
-        // Если авто-имя является короткой частью более длинного заблокированного имени в той же строке (напр. `キュウ` внутри `キュウジ`), не требуем его отдельно
-        if g.note == "auto-lock:chapter-intro"
-            && glossary.iter().any(|other| {
-                let o_src = other.src.trim();
-                o_src.len() > g_src.len() && o_src.contains(g_src) && src_jp.contains(o_src)
-            })
-        {
+        if !crate::prompts::standalone_term(src_jp, g_src, glossary) {
             continue;
         }
         let is_proper_name = starts_with_latin_uppercase(g_dst);

@@ -31,6 +31,11 @@ pub struct TextBlock {
     pub confidence: f32,
     #[serde(default)]
     pub original_text: String,
+    /// Leading kanji name and its separately recognized small kana column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub furigana: Option<[String; 2]>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recovered_text: bool,
     #[serde(default)]
     pub romaji_text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -115,6 +120,8 @@ impl Default for TextBlock {
             confidence: 1.0,
             original_text: String::new(),
             romaji_text: String::new(),
+            furigana: None,
+            recovered_text: false,
             romaji_source: None,
             translated_text: String::new(),
             translation_local: false,

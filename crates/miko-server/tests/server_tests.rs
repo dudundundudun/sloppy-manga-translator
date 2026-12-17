@@ -1595,6 +1595,8 @@ async fn test_chapter_prepass_two_phase_with_mock_text_and_chapter_qa_canon_issu
     assert!(manifest["ocr_prepass"]["002.png"]["blocks"].is_array());
     assert!(manifest["pages"]["001.png"]["blocks"].is_array());
     assert!(manifest["pages"]["002.png"]["blocks"].is_array());
+    assert_eq!(manifest["quality_run"]["checked"], 0);
+    assert!(manifest["quality_run"]["memory"]["starts"].is_number());
     let name_lock_arr = manifest["name_lock"]
         .as_array()
         .expect("name_lock in manifest");
@@ -1695,6 +1697,14 @@ async fn test_chapter_prepass_two_phase_with_mock_text_and_chapter_qa_canon_issu
     assert_eq!(qa_res.status(), StatusCode::OK);
     let qa_val: Value =
         serde_json::from_slice(&to_bytes(qa_res.into_body(), 256 * 1024).await.unwrap()).unwrap();
+    assert!(qa_val["characters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["src"] == "ヒンメル"
+            && c["dst"] == "Himmel"
+            && c["uses"].as_array().unwrap().len() >= 2));
+    assert_eq!(qa_val["quality_run"]["review_errors"], 0);
     let issues = qa_val["issues"].as_array().unwrap();
     assert!(
         issues.len() >= 2,

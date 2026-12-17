@@ -71,6 +71,8 @@ struct RunningLlamaProcess {
     n_cpu_moe: u32,
     requested_reserve_mib: u32,
     used_fit: bool,
+    planned_moe: u32,
+    automatic_moe: bool,
 }
 
 impl Drop for RunningLlamaProcess {
@@ -260,6 +262,46 @@ impl<'a> Ticket<'a> {
     }
 }
 
+#[derive(Default, Clone, Serialize)]
+pub struct LoadStats {
+    pub starts: u64,
+    ready: u64,
+    pub adjustments: u64,
+    last_pid: u32,
+    last_ms: u64,
+    target_mib: u32,
+    free_after_mib: Option<u64>,
+    cpu_moe: u32,
+    fit_rejected: bool,
+}
+
+fn available_ram(s: &crate::gpu::Sample) -> Option<u64> {
+    Some(s.ram_total_mib?.saturating_sub(s.ram_used_mib?))
+}
+
+// Reserve headroom for Windows as well. Estimate conservatively and remeasure
+// after the single permitted adjustment; never walk through all layer counts.
+fn extra_layers(target: u32, free: Option<u64>, ram: Option<u64>) -> u32 {
+    let (Some(free), Some(ram)) = (free, ram) else {
+        return 0;
+    };
+    let deficit = u64::from(target).saturating_sub(free);
+    if deficit < 128 {
+        return 0;
+    }
+    deficit
+        .div_ceil(640)
+        .min(4)
+        .min(ram.saturating_sub(2048) / 1024) as u32
+}
+
+#[derive(Default)]
+struct LoadHistory {
+    stats: LoadStats,
+    pressure_backoff: Option<(PathBuf, u32, Instant)>,
+    tuned: BTreeMap<(PathBuf, u32, bool, u32, u32), u32>,
+}
+
 /// Управляет локальными GGUF-моделями и жизненным циклом фонового `llama-server`.
 pub struct LlamaCppManager {
     base_dir: Option<PathBuf>,
@@ -271,9 +313,18 @@ pub struct LlamaCppManager {
     watchdog_spawned: AtomicBool,
     device: Mutex<()>,
     activity: std::sync::Mutex<Activity>,
+    loads: std::sync::Mutex<LoadHistory>,
 }
 
 impl LlamaCppManager {
+    pub fn load_stats(&self) -> LoadStats {
+        self.loads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stats
+            .clone()
+    }
+
     pub fn new(base_dir: Option<PathBuf>) -> Self {
         let http = reqwest::Client::builder()
             .no_proxy()
@@ -290,6 +341,7 @@ impl LlamaCppManager {
             watchdog_spawned: AtomicBool::new(false),
             device: Mutex::new(()),
             activity: Default::default(),
+            loads: Default::default(),
         }
     }
 
@@ -947,16 +999,41 @@ impl LlamaCppManager {
 
         let mut guard = self.running.lock().await;
         let reserve_mib = self.reserve_mib();
+        let planned_moe = eff_moe;
+        let key = (
+            model_path.clone(),
+            eff_ctx,
+            projector.is_some(),
+            reserve_mib,
+            planned_moe,
+        );
+        let auto_moe = prof.is_moe && planned_moe > 0 && n_cpu_moe_override == 0;
+        let max_offload = match prof.family {
+            crate::local_models::ModelFamily::Gemma4 => 30,
+            crate::local_models::ModelFamily::Qwen4 => 40,
+            _ => planned_moe.saturating_add(4).min(128),
+        };
+        if auto_moe {
+            if let Some(tuned) = self
+                .loads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .tuned
+                .get(&key)
+            {
+                eff_moe = *tuned;
+            }
+        }
         if let Some(ref mut existing) = *guard {
             let still_alive = matches!(existing.child.try_wait(), Ok(None));
-            let moe_compatible = existing.n_cpu_moe == eff_moe
+            let moe_compatible = existing.planned_moe == planned_moe
                 || (!vision
                     && existing.projector.is_some()
                     && n_cpu_moe_override == 0
-                    && existing.n_cpu_moe >= eff_moe
-                    && existing.n_cpu_moe <= eff_moe.saturating_add(3));
+                    && existing.planned_moe >= planned_moe
+                    && existing.planned_moe <= planned_moe.saturating_add(3));
             if still_alive
-                && crate::gpu::pressure(crate::gpu::free_mib()) != crate::gpu::Pressure::Critical
+                && existing.automatic_moe == auto_moe
                 && existing.requested_reserve_mib == reserve_mib
                 && existing.model_path == model_path
                 && (!vision || existing.projector == projector)
@@ -966,6 +1043,17 @@ impl LlamaCppManager {
             {
                 let base_url = format!("http://127.0.0.1:{}", existing.port);
                 if self.ping_health(&base_url).await {
+                    // Don't tear down a healthy 25 GB model on every low-memory request.
+                    if crate::gpu::pressure(crate::gpu::free_mib())
+                        == crate::gpu::Pressure::Critical
+                    {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        if crate::gpu::pressure(crate::gpu::free_mib())
+                            == crate::gpu::Pressure::Critical
+                        {
+                            return Err(crate::gpu::LOW_MEMORY.into());
+                        }
+                    }
                     self.touch_activity();
                     self.ensure_idle_watchdog();
                     return Ok(base_url);
@@ -976,6 +1064,22 @@ impl LlamaCppManager {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
 
+        {
+            let loads = self.loads.lock().unwrap_or_else(|e| e.into_inner());
+            if loads
+                .pressure_backoff
+                .as_ref()
+                .is_some_and(|(model, target, when)| {
+                    model == &model_path
+                        && *target == reserve_mib
+                        && when.elapsed() < Duration::from_secs(60)
+                })
+            {
+                return Err(
+                    "Повторная загрузка отложена на минуту после нехватки видеопамяти".into(),
+                );
+            }
+        }
         // A model switch may release most of VRAM. Recheck after teardown.
         for attempt in 0..=12 {
             if crate::gpu::pressure(crate::gpu::free_mib()) != crate::gpu::Pressure::Critical {
@@ -1018,7 +1122,12 @@ impl LlamaCppManager {
             use_log_file: log_path.is_some(),
         };
         let mut tried_extra_moe_offload = false;
+        let mut adjusted = false;
         for attempt in 0..6 {
+            let memory = crate::gpu::sample();
+            if available_ram(&memory).is_some_and(|m| m < 1536) {
+                return Err("Недостаточно свободной ОЗУ для запуска модели (менее 1,5 ГиБ)".into());
+            }
             let port = pick_free_local_port()?;
             let mut cmd = Command::new(&bin_path);
             if let Some(bin_dir) = bin_path.parent() {
@@ -1100,9 +1209,22 @@ impl LlamaCppManager {
                 num_ctx: eff_ctx,
                 n_cpu_moe: eff_moe,
                 requested_reserve_mib: reserve_mib,
-                used_fit: caps.use_fit_flags,
+                used_fit: caps.use_fit_flags && !(prof.is_moe && eff_moe > 0),
+                planned_moe,
+                automatic_moe: auto_moe,
             };
 
+            {
+                let mut history = self.loads.lock().unwrap_or_else(|e| e.into_inner());
+                let stats = &mut history.stats;
+                stats.starts += 1;
+                stats.last_pid = started_process.child.id();
+                stats.target_mib = reserve_mib;
+                stats.cpu_moe = eff_moe;
+                stats.free_after_mib = None;
+                stats.last_ms = 0;
+                stats.fit_rejected = false;
+            }
             let base_url = format!("http://127.0.0.1:{port}");
             let started = Instant::now();
             let mut ready = false;
@@ -1187,7 +1309,7 @@ impl LlamaCppManager {
                         && !tried_extra_moe_offload
                     {
                         tried_extra_moe_offload = true;
-                        eff_moe = eff_moe.saturating_add(2).min(128);
+                        eff_moe = eff_moe.saturating_add(2).min(max_offload);
                         tracing::warn!(
                             eff_moe,
                             "Не удалось загрузить mmproj при текущем MoE-оффлоаде, повторный запуск с увеличенным --n-cpu-moe"
@@ -1230,6 +1352,52 @@ impl LlamaCppManager {
                 return Err("Таймаут ожидания готовности llama-server (120 сек)".to_string());
             }
 
+            let measured = crate::gpu::sample();
+            let rejected = started_process.used_fit
+                && [&log_path, &stderr_log_path]
+                    .into_iter()
+                    .flatten()
+                    .any(|p| {
+                        fs::read_to_string(p).is_ok_and(|s| s.contains("failed to fit params"))
+                    });
+            started_process.used_fit &= !rejected;
+            let increase = if auto_moe && !adjusted && attempt < 5 && projector.is_some() == key.2 {
+                extra_layers(reserve_mib, measured.free_mib, available_ram(&measured))
+                    .min(max_offload.saturating_sub(eff_moe))
+            } else {
+                0
+            };
+            {
+                let mut history = self.loads.lock().unwrap_or_else(|e| e.into_inner());
+                let stats = &mut history.stats;
+                stats.ready += 1;
+                stats.last_ms = started.elapsed().as_millis() as u64;
+                stats.free_after_mib = measured.free_mib;
+                stats.fit_rejected = rejected;
+                if increase > 0 {
+                    stats.adjustments += 1;
+                } else if auto_moe
+                    && projector.is_some() == key.2
+                    && measured.free_mib.is_some_and(|m| m >= 1024)
+                {
+                    history.tuned.insert(key.clone(), eff_moe);
+                }
+            }
+            if increase > 0 {
+                adjusted = true;
+                eff_moe += increase;
+                tracing::warn!(eff_moe, reserve_mib, free_mib=?measured.free_mib, "Коррекция переноса MoE в ОЗУ");
+                drop(started_process);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+            if crate::gpu::pressure(measured.free_mib) == crate::gpu::Pressure::Critical {
+                self.loads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pressure_backoff = Some((model_path.clone(), reserve_mib, Instant::now()));
+                return Err(crate::gpu::LOW_MEMORY.into());
+            }
             *guard = Some(started_process);
             self.touch_activity();
             self.ensure_idle_watchdog();
@@ -1330,7 +1498,14 @@ pub(crate) fn build_llama_server_args(
     args.push(OsString::from("-m"));
     args.push(model_path.as_os_str().to_os_string());
 
-    if caps.use_fit_flags {
+    if caps.use_fit_flags && is_moe && eff_moe > 0 {
+        // --n-cpu-moe installs tensor overrides, incompatible with llama.cpp auto-fit.
+        args.extend(
+            ["-ngl", "99", "-fit", "off"]
+                .into_iter()
+                .map(OsString::from),
+        );
+    } else if caps.use_fit_flags {
         // Оставляем -ngl auto + -fit on с заданным запасом VRAM под Windows и ONNX-движки студии.
         // При KV-квантовании q8_0 контекст до 8192 занимает примерно столько же VRAM, сколько 4096 в f16.
         let fit_ctx = eff_ctx.clamp(2048, 8192);
@@ -1762,8 +1937,12 @@ mod tests {
         .map(|s| s.to_string_lossy().to_string())
         .collect();
 
-        assert!(moe_args.windows(2).any(|w| w == ["-fitt", "4096"]));
-        assert!(moe_args.windows(2).any(|w| w == ["--fit-ctx", "6144"]));
+        assert!(moe_args.windows(2).any(|w| w == ["-fit", "off"]));
+        assert!(!moe_args.iter().any(|w| w == "-fitt" || w == "--fit-ctx"));
+        assert_eq!(extra_layers(4096, Some(900), Some(8192)), 4);
+        assert_eq!(extra_layers(4096, Some(900), Some(3100)), 1);
+        assert_eq!(extra_layers(4096, Some(900), Some(1200)), 0);
+        assert_eq!(extra_layers(2048, None, Some(3200)), 0);
         assert!(moe_args.windows(2).any(|w| w == ["--n-cpu-moe", "16"]));
         assert!(moe_args.windows(2).any(|w| w == ["--moe-cache-mib", "0"]));
 

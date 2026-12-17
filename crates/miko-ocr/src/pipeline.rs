@@ -143,6 +143,7 @@ impl RustOcrEngine {
                 mode_lc.as_str(),
                 "dialogue_only" | "bubbles_no_sighs" | "all"
             );
+        let mut spare = crate::strips::Detections::default();
         for (top, end) in crate::strips::windows(w, h) {
             let crop;
             let img = if top == 0 && end == h {
@@ -168,6 +169,18 @@ impl RustOcrEngine {
             };
             seg_ms += t_seg.elapsed().as_millis();
 
+            if allow_free_pass && !matches!(mode_lc.as_str(), "long_only" | "bubbles_only") {
+                // Retain the detector's original crop before fusion, frame lookup and NMS.
+                spare.append(
+                    rt2.iter()
+                        .filter(|d| d.confidence >= 0.75)
+                        .cloned()
+                        .collect(),
+                    top,
+                    end,
+                    h,
+                );
+            }
             let mut fused = fuse_detections(
                 rt0,
                 rt1,
@@ -191,6 +204,9 @@ impl RustOcrEngine {
             .map(|d| d.bbox)
             .collect();
         let mut blocks: Vec<TextBlock> = Vec::new();
+        let mut candidates = spare.finish();
+        sort_detections_reading_order(&mut candidates, opts.rtl);
+        let mut ordered = fused.clone();
         for mut det in fused {
             // Если YOLO26s-seg не нашёл полигон баббла, отбрасываем слабые одиночные срабатывания
             // (убирает галлюцинации по лицам `112.webp #7 "ドる"` с conf=0.41 и т.п.),
@@ -317,12 +333,79 @@ impl RustOcrEngine {
                 text_bbox: Some(tight_tb),
                 bubble_polygon: det.bubble_polygon,
                 confidence: det.confidence,
+                furigana: if det.is_free_text {
+                    None
+                } else {
+                    read_ruby(&mut self.nar, img, tight_tb, &recognized)?
+                },
                 original_text: recognized,
                 is_free_text: det.is_free_text,
                 ..Default::default()
             };
             normalize_clean_bbox(&mut blk);
             blocks.push(blk);
+        }
+        for det in candidates {
+            let b = det.bbox;
+            if blocks.iter().any(|prev| {
+                crate::box_iomin(prev.text_bbox.unwrap_or(prev.bbox), b) > 0.55
+                    || crate::box_iou(prev.bbox, b) > 0.45
+            }) || b[2] - b[0] < 18
+                || b[3] - b[1] < 18
+            {
+                continue;
+            }
+            let crop = crop_with_padding(img, b, 8);
+            let (ink, count) = has_meaningful_ink(&crop, true);
+            if !ink {
+                continue;
+            }
+            // Read the whole crop directly: a column gap can split a single sentence.
+            let text = sanitize_nar_stutter(self.nar.recognize_crop(&crop)?.trim());
+            if text.chars().count() < 7
+                || !crate::is_screentone_dialogue_text(&text)
+                || !text.chars().any(|c| ('ぁ'..='ん').contains(&c))
+                || is_hallucinated_ocr_text(&text, count, true)
+                || (opts.skip_sfx && should_skip_sfx_block(&text, b, true, false, det.confidence))
+                || (opts.skip_sighs && is_pure_sigh_text(&text))
+                || classify_filter_reason(
+                    &text,
+                    true,
+                    &opts.text_filter_mode,
+                    opts.min_text_length,
+                    det.confidence,
+                    false,
+                )
+                .is_some()
+            {
+                continue;
+            }
+            let mut block = TextBlock {
+                bbox: b,
+                clean_bbox: Some(b),
+                text_bbox: Some(b),
+                is_free_text: true,
+                recovered_text: true,
+                original_text: text,
+                confidence: det.confidence,
+                ..Default::default()
+            };
+            normalize_clean_bbox(&mut block);
+            ordered.push(det);
+            blocks.push(block);
+        }
+        if blocks.iter().any(|b| b.recovered_text) {
+            sort_detections_reading_order(&mut ordered, opts.rtl);
+            blocks.sort_by_key(|b| {
+                ordered
+                    .iter()
+                    .position(|d| d.bbox == b.bbox)
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        remove_nested_duplicates(&mut blocks);
+        for (idx, b) in blocks.iter_mut().enumerate() {
+            b.id = (idx + 1) as i64;
         }
         dedup_adjacent_text_overlaps(&mut blocks);
         let ocr_ms = t_ocr.elapsed().as_millis();
@@ -662,5 +745,183 @@ pub fn dedup_adjacent_text_overlaps(blocks: &mut [TextBlock]) {
                     nbr_chars[..nbr_keep_chars].iter().collect::<String>();
             }
         }
+    }
+}
+
+/// Restrict ruby detection to a short initial name with a separate narrow
+/// column on its right. Ordinary sentences often have lexical ruby, too.
+fn read_ruby(
+    nar: &mut NarRecognizer,
+    img: &RgbImage,
+    b: [i32; 4],
+    s: &str,
+) -> Result<Option<[String; 2]>, NarError> {
+    let name: String = s
+        .chars()
+        .take_while(|c| ('一'..='龯').contains(c))
+        .collect();
+    let tail = &s[name.len()..];
+    let n = name.chars().count() as i32;
+    if !(2..=4).contains(&n)
+        || !(tail.is_empty()
+            || tail.starts_with(['?', '!', '…', '！', '？', '、', '。'])
+            || ["だろ", "です", "ちゃん", "さん", "くん", "君", "だよ"]
+                .iter()
+                .any(|t| tail.starts_with(t)))
+    {
+        return Ok(None);
+    }
+    let [left, top, right, bottom] = b;
+    let right = right.min(img.width() as i32);
+    let bottom = bottom.min(img.height() as i32);
+    if left < 0
+        || top < 0
+        || right - left < 24
+        || bottom - top < 36
+        || right - left > 600
+        || bottom - top > 1000
+    {
+        return Ok(None);
+    }
+    let ink = |x: i32, y: i32| img.get_pixel(x as u32, y as u32)[0] < 110;
+    // The balloon wall can cross either end of the tight box and join
+    // both columns. Ignore peripheral strokes behind a wide gap.
+    let margin = |reverse: bool| {
+        let mut gap = 0;
+        let mut trim = 0;
+        for offset in 0..(bottom - top) / 3 {
+            let y = if reverse {
+                bottom - 1 - offset
+            } else {
+                top + offset
+            };
+            if (left..right).filter(|&x| ink(x, y)).count() as i32 <= (right - left) / 12 {
+                gap += 1;
+                if gap >= (bottom - top) / 12 {
+                    trim = offset + 1;
+                }
+            } else {
+                gap = 0;
+            }
+        }
+        trim
+    };
+    let (top, bottom) = (top + margin(false), bottom - margin(true));
+    let mut runs: Vec<(i32, i32)> = Vec::new();
+    for x in left..right {
+        if !(top..bottom).any(|y| ink(x, y)) {
+            continue;
+        }
+        if let Some(last) = runs.last_mut().filter(|last| x - last.1 <= 1) {
+            last.1 = x + 1;
+        } else {
+            runs.push((x, x + 1));
+        }
+    }
+    for pair in runs.windows(2).rev() {
+        let (a, z) = pair[0];
+        let (l, r) = pair[1];
+        let width = z - a;
+        let small = r - l;
+        if width < 16
+            || small < 7
+            || small * 3 < width
+            || small * 10 > width * 7
+            || l - z > width / 2
+        {
+            continue;
+        }
+        let mut rows = (top..bottom).filter(|&y| (l..r).any(|x| ink(x, y)));
+        let Some(y) = rows.next() else {
+            continue;
+        };
+        let Some(end) = rows.next_back().map(|v| v + 1) else {
+            continue;
+        };
+        let main_top = (top..bottom)
+            .find(|&y| (a..z).any(|x| ink(x, y)))
+            .unwrap_or(top);
+        if (y - main_top).abs() > width || end - y < small * 2 || end - main_top > width * (n + 1) {
+            continue;
+        }
+        let pad = ((l - z) / 2).clamp(1, 4);
+        let ruby = crop_with_padding(img, [l, y, r, end], pad);
+        let kana = nar.recognize_crop(&ruby)?.trim().to_string();
+        if (2..=7).contains(&kana.chars().count())
+            && kana
+                .chars()
+                .all(|c| matches!(c,'ぁ'..='ん'|'ァ'..='ヶ'|'ー'))
+        {
+            return Ok(Some([name, kana]));
+        }
+    }
+    Ok(None)
+}
+
+pub fn nested_duplicate(a: &TextBlock, b: &TextBlock) -> bool {
+    if a.is_deleted
+        || b.is_deleted
+        || a.is_free_text == b.is_free_text
+        || crate::box_iomin(a.bbox, b.bbox) < 0.88
+    {
+        return false;
+    }
+    let compact = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+    };
+    let key = compact(&a.original_text);
+    key.chars().count() >= 3 && key == compact(&b.original_text)
+}
+fn remove_nested_duplicates(blocks: &mut Vec<TextBlock>) {
+    let mut remove = vec![false; blocks.len()];
+    for (i, a) in blocks.iter().enumerate() {
+        for (j, b) in blocks.iter().enumerate().skip(i + 1) {
+            if !remove[i] && !remove[j] && nested_duplicate(a, b) {
+                let score = |b: &TextBlock| {
+                    (
+                        b.furigana.is_some(),
+                        b.bubble_polygon.is_some(),
+                        (b.confidence * 100.) as i32,
+                    )
+                };
+                remove[if score(a) >= score(b) { j } else { i }] = true;
+            }
+        }
+    }
+    let mut flags = remove.into_iter();
+    blocks.retain(|_| !flags.next().unwrap_or(false));
+}
+#[cfg(test)]
+mod quality_tests {
+    use super::*;
+    #[test]
+    fn duplicates_need_both_geometry_and_matching_text() {
+        let a = TextBlock {
+            bbox: [0, 0, 100, 400],
+            original_text: "そうだね！".into(),
+            ..Default::default()
+        };
+        let b = TextBlock {
+            bbox: [25, 10, 75, 370],
+            is_free_text: true,
+            original_text: "そうだね".into(),
+            ..a.clone()
+        };
+        let mut page = vec![
+            a,
+            b.clone(),
+            TextBlock {
+                bbox: [125, 10, 175, 370],
+                ..b.clone()
+            },
+            TextBlock {
+                original_text: "違うよ".into(),
+                ..b
+            },
+        ];
+        remove_nested_duplicates(&mut page);
+        assert_eq!(page.len(), 3);
     }
 }

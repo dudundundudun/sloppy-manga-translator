@@ -670,6 +670,14 @@ fn split_word_for_wrap(word: &str) -> (Vec<String>, bool) {
         return (vec![word.to_string()], false);
     }
 
+    // Keep short stretched words such as LAAATE! intact. Pure cries may
+    // still wrap across lines without a hyphen.
+    if core_chars.len() <= 7
+        && count_distinct_alpha_ci(core_chars) >= 4
+        && longest_char_run(core_chars).0 >= 3
+    {
+        return (vec![word.to_string()], false);
+    }
     if let Some(scream_parts) = split_scream_or_sfx_stretch(&lead, core_chars, &trail) {
         return (scream_parts, true);
     }
@@ -1281,4 +1289,11 @@ pub fn auto_diamond_wrap_lines_opts<F: Fn(&str) -> f32>(
     }
 
     raw_lines
+}
+
+#[test]
+fn keeps_short_stretched_words_and_apostrophes_whole() {
+    for word in ["LAAATE!", "YOU'RE", "Aria…?"] {
+        assert_eq!(tokenize_word_for_wrap(word, true).len(), 1);
+    }
 }
