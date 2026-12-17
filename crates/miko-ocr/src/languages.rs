@@ -3,7 +3,7 @@ use crate::NarVocabulary;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct SourceOptions {
     pub lang: Option<String>,
     pub reading_direction: Option<String>,

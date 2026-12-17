@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
@@ -55,6 +55,7 @@ pub struct LlamaCppStatus {
     pub port: Option<u16>,
     pub num_ctx: Option<u32>,
     pub n_cpu_moe: Option<u32>,
+    pub active_reserve_mib: Option<u32>,
 }
 
 struct RunningLlamaProcess {
@@ -68,6 +69,8 @@ struct RunningLlamaProcess {
     port: u16,
     num_ctx: u32,
     n_cpu_moe: u32,
+    requested_reserve_mib: u32,
+    used_fit: bool,
 }
 
 impl Drop for RunningLlamaProcess {
@@ -264,6 +267,7 @@ pub struct LlamaCppManager {
     http: reqwest::Client,
     last_activity_ts: Arc<AtomicU64>,
     in_flight_requests: Arc<AtomicUsize>,
+    reserve_mib: AtomicU32,
     watchdog_spawned: AtomicBool,
     device: Mutex<()>,
     activity: std::sync::Mutex<Activity>,
@@ -282,10 +286,48 @@ impl LlamaCppManager {
             http,
             last_activity_ts: Arc::new(AtomicU64::new(now_unix_secs())),
             in_flight_requests: Arc::new(AtomicUsize::new(0)),
+            reserve_mib: AtomicU32::new(2048),
             watchdog_spawned: AtomicBool::new(false),
             device: Mutex::new(()),
             activity: Default::default(),
         }
+    }
+
+    pub fn set_reserve_mib(&self, mib: u32) {
+        self.reserve_mib
+            .store(mib.clamp(1024, 8192), Ordering::Relaxed);
+    }
+
+    pub fn reserve_mib(&self) -> u32 {
+        self.reserve_mib.load(Ordering::Relaxed)
+    }
+
+    /// Called by a blocking ONNX worker only after acquiring the shared lease.
+    pub fn unload_for_onnx(&self, lease: &DeviceLease<'_>) -> bool {
+        assert!(std::ptr::eq(self, lease.manager));
+        self.running.blocking_lock().take().is_some()
+    }
+
+    /// Best effort only. Never queue a cleanup behind someone else's request.
+    pub fn try_unload_idle(&self) -> bool {
+        let Ok(_lease) = self.device.try_lock() else {
+            return false;
+        };
+        if self.in_flight_requests.load(Ordering::SeqCst) > 0 {
+            return false;
+        }
+        self.running
+            .try_lock()
+            .is_ok_and(|mut running| running.take().is_some())
+    }
+
+    pub fn loaded_model(&self) -> Option<(String, Option<u32>)> {
+        let guard = self.running.try_lock().ok()?;
+        let p = guard.as_ref()?;
+        Some((
+            p.rel_model_name.clone(),
+            p.used_fit.then_some(p.requested_reserve_mib),
+        ))
     }
 
     fn ticket(&self, label: String) -> Ticket<'_> {
@@ -622,6 +664,9 @@ impl LlamaCppManager {
                 active_model: Some(proc_info.rel_model_name.clone()),
                 port: Some(proc_info.port),
                 num_ctx: Some(proc_info.num_ctx),
+                active_reserve_mib: proc_info
+                    .used_fit
+                    .then_some(proc_info.requested_reserve_mib),
                 n_cpu_moe: Some(proc_info.n_cpu_moe),
             }
         } else {
@@ -638,6 +683,7 @@ impl LlamaCppManager {
                 active_model: None,
                 port: None,
                 num_ctx: None,
+                active_reserve_mib: None,
                 n_cpu_moe: None,
             }
         }
@@ -900,6 +946,7 @@ impl LlamaCppManager {
         self.touch_activity();
 
         let mut guard = self.running.lock().await;
+        let reserve_mib = self.reserve_mib();
         if let Some(ref mut existing) = *guard {
             let still_alive = matches!(existing.child.try_wait(), Ok(None));
             let moe_compatible = existing.n_cpu_moe == eff_moe
@@ -909,6 +956,8 @@ impl LlamaCppManager {
                     && existing.n_cpu_moe >= eff_moe
                     && existing.n_cpu_moe <= eff_moe.saturating_add(3));
             if still_alive
+                && crate::gpu::pressure(crate::gpu::free_mib()) != crate::gpu::Pressure::Critical
+                && existing.requested_reserve_mib == reserve_mib
                 && existing.model_path == model_path
                 && (!vision || existing.projector == projector)
                 && existing.mtp_drafter == mtp_drafter
@@ -924,6 +973,17 @@ impl LlamaCppManager {
             }
             // Смена модели или умерший процесс: сначала полностью освобождаем память
             *guard = None;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+
+        // A model switch may release most of VRAM. Recheck after teardown.
+        for attempt in 0..=12 {
+            if crate::gpu::pressure(crate::gpu::free_mib()) != crate::gpu::Pressure::Critical {
+                break;
+            }
+            if attempt == 12 {
+                return Err(crate::gpu::LOW_MEMORY.into());
+            }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
 
@@ -949,6 +1009,7 @@ impl LlamaCppManager {
             .unwrap_or(6);
 
         let mut caps = LlamaSpawnCapabilities {
+            reserve_mib,
             use_fit_flags: true,
             use_reasoning_flag: true,
             use_moe_cache: prof.is_moe && eff_moe > 0,
@@ -1038,6 +1099,8 @@ impl LlamaCppManager {
                 port,
                 num_ctx: eff_ctx,
                 n_cpu_moe: eff_moe,
+                requested_reserve_mib: reserve_mib,
+                used_fit: caps.use_fit_flags,
             };
 
             let base_url = format!("http://127.0.0.1:{port}");
@@ -1241,6 +1304,7 @@ pub(crate) fn effective_n_cpu_moe_for_launch(
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LlamaSpawnCapabilities {
+    pub reserve_mib: u32,
     pub use_fit_flags: bool,
     pub use_reasoning_flag: bool,
     pub use_moe_cache: bool,
@@ -1267,7 +1331,7 @@ pub(crate) fn build_llama_server_args(
     args.push(model_path.as_os_str().to_os_string());
 
     if caps.use_fit_flags {
-        // Оставляем -ngl auto + -fit on с запасом 2 ГБ VRAM под Windows и ONNX-движки студии.
+        // Оставляем -ngl auto + -fit on с заданным запасом VRAM под Windows и ONNX-движки студии.
         // При KV-квантовании q8_0 контекст до 8192 занимает примерно столько же VRAM, сколько 4096 в f16.
         let fit_ctx = eff_ctx.clamp(2048, 8192);
         args.extend(
@@ -1277,7 +1341,7 @@ pub(crate) fn build_llama_server_args(
                 "-fit",
                 "on",
                 "-fitt",
-                "2048",
+                &caps.reserve_mib.to_string(),
                 "--fit-ctx",
                 &fit_ctx.to_string(),
             ]
@@ -1353,7 +1417,10 @@ pub(crate) fn build_llama_server_args(
         args.push(OsString::from(eff_moe.to_string()));
         if caps.use_moe_cache {
             args.push(OsString::from("--moe-cache-mib"));
-            args.push(OsString::from("2048"));
+            // This cache also lives on the GPU. Do not let it consume the
+            // extra headroom requested on top of the original 2 GiB preset.
+            let cache_mib = 4096u32.saturating_sub(caps.reserve_mib).min(2048);
+            args.push(OsString::from(cache_mib.to_string()));
         }
     }
 
@@ -1646,6 +1713,7 @@ mod tests {
             0,
             Some(log_p),
             LlamaSpawnCapabilities {
+                reserve_mib: 2048,
                 use_fit_flags: true,
                 use_reasoning_flag: true,
                 use_moe_cache: false,
@@ -1681,6 +1749,7 @@ mod tests {
             16,
             None,
             LlamaSpawnCapabilities {
+                reserve_mib: 4096,
                 use_fit_flags: true,
                 use_reasoning_flag: true,
                 use_moe_cache: true,
@@ -1693,9 +1762,10 @@ mod tests {
         .map(|s| s.to_string_lossy().to_string())
         .collect();
 
+        assert!(moe_args.windows(2).any(|w| w == ["-fitt", "4096"]));
         assert!(moe_args.windows(2).any(|w| w == ["--fit-ctx", "6144"]));
         assert!(moe_args.windows(2).any(|w| w == ["--n-cpu-moe", "16"]));
-        assert!(moe_args.windows(2).any(|w| w == ["--moe-cache-mib", "2048"]));
+        assert!(moe_args.windows(2).any(|w| w == ["--moe-cache-mib", "0"]));
 
         // Fallback mode without --fit must NOT pass -ngl 99 for a 25.2 GB dense model
         let fallback_dense: Vec<String> = build_llama_server_args(
@@ -1708,6 +1778,7 @@ mod tests {
             0,
             None,
             LlamaSpawnCapabilities {
+                reserve_mib: 2048,
                 use_fit_flags: false,
                 use_reasoning_flag: false,
                 use_moe_cache: false,

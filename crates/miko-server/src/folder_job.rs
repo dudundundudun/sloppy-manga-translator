@@ -823,10 +823,8 @@ async fn process_batches(
                         normalize_clean_bbox(&mut blk);
                         return Ok(vec![blk]);
                     }
-                    let _device = st_ocr
-                        .translator
-                        .llamacpp()
-                        .acquire_device_blocking("Глава · OCR");
+                    let _device =
+                        st_ocr.admit_onnx("Глава · OCR", crate::resources::Engine::Ocr)?;
                     let mut g = st_ocr.ocr_engine.lock().unwrap_or_else(|e| e.into_inner());
                     if g.is_none() {
                         let eng = RustOcrEngine::load(&st_ocr.base_dir, true)
@@ -2261,9 +2259,7 @@ async fn process_batches(
                             .map_err(|e| format!("Ошибка чтения {src_p_clone:?}: {e}"))?
                             .into_rgb8();
                         let _device = st_cr
-                            .translator
-                            .llamacpp()
-                            .acquire_device_blocking("Глава · очистка");
+                            .admit_onnx("Глава · очистка", crate::resources::Engine::Cleaner)?;
                         let mut cguard = st_cr
                             .cleaner_engine
                             .lock()
@@ -2584,6 +2580,13 @@ async fn process_batches(
         "partial"
     }
     .to_owned();
+    // Do not retain the GGUF for the normal 10-minute idle period under pressure.
+    if opts.mock_text.is_none() && matches!(miko_translator::gpu::free_mib(), Some(0..=2047)) {
+        let manager = state.translator.llamacpp();
+        if manager.try_unload_idle() {
+            state.note_pressure("После обработки главы выгружена локальная модель");
+        }
+    }
     let total_ms = t_batch.elapsed().as_millis();
     let total_el = t_batch.elapsed().as_secs();
     let mut final_logs_snapshot: Vec<String> = Vec::new();
@@ -2674,8 +2677,10 @@ async fn process_batches(
     })
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct TranslateFolderPayload {
+    #[serde(skip_serializing)]
+    pub recovery_id: Option<String>,
     #[serde(flatten)]
     pub source: miko_ocr::SourceOptions,
     pub folder_path: String,
@@ -2743,6 +2748,38 @@ impl TranslateFolderPayload {
     }
 }
 
+pub async fn folder_recovery(State(state): State<Arc<AppState>>) -> Response {
+    let Ok(_slot) = state.folder_slot.try_lock() else {
+        return Json(Value::Null).into_response();
+    };
+    match state.db.folder_recovery() {
+        Ok(job) => Json(job).into_response(),
+        Err(e) => store::failure(e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct DismissRecovery {
+    run_id: String,
+}
+
+pub async fn dismiss_recovery(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<DismissRecovery>,
+) -> Response {
+    let Ok(_slot) = state.folder_slot.try_lock() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"detail":"Задание ещё выполняется"})),
+        )
+            .into_response();
+    };
+    match state.db.finish_folder(&request.run_id) {
+        Ok(()) => Json(json!({"status":"ok"})).into_response(),
+        Err(e) => store::failure(e.to_string()),
+    }
+}
+
 pub async fn translate_folder(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<TranslateFolderPayload>,
@@ -2762,6 +2799,15 @@ pub async fn translate_folder(
             .into_response();
     };
 
+    if let Some(id) = &payload.recovery_id {
+        if !matches!(state.db.folder_recovery(),Ok(Some(row)) if row["run_id"]==*id) {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"detail":"Задание уже изменилось. Обновите страницу."})),
+            )
+                .into_response();
+        }
+    }
     let source_dir = unwrap_source_folder(Path::new(payload.folder_path.trim()));
     if !state.allowed_roots.is_within_allowed_roots(&source_dir) {
         return (
@@ -2854,6 +2900,21 @@ pub async fn translate_folder(
     reset_flags(&state);
     let init_run_id = next_run_id();
     let init_cloud_only = cfg.cloud_only_no_local_fallback;
+    // Persist only typed request fields. Never store AppConfig (it contains credentials).
+    let mut recovery = json!(payload);
+    recovery["folder_path"] = json!(source_dir);
+    recovery["target_lang"] = json!(t_lang);
+    recovery["ollama_model"] = json!(init_model);
+    recovery["translation_profile"] = json!(cfg.translation_profile);
+    recovery["selected_files"] = json!(images
+        .iter()
+        .filter_map(|p| p.file_name()?.to_str())
+        .collect::<Vec<_>>());
+    if let Err(e) = state.db.begin_folder(&init_run_id, &recovery, total_images) {
+        return store::failure(format!(
+            "Не удалось сохранить параметры восстановления: {e}"
+        ));
+    }
 
     // КРИТИЧНО: выставляем статус `running` СИНХРОННО ДО возврата HTTP 200,
     // чтобы мгновенное подключение браузера к `/folder_stream` и `/folder_status` не увидела старый `idle`/`completed`!
@@ -2917,7 +2978,9 @@ pub async fn translate_folder(
     let run_id = init_run_id.clone();
     tokio::spawn(async move {
         let _slot = slot;
-        if let Err(err) = run_chapter(st_bg.clone(), batch_opts, run_id, Some(payload)).await {
+        if let Err(err) =
+            run_chapter(st_bg.clone(), batch_opts, run_id.clone(), Some(payload)).await
+        {
             tracing::error!("Ошибка фонового перевода папки: {}", err);
             push_folder_state(&st_bg, |j| {
                 j.status = "error".to_string();
@@ -2925,6 +2988,9 @@ pub async fn translate_folder(
                 j.message = err.clone();
                 j.logs.push(format!("[ERR] {err}"));
             });
+        }
+        if let Err(e) = st_bg.db.finish_folder(&run_id) {
+            tracing::warn!("Не удалена запись восстановления: {e}");
         }
     });
 
@@ -3307,10 +3373,7 @@ pub async fn page_blocks(
         let rgb = image::open(&src_clone)
             .map_err(|e| format!("Ошибка чтения изображения: {e}"))?
             .into_rgb8();
-        let _device = st_ocr
-            .translator
-            .llamacpp()
-            .acquire_device_blocking("Глава · OCR");
+        let _device = st_ocr.admit_onnx("Глава · OCR", crate::resources::Engine::Ocr)?;
         let mut g = st_ocr.ocr_engine.lock().unwrap_or_else(|e| e.into_inner());
         if g.is_none() {
             let eng = RustOcrEngine::load(&st_ocr.base_dir, true).map_err(|e| e.to_string())?;
@@ -3514,10 +3577,7 @@ pub async fn translate_manual_region(
             if !supplied_clone.is_empty() {
                 return Ok((supplied_clone, clamped, is_closed_bubble));
             }
-            let _device = st_ocr
-                .translator
-                .llamacpp()
-                .acquire_device_blocking("Глава · OCR");
+            let _device = st_ocr.admit_onnx("Глава · OCR", crate::resources::Engine::Ocr)?;
             let mut g = st_ocr.ocr_engine.lock().unwrap_or_else(|e| e.into_inner());
             if g.is_none() {
                 let eng = RustOcrEngine::load(&st_ocr.base_dir, true).map_err(|e| e.to_string())?;
@@ -3676,10 +3736,7 @@ pub async fn translate_manual_region(
             .into_rgb8();
         let src_str = src_p.to_string_lossy().to_string();
         let mtime = file_stamp_ns(&src_p);
-        let _device = st_clone
-            .translator
-            .llamacpp()
-            .acquire_device_blocking("Глава · очистка");
+        let _device = st_clone.admit_onnx("Глава · очистка", crate::resources::Engine::Cleaner)?;
         let mut cguard = st_clone
             .cleaner_engine
             .lock()

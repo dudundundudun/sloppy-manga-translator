@@ -1272,6 +1272,12 @@ async fn immediate_stop_survives_worker_startup() {
         )
         .await;
     assert!(r["run_id"].is_string());
+    let recovery = c.state.db.folder_recovery().unwrap().unwrap();
+    assert_eq!(recovery["run_id"], r["run_id"]);
+    assert_eq!(recovery["request"]["selected_files"], json!(["1.png"]));
+    let restored: TranslateFolderPayload =
+        serde_json::from_value(recovery["request"].clone()).unwrap();
+    assert_eq!(restored.target_lang.as_deref(), Some("en"));
     c.api("/folder_stop", Value::Null).await;
     let _finished = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -1280,8 +1286,79 @@ async fn immediate_stop_survives_worker_startup() {
     .await
     .unwrap();
     let job = c.state.folder_job.read().unwrap();
+    assert!(c.state.db.folder_recovery().unwrap().is_none());
     assert_eq!(job.status, "stopped");
     assert_eq!(job.live["run_id"], r["run_id"]);
     assert!(job.failed_files.is_empty());
     assert_eq!(job.done, 0);
+}
+
+#[tokio::test]
+async fn gpu_reserve_is_saved_without_interrupting_the_device_queue() {
+    let c = Chapter::new("reserve");
+    let manager = c.state.translator.llamacpp();
+    assert_eq!(manager.reserve_mib(), 2048);
+    let _lease = manager.acquire_device("Контрольный запрос").await;
+    for (input, expected) in [
+        (4096, 4096),
+        (3072, 3072),
+        (512, 1024),
+        (9500, 8192),
+        (2048, 2048),
+    ] {
+        let result = c
+            .api("/settings", json!({"llamacpp_reserve_mib":input}))
+            .await;
+        assert_eq!(result["llamacpp_reserve_mib"], expected);
+        assert_eq!(manager.reserve_mib(), expected);
+        assert_eq!(
+            manager.device_status().owner.as_deref(),
+            Some("Контрольный запрос")
+        );
+        let cfg = c.state.config.read().unwrap().clone();
+        cfg.save_to_config_json(&c.root).unwrap();
+        assert_eq!(
+            miko_core::AppConfig::load_defaults_from_config_json(&c.root).llamacpp_reserve_mib,
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn recovery_survives_restart_and_ignores_stale_tabs() {
+    let mut c = Chapter::new("recovery");
+    let request = json!({"folder_path":c.src,"selected_files":["1.png"],"target_lang":"en","translation_profile":"local_only"});
+    {
+        let state = AppState::init(c.root.clone()).unwrap();
+        state.db.begin_folder("a", &request, 1).unwrap();
+        state.db.update_folder_progress("a", 1).unwrap();
+        state.db.update_folder_progress("a", 0).unwrap();
+    }
+    c.state = AppState::init(c.root.clone()).unwrap();
+    let (_, info) = c.send("GET", "/folder_recovery", Value::Null).await;
+    assert_eq!(info["request"], request);
+    assert_eq!(info["done"], 1);
+    let slot = c.state.folder_slot.lock().await;
+    assert_eq!(
+        c.request("/folder_recovery", json!({"run_id":"a"})).await.0,
+        409
+    );
+    drop(slot);
+    c.state.db.begin_folder("b", &request, 1).unwrap();
+    c.api("/folder_recovery", json!({"run_id":"a"})).await;
+    assert_eq!(
+        c.request(
+            "/translate_folder",
+            json!({"folder_path":c.src,"recovery_id":"a"})
+        )
+        .await
+        .0,
+        409
+    );
+    assert_eq!(
+        c.state.db.folder_recovery().unwrap().unwrap()["run_id"],
+        "b"
+    );
+    c.api("/folder_recovery", json!({"run_id":"b"})).await;
+    assert!(c.state.db.folder_recovery().unwrap().is_none());
 }

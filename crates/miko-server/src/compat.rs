@@ -605,10 +605,8 @@ pub async fn shorten_block_text(
             let ovf = payload.overflow_mode.unwrap_or(cfg.overflow_mode);
             match tokio::task::spawn_blocking(move || -> Result<_, String> {
                 let rgb = image::open(&src_p).map_err(|e| e.to_string())?.to_rgb8();
-                let _device = st_clone
-                    .translator
-                    .llamacpp()
-                    .acquire_device_blocking("Редактор · очистка");
+                let _device =
+                    st_clone.admit_onnx("Редактор · очистка", crate::resources::Engine::Cleaner)?;
                 let mut cguard = st_clone
                     .cleaner_engine
                     .lock()
@@ -1173,10 +1171,8 @@ pub async fn chapter_qa_autofix(
         let source_stamp = store::stamp(&src_p);
         match tokio::task::spawn_blocking(move || -> Result<(), String> {
             let rgb = image::open(&src_p).map_err(|e| e.to_string())?.to_rgb8();
-            let _device = st_cr
-                .translator
-                .llamacpp()
-                .acquire_device_blocking("Редактор · очистка");
+            let _device =
+                st_cr.admit_onnx("Редактор · очистка", crate::resources::Engine::Cleaner)?;
             let mut cg = st_cr
                 .cleaner_engine
                 .lock()

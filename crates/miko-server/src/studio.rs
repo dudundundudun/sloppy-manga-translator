@@ -420,10 +420,8 @@ pub async fn retranslate_single_block(
             .to_rgb8();
         let src_str = src_p.to_string_lossy().to_string();
         let mtime = file_stamp_ns(&src_p);
-        let _device = st_clone
-            .translator
-            .llamacpp()
-            .acquire_device_blocking("Страница · очистка");
+        let _device =
+            st_clone.admit_onnx("Страница · очистка", crate::resources::Engine::Cleaner)?;
         let mut cguard = st_clone
             .cleaner_engine
             .lock()
@@ -722,10 +720,7 @@ async fn run_full_rgb_pipeline(
     let rgb_ocr = rgb.clone();
     let min_tlen = min_text_length.max(1);
     let ocr_res = tokio::task::spawn_blocking(move || {
-        let _device = st_ocr
-            .translator
-            .llamacpp()
-            .acquire_device_blocking("Страница · OCR");
+        let _device = st_ocr.admit_onnx("Страница · OCR", crate::resources::Engine::Ocr)?;
         let mut guard = st_ocr.ocr_engine.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             let eng = RustOcrEngine::load(&st_ocr.base_dir, true).map_err(|e| e.to_string())?;
@@ -836,10 +831,8 @@ async fn run_full_rgb_pipeline(
     let (rendered_img, clean_ep, blocks_out, clean_ms, render_ms) =
         tokio::task::spawn_blocking(move || -> Result<_, String> {
             let clean_start = Instant::now();
-            let _device = st_cr
-                .translator
-                .llamacpp()
-                .acquire_device_blocking("Страница · очистка");
+            let _device =
+                st_cr.admit_onnx("Страница · очистка", crate::resources::Engine::Cleaner)?;
             let mut cguard = st_cr
                 .cleaner_engine
                 .lock()
@@ -1484,10 +1477,8 @@ pub async fn save_edited_page(
         let src_str = src_clone.to_string_lossy().to_string();
         let mtime = file_stamp_ns(&src_clone);
 
-        let _device = st_clone
-            .translator
-            .llamacpp()
-            .acquire_device_blocking("Страница · очистка");
+        let _device =
+            st_clone.admit_onnx("Страница · очистка", crate::resources::Engine::Cleaner)?;
         let mut cguard = st_clone
             .cleaner_engine
             .lock()

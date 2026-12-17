@@ -1026,5 +1026,31 @@ async function testUiAccessibilityAndModals() {
   assert(extContent.includes('startsWith("llamacpp::")'));
 }
 
+{
+  const fields = {};
+  const ctx = {document:{getElementById:id=>fields[id]??={style:{},focus(){}}},switchSettingsTab:()=>{}};
+  vm.runInNewContext(excerpt("    function syncReserveMode(", "    async function refreshResources(")
+    + excerpt("    function recoveryPayload(", "    async function offerRecovery("),ctx);
+  for(const value of [2048,3072,4096,5632]){
+    ctx.syncReserveMode(value);
+    assert.equal(ctx.readReserveMib(),value);
+    assert.equal(fields["reserve-custom"].hidden,value!==5632);
+  }
+  fields["reserve-mib"].value="9000";
+  assert.throws(()=>ctx.readReserveMib(),/8192/);
+  ctx.renderResources({ts:Date.now()/1000,gpu:{free_mib:1536,total_mib:16384},pressure:"low"});
+  assert.equal(fields["gpu-memory"].value,14848);
+  assert.match(fields["gpu-policy"].textContent,/Мало памяти/);
+  ctx.renderResources(null);
+  assert.equal(fields["gpu-live"].hidden,true);
+  const job={run_id:"r",request:{force_retranslate:true,selected_files:["2.png"],translation_profile:"local_only"}};
+  const resume=ctx.recoveryPayload(job,false);
+  assert.equal(resume.skip_existing,true);
+  assert.equal(resume.force_retranslate,false);
+  assert.equal(resume.translation_profile,"local_only");
+  assert.deepEqual(resume.selected_files,["2.png"]);
+  assert.equal(ctx.recoveryPayload(job,true).force_retranslate,true);
+}
+
 const watchdog=setTimeout(()=>{throw Error("UI test timeout");},15000);
 Promise.all([testSavedPage(), testMonitor(), testFolderRecovery(), testModelCatalogAndQwen4(), testEditor(), testChapterEditor(), testChapterFont(), testReadings(), testExtension(), testUiAccessibilityAndModals()]).then(()=>console.log("OK: SSE and polling, folder recovery, Qwen4 catalog, draft protection, editor, kana and kanji, chapter import and render, find, reports, extension, UI accessibility, modals, syntax and unique IDs")).catch(e=>{console.error(e);process.exitCode=1}).finally(()=>clearTimeout(watchdog));

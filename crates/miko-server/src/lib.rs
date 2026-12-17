@@ -9,6 +9,8 @@ mod job_progress;
 pub mod llm_hub;
 mod page_store;
 mod readings;
+mod resources;
+pub use resources::start as start_resource_monitor;
 pub mod studio;
 mod translation;
 mod updates;
@@ -62,6 +64,8 @@ pub struct AppState {
     pub persist_config: bool,
     pub started_at: Instant,
     pub startup_ms: u128,
+    resources: RwLock<Value>,
+    memory_event: Mutex<Option<&'static str>>,
     pub db: StudioDb,
     pub config: RwLock<AppConfig>,
     pub folder_job: RwLock<FolderJobState>,
@@ -116,6 +120,9 @@ impl AppState {
         let startup_ms = t0.elapsed().as_millis();
         let renderer = Arc::new(RustRendererEngine::new(base_dir.join("fonts")));
         let translator = Arc::new(RustTranslator::with_base_dir(None, Some(base_dir.clone())));
+        translator
+            .llamacpp()
+            .set_reserve_mib(cfg.llamacpp_reserve_mib);
         translator.set_local_runtime_options(cfg.local_num_ctx, cfg.llamacpp_n_cpu_moe);
 
         Ok(Arc::new(Self {
@@ -123,6 +130,8 @@ impl AppState {
             persist_config: true,
             started_at: t0,
             startup_ms,
+            resources: Default::default(),
+            memory_event: Default::default(),
             db,
             config: RwLock::new(cfg),
             folder_job: RwLock::new(FolderJobState::default()),
@@ -168,12 +177,17 @@ impl AppState {
         let startup_ms = t0.elapsed().as_millis();
         let renderer = Arc::new(RustRendererEngine::new(base_dir.join("fonts")));
         let translator = Arc::new(RustTranslator::with_base_dir(None, Some(base_dir.clone())));
+        translator
+            .llamacpp()
+            .set_reserve_mib(cfg.llamacpp_reserve_mib);
         translator.set_local_runtime_options(cfg.local_num_ctx, cfg.llamacpp_n_cpu_moe);
         Ok(Arc::new(Self {
             base_dir,
             persist_config: false,
             started_at: t0,
             startup_ms,
+            resources: Default::default(),
+            memory_event: Default::default(),
             db,
             config: RwLock::new(cfg),
             folder_job: RwLock::new(FolderJobState::default()),
@@ -409,6 +423,7 @@ struct HealthResponse {
     cloud_fallback_model: String,
     ultra_proofread_mode: String,
     local_num_ctx: u32,
+    llamacpp_reserve_mib: u32,
     llamacpp_n_cpu_moe: u32,
     has_hf_token: bool,
     masked_hf_token: String,
@@ -639,6 +654,7 @@ async fn health_check(State(state): State<Arc<AppState>>) -> Json<HealthResponse
         cloud_fallback_model: cfg.cloud_fallback_model,
         ultra_proofread_mode: cfg.ultra_proofread_mode,
         local_num_ctx: cfg.local_num_ctx,
+        llamacpp_reserve_mib: cfg.llamacpp_reserve_mib,
         llamacpp_n_cpu_moe: cfg.llamacpp_n_cpu_moe,
         has_hf_token: !cfg.hf_token.trim().is_empty(),
         masked_hf_token: mask_api_key(Some(&cfg.hf_token)),
@@ -1009,6 +1025,7 @@ struct SettingsPayload {
     cloud_fallback_model: Option<String>,
     ultra_proofread_mode: Option<String>,
     local_num_ctx: Option<u32>,
+    llamacpp_reserve_mib: Option<u32>,
     llamacpp_n_cpu_moe: Option<u32>,
     hf_token: Option<String>,
     clear_hf_token: Option<bool>,
@@ -1131,6 +1148,9 @@ async fn update_settings(
     if let Some(v) = payload.ultra_proofread_mode {
         cfg.ultra_proofread_mode = v;
     }
+    if let Some(v) = payload.llamacpp_reserve_mib {
+        cfg.llamacpp_reserve_mib = v.clamp(1024, 8192);
+    }
     if let Some(v) = payload.local_num_ctx {
         cfg.local_num_ctx = v.clamp(1024, 32768);
     }
@@ -1213,6 +1233,10 @@ async fn update_settings(
     state
         .translator
         .set_local_runtime_options(cfg.local_num_ctx, cfg.llamacpp_n_cpu_moe);
+    state
+        .translator
+        .llamacpp()
+        .set_reserve_mib(cfg.llamacpp_reserve_mib);
     *stored = cfg;
     let cfg = &*stored;
 
@@ -1242,6 +1266,7 @@ async fn update_settings(
         "has_unsloth_key": !cfg.unsloth_api_key.trim().is_empty(),
         "masked_api_key": mask_api_key(Some(&cfg.unsloth_api_key)),
         "local_num_ctx": cfg.local_num_ctx,
+        "llamacpp_reserve_mib": cfg.llamacpp_reserve_mib,
         "llamacpp_n_cpu_moe": cfg.llamacpp_n_cpu_moe,
         "has_hf_token": !cfg.hf_token.trim().is_empty(),
         "masked_hf_token": mask_api_key(Some(&cfg.hf_token)),
@@ -1811,22 +1836,20 @@ async fn run_ocr_rust(
     let st_clone = state.clone();
 
     let res = tokio::task::spawn_blocking(move || {
-        let _device = st_clone
-            .translator
-            .llamacpp()
-            .acquire_device_blocking("Студия · OCR");
+        let _device = st_clone.admit_onnx("Студия · OCR", crate::resources::Engine::Ocr)?;
         let mut guard = st_clone
             .ocr_engine
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
-            let eng = RustOcrEngine::load(&st_clone.base_dir, true)?;
+            let eng = RustOcrEngine::load(&st_clone.base_dir, true).map_err(|e| e.to_string())?;
             *guard = Some(eng);
         }
         guard
             .as_mut()
             .expect("initialized")
             .process_image_path(&img_owned, &opts)
+            .map_err(|e| e.to_string())
     })
     .await;
 
@@ -1939,10 +1962,7 @@ async fn run_clean_rust(
         let blocks = match supplied_blocks {
             Some(b) if !b.is_empty() => b,
             _ => {
-                let _device = st_clone
-                    .translator
-                    .llamacpp()
-                    .acquire_device_blocking("Студия · OCR");
+                let _device = st_clone.admit_onnx("Студия · OCR", crate::resources::Engine::Ocr)?;
                 let mut ocr_guard = st_clone
                     .ocr_engine
                     .lock()
@@ -1961,10 +1981,7 @@ async fn run_clean_rust(
             }
         };
 
-        let _device = st_clone
-            .translator
-            .llamacpp()
-            .acquire_device_blocking("Студия · очистка");
+        let _device = st_clone.admit_onnx("Студия · очистка", crate::resources::Engine::Cleaner)?;
         let mut clean_guard = st_clone
             .cleaner_engine
             .lock()
@@ -2027,7 +2044,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/mascot_fox.png", get(serve_mascot_fox))
         .route("/mascot_fox_sprites.png", get(serve_mascot_fox_sprites))
         .route("/health", get(health_check))
+        .route("/resources", get(resources::status))
         .route("/models", get(get_models))
+        .route(
+            "/folder_recovery",
+            get(folder_job::folder_recovery).post(folder_job::dismiss_recovery),
+        )
         .route("/folder_status", get(get_folder_status))
         .route("/folder_stream", get(stream_folder_status))
         .route("/glossary", get(get_glossary).post(save_glossary))

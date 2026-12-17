@@ -2,6 +2,7 @@ pub mod canon;
 pub mod chapter;
 pub mod client;
 pub mod fast_dict;
+pub mod gpu;
 pub mod jmnedict;
 pub mod llamacpp;
 pub mod local_models;

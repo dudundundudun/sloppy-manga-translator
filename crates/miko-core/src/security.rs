@@ -17,6 +17,8 @@ pub const PRIVILEGED_ENDPOINTS: &[&str] = &[
     "/retranslate_single_block",
     "/auto_diamond_wrap",
     "/shorten_block_text",
+    "/resources",
+    "/folder_recovery",
     "/folder_status",
     "/folder_report",
     "/ux_telemetry/record",

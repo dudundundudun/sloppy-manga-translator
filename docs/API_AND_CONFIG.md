@@ -32,6 +32,8 @@
 | `POST` | `/folder_inspect` | `folder_job::folder_inspect` | Сканирует папку манги: список страниц, статус перевода (по манифесту + файлам), пути вывода |
 | `POST` | `/translate_folder` | `folder_job::translate_folder` | Запуск фонового пакетного перевода папки (`skip_existing`, `target_lang`, `force_retranslate` и др.) |
 | `POST` | `/folder_render` | `chapter_book::render_folder` | Перерисовать сохранённые переводы с выбранным шрифтом без OCR, перевода и вычитки |
+| `GET` | `/resources` | `resources::status` | Последний локальный снимок GPU, ОЗУ, очереди и резерва |
+| `GET` / `POST` | `/folder_recovery` | `folder_job::{folder_recovery,dismiss_recovery}` | Незавершённая глава или снятие напоминания по run_id |
 | `GET` | `/folder_status` | `get_folder_status` | Текущий JSON-снимок задачи (`status`, `done`, `total`, `phase`, `live`, `logs`) |
 | `GET` | `/folder_stream` | `stream_folder_status` | SSE-поток обновлений `FolderJobState` в реальном времени |
 | `POST` | `/folder_stop` | `folder_job::folder_stop` | Немедленная безопасная пауза (`folder_stop_notify`) с сохранением кэша |
@@ -132,6 +134,9 @@
 
 ### Сохранение и продолжение перевода
 
+- После аварии `GET /folder_recovery` возвращает `run_id, request, done, total`. Пока занята очередь главы или нет записи, ответ равен `null`. После подтверждения интерфейс заново открывает папку через `/open_folder_path` и передаёт `recovery_id` в `POST /translate_folder`. Устаревший запуск получает 409. Для продолжения используются исходные имена файлов, `skip_existing=true` и `force_retranslate=false`. Для повтора с начала флаги обратные. `POST /folder_recovery` с полем `run_id` убирает только напоминание. Новое задание заменяет предыдущую запись.
+- `/resources` и `/folder_recovery` защищены проверками локальных заголовков. В `/resources` доступны `ts` (Unix), `gpu` (total_mib, free_mib, temp_c, watts, load_pct, ram_used_mib, ram_total_mib), `pressure, reserve_mib, active_reserve_mib, operation, queue, stage, model, action, logging`. Недоступные показания равны `null`. Сервер пишет `logs/gpu.jsonl` и один архив `gpu.previous.jsonl` по 25 МиБ. Поле `error` отражает распознанные признаки ошибок памяти или CUDA в последних сообщениях главы. Текст запросов и ключи в журнал не включаются.
+
 - При пакетной обработке `page_store` сначала сохраняет контрольную точку с текстом. Изображения готовятся во временных файлах. На группу до восьми страниц выполняется одна замена манифеста с резервной копией. Группа закрывается и раньше, если после очередной страницы прошло две секунды. Конфликт ревизии или исходника затрагивает только соответствующую страницу.
 
 - Ответ запуска папки содержит также `batch_pages` (1–100) и `pipeline_mode`. Запланированные пачки могут отличаться по размеру при балансировке последних страниц. Максимум 100 страниц.
@@ -207,6 +212,7 @@
   - `cloud_fallback_model`: резервная облачная модель (`"auto"`)
   - `preflight_nsfw_split` (`bool`): отправлять явные 18+ фразы сразу на локальную модель, остальное — в облако
   - `cloud_only_no_local_fallback` (`bool`): запретить откат на локальную модель
+  - `llamacpp_reserve_mib` (1024–8192, по умолчанию 2048) задаёт цель `--fit-target` при следующем обращении к llama.cpp. Профили интерфейса используют 2048, 3072 и 4096 МиБ. В старых сборках без `--fit` поле `active_reserve_mib` равно `null`. Изменение настройки не прерывает активный запрос.
   - `local_num_ctx` (`u32`, по умолчанию `8192`): размер контекста для `llama.cpp` / Ollama
   - `llamacpp_n_cpu_moe` (`u32`, `0` = авто): число MoE-слоёв на CPU для `llama-server`
 - **Качество перевода, промпты и канон:**
@@ -245,3 +251,4 @@
 3. `page_states (page_key PK, clean_state_hash, blocks_json, updated_at)` — дополнительная копия для пакетных и ручных сохранений. Ключ `v2` включает язык, размер файла, время изменения и путь. `/page_blocks` берёт блоки из манифеста нужной главы. Старые записи SQLite по одному пути не используются.
 4. `canon_overrides (lang, id, json, enabled, updated_at, PK(lang, id))` — пользовательские правки встроенного 18+ канона.
 5. `cache_maintenance (name PK, version)` — версия проверки сохранённых переводов. При запуске `purge_refusal_cache` обрабатывает старые строки по 512 в одной транзакции и после успеха записывает `refusals` с версией 1. При изменении правил очистки нужно увеличить `POLICY` в `storage.rs`.
+6. `folder_recovery (slot PK, run_id, request, done, total)` хранит одну запись последнего активного перевода папки через HTTP. При штатном завершении фоновой задачи запись удаляется.

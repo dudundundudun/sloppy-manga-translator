@@ -61,6 +61,11 @@ impl StudioDb {
                  note TEXT NOT NULL DEFAULT '',
                  PRIMARY KEY (scope, src)
              );
+             CREATE TABLE IF NOT EXISTS folder_recovery (
+                 slot INTEGER PRIMARY KEY CHECK(slot=1),
+                 run_id TEXT NOT NULL, request TEXT NOT NULL,
+                 done INTEGER NOT NULL, total INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS page_states (
                  page_key TEXT PRIMARY KEY,
                  clean_state_hash TEXT NOT NULL DEFAULT '',
@@ -79,6 +84,65 @@ impl StudioDb {
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    pub fn begin_folder(
+        &self,
+        id: &str,
+        request: &serde_json::Value,
+        total: usize,
+    ) -> Result<(), StorageError> {
+        self.conn.lock().map_err(|_|StorageError::LockPoisoned)?.execute(
+            "INSERT OR REPLACE INTO folder_recovery(slot,run_id,request,done,total) VALUES(1,?1,?2,0,?3)",
+            params![id,request.to_string(),total])?;
+        Ok(())
+    }
+
+    pub fn update_folder_progress(&self, id: &str, done: usize) -> Result<(), StorageError> {
+        self.conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?
+            .execute(
+                "UPDATE folder_recovery SET done=max(done,?2) WHERE run_id=?1",
+                params![id, done],
+            )?;
+        Ok(())
+    }
+
+    pub fn folder_recovery(&self) -> Result<Option<serde_json::Value>, StorageError> {
+        use rusqlite::OptionalExtension;
+        let row = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?
+            .query_row(
+                "SELECT run_id,request,done,total FROM folder_recovery WHERE slot=1",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, usize>(2)?,
+                        r.get::<_, usize>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((id, request, done, total)) = row else {
+            return Ok(None);
+        };
+        let request: serde_json::Value = serde_json::from_str(&request)?;
+        Ok(Some(
+            serde_json::json!({"run_id":id,"request":request,"done":done,"total":total}),
+        ))
+    }
+
+    pub fn finish_folder(&self, id: &str) -> Result<(), StorageError> {
+        self.conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?
+            .execute("DELETE FROM folder_recovery WHERE run_id=?1", [id])?;
+        Ok(())
     }
 
     fn unix_ts() -> i64 {

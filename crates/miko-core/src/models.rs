@@ -368,6 +368,10 @@ fn default_lookahead_lines() -> u32 {
     4
 }
 
+fn default_reserve_mib() -> u32 {
+    2048
+}
+
 fn default_local_num_ctx() -> u32 {
     8192
 }
@@ -425,6 +429,8 @@ pub struct AppConfig {
     pub ultra_proofread_mode: String,
     #[serde(default = "default_local_num_ctx")]
     pub local_num_ctx: u32,
+    #[serde(default = "default_reserve_mib")]
+    pub llamacpp_reserve_mib: u32,
     #[serde(default)]
     pub llamacpp_n_cpu_moe: u32,
     #[serde(skip_serializing, default)]
@@ -544,6 +550,7 @@ impl AppConfig {
             cloud_fallback_model: "auto".to_string(),
             ultra_proofread_mode: "selective".to_string(),
             local_num_ctx: default_local_num_ctx(),
+            llamacpp_reserve_mib: default_reserve_mib(),
             llamacpp_n_cpu_moe: 0,
             hf_token: String::new(),
             ui_settings: serde_json::json!({}),
@@ -703,6 +710,10 @@ impl AppConfig {
             obj.insert(
                 "local_num_ctx".into(),
                 serde_json::json!(self.local_num_ctx),
+            );
+            obj.insert(
+                "llamacpp_reserve_mib".into(),
+                serde_json::json!(self.llamacpp_reserve_mib),
             );
             obj.insert(
                 "llamacpp_n_cpu_moe".into(),
@@ -913,6 +924,9 @@ impl AppConfig {
         }
         if let Some(v) = pick_u32("local_num_ctx") {
             cfg.local_num_ctx = v.clamp(1024, 32768);
+        }
+        if let Some(v) = pick_u32("llamacpp_reserve_mib") {
+            cfg.llamacpp_reserve_mib = v.clamp(1024, 8192);
         }
         if let Some(v) = pick_u32("llamacpp_n_cpu_moe") {
             cfg.llamacpp_n_cpu_moe = v.clamp(0, 128);

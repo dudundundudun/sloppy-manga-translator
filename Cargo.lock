@@ -866,6 +866,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "libloading",
  "miko-core",
  "regex",
  "reqwest",

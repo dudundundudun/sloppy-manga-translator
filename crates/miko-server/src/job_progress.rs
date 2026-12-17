@@ -26,11 +26,20 @@ pub(crate) fn next_run_id() -> String {
 }
 
 pub fn push_folder_state(state: &AppState, mutator: impl FnOnce(&mut FolderJobState)) {
+    let progress;
     let mut new_log_entries: Vec<String> = Vec::new();
     {
         let mut job = state.folder_job.write().unwrap_or_else(|e| e.into_inner());
         let prev_len = job.logs.len();
+        let before = job.done;
         mutator(&mut job);
+        progress = if job.done > before {
+            job.live["run_id"]
+                .as_str()
+                .map(|id| (id.to_owned(), job.done))
+        } else {
+            None
+        };
         job.sequence = job.sequence.wrapping_add(1);
         if job.logs.len() > prev_len {
             new_log_entries.extend(job.logs[prev_len..].iter().cloned());
@@ -42,6 +51,11 @@ pub fn push_folder_state(state: &AppState, mutator: impl FnOnce(&mut FolderJobSt
         if job.logs.len() > MAX_JOB_LOGS {
             let drain_n = job.logs.len() - MAX_JOB_LOGS;
             job.logs.drain(0..drain_n);
+        }
+    }
+    if let Some((id, done)) = progress {
+        if let Err(e) = state.db.update_folder_progress(&id, done) {
+            tracing::warn!("Не сохранён счётчик главы: {e}");
         }
     }
     for entry in new_log_entries {

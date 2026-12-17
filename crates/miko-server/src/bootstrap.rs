@@ -1363,10 +1363,7 @@ async fn verify_installation(
     let st = state.clone();
     let gpu = profile == "cuda";
     tokio::task::spawn_blocking(move || {
-        let _device = st
-            .translator
-            .llamacpp()
-            .acquire_device_blocking("Проверка ONNX");
+        let _device = st.admit_onnx("Проверка ONNX", crate::resources::Engine::Verify)?;
         if st.bootstrap_cancel_flag.load(Ordering::SeqCst) {
             return Err("CANCELLED".into());
         }

@@ -11,7 +11,7 @@
 | :--- | :--- | :--- |
 | `AGENTS.md` *(this file)* | Fast onboarding, build/test commands, invariants, crate map | Always first |
 | `PROJECT_CONTEXT.md` | Full architecture, end-to-end pipeline, crate module map, `web_studio.html` line index, runtime assets, known quirks | Before modifying pipeline, Rust crates, or UI |
-| `docs/API_AND_CONFIG.md` | All 81 Axum HTTP routes, security rules, CLI flags, `AppConfig`, `TextBlock`, SQLite schema | Before touching API routes, config, DB, or extension |
+| `docs/API_AND_CONFIG.md` | All 83 Axum HTTP routes, security rules, CLI flags, `AppConfig`, `TextBlock`, SQLite schema | Before touching API routes, config, DB, or extension |
 | `docs/RECENT_CHANGES.md` | Reverse-chronological technical changelog (Nov–Dec 2026) + update template | To see latest commits and record your own changes |
 | `GGUF-модели для перевода манги.md` / `Локальные LLM для перевода манги.md` | Late-2026 local LLM & GGUF benchmarks for JA→EN/RU manga | Only when tuning local LLM catalog or defaults |
 
@@ -37,7 +37,7 @@
 | `miko-cleaner` | Hybrid bubble/text cleaning (`CLEAN_ALGO_VERSION = "rust_lama_v5"`): `comic_text_segmenter.onnx` + `anime_lama.onnx` + pure-Rust CV (Laplace-SOR, Hermite wall bridge, distance transform) + WebP disk cache | `engine.rs`, `lama.rs`, `segmenter.rs`, `cv.rs`, `cache.rs`, `disk_cache.rs` |
 | `miko-translator` | Hybrid Cloud / `llama.cpp` / Ollama client, dynamic local mega-batching, `llama-server` process & Win32 Job Object manager, `ChapterAnalysis` prepass, `canon_en_adult.json`, `fandom_names.json`, QA linter, local model catalog | `client.rs`, `llamacpp.rs`, `local_models.rs`, `prompts.rs`, `chapter.rs`, `canon.rs`, `names.rs`, `readings.rs`, `qa_lint.rs` |
 | `miko-renderer` | Pure-Rust `ab_glyph` comic typesetting: polygon/cavity-aware layout, role harmonization, auto-rescue pass, anamorphic condensing, comic syllabification, outline/halo painter | `engine.rs`, `layout.rs`, `typography.rs`, `painter.rs`, `transform.rs`, `lib.rs` |
-| `miko-server` | Axum server & `miko-studio-rs` CLI binary: all 81 routes, folder batch orchestrator + SSE live monitor, page editor API, Hugging Face / Ollama / `llama.cpp` hub, ONNX bootstrapper, fonts, native Win32 dialogs | `lib.rs`, `main.rs`, `folder_job.rs`, `folder_index.rs`, `batch_plan.rs`, `job_progress.rs`, `page_store.rs`, `translation.rs`, `readings.rs`, `studio.rs`, `chapter_book.rs`, `web_jobs.rs`, `llm_hub.rs`, `bootstrap.rs`, `verification.rs`, `updates.rs`, `compat.rs`, `fonts.rs`, `win_dialog.rs` |
+| `miko-server` | Axum server & `miko-studio-rs` CLI binary: all 83 routes, folder batch orchestrator + SSE live monitor, page editor API, Hugging Face / Ollama / `llama.cpp` hub, ONNX bootstrapper, fonts, native Win32 dialogs | `lib.rs`, `main.rs`, `folder_job.rs`, `folder_index.rs`, `batch_plan.rs`, `job_progress.rs`, `page_store.rs`, `translation.rs`, `readings.rs`, `studio.rs`, `chapter_book.rs`, `web_jobs.rs`, `llm_hub.rs`, `bootstrap.rs`, `verification.rs`, `updates.rs`, `compat.rs`, `fonts.rs`, `win_dialog.rs` |
 
 ---
 
@@ -83,7 +83,7 @@ cargo build --release -p miko-server
 7. **Target-Language Skip Parity:** Automatic OCR/batch flows skip text already in the target language (`is_text_already_in_target_lang`, e.g. English signage in EN mode), and `compute_clean_state_hash_opts` MUST stay in sync with `RustCleanerEngine`. Explicit manual user actions MUST set `bypass_target_lang_skip = true`.
 8. **Page persistence:** Use `miko-server/src/page_store.rs` for revision checks, batch checkpoints and publication. Keep `expected_revision` tied to the displayed blocks. Never overwrite the manifest with an old copy or discard pending editor changes on a failed save. Validate every page in a group independently. Keep the editor's blocks paired with their revision when applying progress snapshots.
 9. **Zero Clippy Warnings & Passing Tests:** Before concluding any Rust code task, run both `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`.
-10. **Model lifecycle:** Hold the manager's device lease across llama.cpp startup, requests and retries. Use the same queue for ONNX workers and model changes. Acquire it before engine locks. Check candidates in staging and retain rollback copies. Count ONNX readiness only from a matching checksum and successful execution report.
+10. **Model lifecycle:** Hold the manager's device lease across llama.cpp startup, requests and retries. Use the same queue for ONNX workers and model changes. In server workers use AppState::admit_onnx for the memory check under the device lease. Acquire it before engine locks. Check candidates in staging and retain rollback copies. Count ONNX readiness only from a matching checksum and successful execution report.
 
 ---
 

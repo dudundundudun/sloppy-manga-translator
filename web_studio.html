@@ -813,6 +813,21 @@
       50% { opacity: 0.45; transform: scale(0.82); }
     }
 
+    .gpu-panel { display:grid; gap:10px; font-size:13px; line-height:1.5; color:var(--text-secondary); }
+    .gpu-panel .section-title { margin-bottom:0; flex-wrap:wrap; }
+    .gpu-panel .gpu-strip, #gpu-live { font-variant-numeric:tabular-nums; color:var(--mint); overflow-wrap:anywhere; }
+    .gpu-panel progress { width:100%; height:8px; accent-color:var(--mint); }
+    .gpu-panel progress[hidden], #reserve-custom[hidden] { display:none; }
+    .gpu-panel .field-box { min-width:0; }
+    .gpu-panel small { font-size:12px; color:var(--text-muted); }
+    #gpu-live { font-size:11.5px; line-height:1.4; }
+    #resume-dialog { background:var(--surface-2); color:var(--text-primary); border:1px solid var(--border-soft); border-radius:20px; padding:24px; width:min(480px,94vw); margin:auto; box-shadow:0 24px 72px #0008; }
+    #resume-dialog::backdrop { background:#080612bc; }
+    #resume-dialog h2 { font-size:19px; margin:0 0 12px; }
+    #resume-dialog p { font-size:14px; line-height:1.55; overflow-wrap:anywhere; color:var(--text-secondary); }
+    #resume-dialog footer { display:flex; flex-wrap:wrap; gap:8px; margin-top:18px; }
+    #resume-dialog button { min-height:36px; font-size:13px; }
+    #resume-dialog button[value="resume"] { background:var(--mint); color:var(--surface-0); }
     .live-monitor-card {
       margin: 0;
       padding: 7px 9px;
@@ -5104,6 +5119,7 @@
             </div>
           </div>
                 <button type="button" class="lm-btn" id="lm-btn-resume" onclick="onPrimaryFolderButtonClick(true)" hidden>Продолжить с пропусков</button>
+          <div id="gpu-live" hidden></div>
           <div class="lm-compact-sub">
             <div class="lm-detail" id="lm-stage-detail">Ожидание запуска...</div>
             <span class="lm-inline-sse" id="lm-inline-sse" style="display:none;"></span>
@@ -5720,6 +5736,17 @@
   </div>
 
   <!-- ==================== FULLSCREEN STUDIO SETTINGS WORKSPACE (RUST v7) ==================== -->
+  <dialog id="resume-dialog" aria-labelledby="resume-title">
+    <h2 id="resume-title">Незавершённый перевод</h2>
+    <p id="resume-summary"></p>
+    <p>При продолжении студия проверит файлы и сохранённые реплики. Повторная обработка с начала может заменить готовые страницы.</p>
+    <form method="dialog"><footer>
+      <button class="romaji-copy-btn" value="resume" autofocus>Продолжить</button>
+      <button class="romaji-copy-btn" value="restart">Начать заново</button>
+      <button class="romaji-copy-btn" value="later">Позже</button>
+      <button class="romaji-copy-btn" value="dismiss" title="Убрать напоминание, сохранив файлы и переводы">Не напоминать</button>
+    </footer></form>
+  </dialog>
   <div class="modal-backdrop" id="settings-modal" onclick="if(event.target===this) toggleSettingsModal(false)">
     <div class="settings-modal" id="settings-modal-box" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
       <div class="modal-header">
@@ -6114,6 +6141,33 @@
 
             <!-- TAB 3: MY MODELS (CALM, UNCLUTTERED LOCAL MODELS) -->
             <div class="settings-tab-pane" id="tab-models">
+              <div class="section-box gpu-panel" data-search-tab="tab-models" data-search-keywords="память резерв стабильность производительность gpu vram видеокарта мониторинг температура журнал llama.cpp">
+                <div class="section-title">
+                  <span>Видеопамять</span>
+                  <button type="button" class="romaji-copy-btn" onclick="openLogsFolderInStudio()">Открыть журналы</button>
+                </div>
+                <strong id="gpu-name">Получаем показания…</strong>
+                <progress id="gpu-memory" aria-label="Занято видеопамяти" hidden></progress>
+                <div class="gpu-strip" id="gpu-stats"></div>
+                <div class="form-grid">
+                  <div class="field-box">
+                    <label for="reserve-mode">Резерв для llama.cpp</label>
+                    <select id="reserve-mode" onchange="syncReserveMode()">
+                      <option value="2048">2 ГиБ · Производительность</option>
+                      <option value="3072">3 ГиБ · Баланс</option>
+                      <option value="4096">4 ГиБ · Стабильность</option>
+                      <option value="custom">Задать вручную</option>
+                    </select>
+                  </div>
+                  <div class="field-box" id="reserve-custom" hidden>
+                    <label for="reserve-mib">Резерв в МиБ (1024–8192)</label>
+                    <input type="number" min="1024" max="8192" step="1" required id="reserve-mib" value="2048">
+                  </div>
+                </div>
+                <div id="gpu-policy"></div>
+                <small>После сохранения следующий локальный запрос перезагрузит модель, если резерв изменился. Это целевой запас. При большем значении перевод может идти медленнее. Для MoE при 3 ГиБ кэш экспертов на GPU уменьшается до 1 ГиБ, при 4 ГиБ отключается.</small>
+                <small id="gpu-log"></small>
+              </div>
               <div class="section-box" data-search-tab="tab-models" data-search-keywords="локальные модели ollama llamacpp gguf установленные выбрать фоллбэк 18+ удалить размер диск moe контекст">
                 <div class="section-title">
                   <span>Установленные модели</span>
@@ -11046,6 +11100,72 @@ Style & Localization Guidelines:
     } catch (_) {}
     syncOcrChoice();
 
+    function syncReserveMode(saved) {
+      const mode = document.getElementById("reserve-mode");
+      const field = document.getElementById("reserve-mib");
+      if (Number.isInteger(saved)) mode.value = [2048,3072,4096].includes(saved) ? String(saved) : "custom";
+      const custom = mode.value === "custom";
+      if (!custom || Number.isInteger(saved)) field.value = custom ? saved : mode.value;
+      document.getElementById("reserve-custom").hidden = !custom;
+      field.disabled = !custom;
+    }
+    function readReserveMib() {
+      const mode = document.getElementById("reserve-mode").value;
+      if (mode !== "custom") return Number(mode);
+      const value = Number(document.getElementById("reserve-mib").value);
+      if (!Number.isInteger(value) || value < 1024 || value > 8192) {
+        switchSettingsTab("tab-models");
+        document.getElementById("reserve-mib").focus();
+        throw new Error("Укажите целое число от 1024 до 8192 МиБ.");
+      }
+      return value;
+    }
+
+    function renderResources(data) {
+      const byId = id => document.getElementById(id);
+      const live = byId("gpu-live"), bar = byId("gpu-memory");
+      const g = data?.gpu;
+      const fresh = g && Math.abs(Date.now()/1000 - data.ts) < 10;
+      const hasMem = fresh && g.free_mib != null && g.total_mib > 0;
+      bar.hidden = live.hidden = !hasMem;
+      byId("gpu-name").textContent = fresh ? (g.name || "Нет данных NVIDIA") : "Монитор временно недоступен";
+      if (!fresh) {
+        for (const id of ["gpu-stats","gpu-policy","gpu-log"]) byId(id).textContent = "";
+        return;
+      }
+      const gib = n => (n / 1024).toLocaleString("ru-RU", {maximumFractionDigits:1});
+      const stats = [];
+      if (hasMem) {
+        bar.max = g.total_mib;
+        bar.value = g.total_mib - g.free_mib;
+        stats.push("VRAM " + gib(bar.value) + " / " + gib(bar.max) + " ГиБ");
+      }
+      if (g.load_pct != null) stats.push("GPU " + g.load_pct + "%");
+      if (g.temp_c != null) stats.push(g.temp_c + " °C");
+      if (g.watts != null) stats.push(g.watts + " Вт");
+      live.textContent = stats.join(" · ");
+      live.style.color = bar.style.accentColor = g.free_mib < 2048 ? "var(--amber)" : "var(--mint)";
+      if (g.ram_total_mib) stats.push("ОЗУ " + gib(g.ram_used_mib) + " / " + gib(g.ram_total_mib) + " ГиБ");
+      byId("gpu-stats").textContent = stats.join(" · ");
+      const policy = {normal:"Памяти достаточно", limited:"Освобождаем неактивные движки при смене задач",
+        low:"Мало памяти. Перед OCR и очисткой возможна выгрузка модели",
+        critical:"Меньше 1 ГиБ. Новые задачи ждут освобождения памяти",
+        unknown:"Автоконтроль памяти недоступен. Очередь работает в обычном режиме"};
+      const fit = data.active_reserve_mib ? "Цель загруженной модели — " + data.active_reserve_mib + " МиБ" :
+        data.model ? "Движок запущен без автоподбора резерва" : "Сохранено " + data.reserve_mib + " МиБ";
+      byId("gpu-policy").textContent = [fit, data.action || policy[data.pressure],data.operation].filter(Boolean).join(" · ");
+      byId("gpu-log").textContent = data.logging ? "Журнал gpu.jsonl обновляется каждые 2 с. До 50 МиБ с архивом." : "Не удалось записать журнал GPU.";
+    }
+    async function refreshResources() {
+      try {
+        if (!document.hidden) {
+          const r = await fetch("/resources",{cache:"no-store",signal:AbortSignal.timeout?.(4500)});
+          renderResources(r.ok ? await r.json() : null);
+        }
+      } catch (_) { renderResources(null); }
+      finally { setTimeout(refreshResources,2000); }
+    }
+
     async function loadHealth(force = false, options = {}) {
       try {
         const opts = (options && typeof options === "object") ? options : {};
@@ -11084,6 +11204,7 @@ Style & Localization Guidelines:
           }
           updateApiKeyStatusUi(Boolean(data.has_unsloth_key), data.masked_api_key || "", data.unsloth_url);
           updateHfTokenStatusUi(Boolean(data.has_hf_token), data.masked_hf_token || "");
+          syncReserveMode(data.llamacpp_reserve_mib ?? 2048);
           if (typeof data.local_num_ctx === "number" && data.local_num_ctx >= 1024) {
             const ctxSel = document.getElementById("sel-local-num-ctx");
             if (ctxSel) {
@@ -12082,6 +12203,7 @@ Style & Localization Guidelines:
           local_fallback_model_multilang: fallbackMod,
           local_num_ctx: localNumCtxVal,
           llamacpp_n_cpu_moe: llamaMoeVal,
+          llamacpp_reserve_mib: readReserveMib(),
           translation_profile: translationProfile,
           pipeline_mode: pipelineMode,
           unsloth_url: uUrl,
@@ -17818,6 +17940,51 @@ Style & Localization Guidelines:
       }
     }
 
+    function recoveryPayload(job, restart) {
+      return { ...job.request, recovery_id:job.run_id, skip_existing:!restart, force_retranslate:restart };
+    }
+
+    async function offerRecovery() {
+      const busy = () => currentFolder || selectedPage || isJobRunning || folderMonitor || folderStartPending;
+      if (busy()) return;
+      try {
+        const response = await fetch("/folder_recovery", {cache:"no-store"});
+        if (!response.ok) return;
+        const job = await response.json();
+        const request = job?.request;
+        if (!job?.run_id || !request?.folder_path || busy()) return;
+        const dialog = document.getElementById("resume-dialog");
+        const title = request.folder_path.split(/[\\/]/).pop();
+        document.getElementById("resume-summary").textContent =
+          title + " · " + request.target_lang.toUpperCase() + " · " + request.ollama_model +
+          ". До остановки было готово " + job.done + " из " + job.total + " стр. Осталось " + Math.max(0,job.total-job.done) + ".";
+        const action = await new Promise(resolve => {
+          dialog.returnValue = "later";
+          dialog.addEventListener("close", () => resolve(dialog.returnValue), {once:true});
+          dialog.showModal();
+        });
+        if (busy() || action === "later") return;
+        if (action === "dismiss") {
+          const r = await fetch("/folder_recovery", {method:"POST", headers:{"Content-Type":"application/json"},body:JSON.stringify({run_id:job.run_id})});
+          if (!r.ok) throw new Error("Не удалось убрать напоминание");
+          return;
+        }
+        if (!["resume","restart"].includes(action)) return;
+        const restart = action === "restart";
+        if (restart && !confirm("Перевести выбранные страницы с начала? Сохранённые результаты могут быть заменены.")) return;
+        const opened = await fetch("/open_folder_path",{method:"POST",headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({folder_path:request.folder_path,target_lang:request.target_lang,summary_only:true})});
+        const data = await opened.json();
+        if (busy()) return;
+        if (!opened.ok || data.source_dir !== request.folder_path) throw new Error(data.detail || "Папка главы изменилась");
+        await setTargetLang(request.target_lang);
+        if (busy()) return;
+        currentFolder = data.source_dir;
+        await startFolderRequest(recoveryPayload(job,restart));
+        if (currentFolder === data.source_dir && targetLang === request.target_lang) await inspectCurrentFolder({preserveCurrentSelection:true});
+      } catch (err) { sayMiko("Не удалось восстановить перевод. " + err.message); }
+    }
+
     async function onPrimaryFolderButtonClick(resume = false) {
       if (folderStartPending) return;
       if (isJobRunning) {
@@ -17872,6 +18039,11 @@ Style & Localization Guidelines:
         open_when_done: false
       };
 
+      return startFolderRequest(payload);
+    }
+
+    async function startFolderRequest(payload) {
+      if (folderStartPending || isJobRunning) return;
       const mainBtn = document.getElementById("btn-primary-folder");
       folderStartPending = true;
       mainBtn.disabled = true;
@@ -17901,7 +18073,7 @@ Style & Localization Guidelines:
       lmUserHidden = false;
       lmDetailsExpanded = true;
       jobStartedClientTs = Date.now();
-      const totalEst = Array.isArray(folderPages) ? folderPages.length : 0;
+      const totalEst = started.total_images ?? (Array.isArray(folderPages) ? folderPages.length : 0);
       renderLiveMonitor({
         status: "running",
         total: totalEst,
@@ -20593,8 +20765,8 @@ Style & Localization Guidelines:
     initKitsuneMascot();
     loadLocalUiSettings();
     setTargetLang(targetLang);
-    loadHealth(false);
-    reattachRunningFolderJobIfAny(true);
+    refreshResources();
+    Promise.all([loadHealth(false), reattachRunningFolderJobIfAny(true)]).then(offerRecovery);
     document.addEventListener("visibilitychange", checkVisibleFolderJob);
     window.addEventListener("focus", checkVisibleFolderJob);
     window.addEventListener("online", checkVisibleFolderJob);

@@ -4,6 +4,7 @@
   "unsloth_api_key": "",
   "selected_model": "unsloth::deepseek-v4-flash",
   "translation_profile": "balanced",
+  "llamacpp_reserve_mib": 2048,
   "pipeline_mode": "balanced",
   "use_image_context": false,
   "local_fallback_model_multilang": "auto",

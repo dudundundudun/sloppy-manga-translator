@@ -364,10 +364,7 @@ fn render(
         .cloned()
         .unwrap_or_else(|| st.config.read().unwrap_or_else(|e| e.into_inner()).clone());
     let clean = {
-        let _device = st
-            .translator
-            .llamacpp()
-            .acquire_device_blocking("Книга главы · очистка");
+        let _device = st.admit_onnx("Книга главы · очистка", crate::resources::Engine::Cleaner)?;
         let mut lock = st.cleaner_engine.lock().unwrap_or_else(|e| e.into_inner());
         lock.get_or_insert_with(|| RustCleanerEngine::load(&st.base_dir, true))
             .clean_image(

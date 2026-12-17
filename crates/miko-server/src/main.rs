@@ -435,6 +435,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             return Ok(());
         }
     };
+    miko_server::start_resource_monitor(&state);
     state.append_file_log(&format!("SERVER START | listening on {url}"));
     println!("==================================================================");
     println!("  Miko-chan Manga Studio (Rust Portable)");
