@@ -1180,6 +1180,7 @@ impl RustTranslator {
             n_cpu_moe,
             &one,
             vision,
+            None,
         )
         .await
     }
@@ -1195,6 +1196,7 @@ impl RustTranslator {
         n_cpu_moe: u32,
         images: &[&str],
         vision: VisionDemand,
+        temperature_override: Option<f32>,
     ) -> Result<String, TranslatorError> {
         local_activity("queued");
         let lease = self
@@ -1223,6 +1225,9 @@ impl RustTranslator {
             return Err(TranslatorError::VisionUnavailable);
         }
         let prof = inference_profile_for_model(model_ref, Some(num_ctx));
+        let eff_temperature = temperature_override
+            .map(|t| t.clamp(0.0, 1.5))
+            .unwrap_or(prof.temperature);
         let max_tokens = compute_local_max_tokens(prof.default_num_ctx, sys_prompt, user_prompt);
         let endpoint = format!("{base_url}/v1/chat/completions");
         let user_content = Self::build_llamacpp_user_content(user_prompt, images);
@@ -1230,7 +1235,7 @@ impl RustTranslator {
         for use_strict_json in [true, false] {
             let mut body = json!({
                 "model": "local-gguf",
-                "temperature": prof.temperature,
+                "temperature": eff_temperature,
                 "top_p": prof.top_p,
                 "repeat_penalty": prof.repeat_penalty,
                 "max_tokens": max_tokens,

@@ -238,6 +238,8 @@ fn build_proofread_prompts(
          (past tense of 'cum' is 'came'/'come', never 'cummed'), \
          causative/training verbs whose object is omitted (e.g., 仕込んだ = trained/taught her, not practiced myself), \
          wrong speaker/possessive pronouns ('my parents' vs 'our parents', 'keep going' vs 'keep giving me'), \
+         Japanese 3rd-person self-reference by own name in inner monologue (translate as 1st-person 'I/me/my' in natural English), \
+         angry/shocked `はぁ?!` misread as relief ('Phew?!' -> 'Huh?!'/'What?!'), \
          inconsistent names or pronouns, and unnatural dialogue. Keep natural sentence splits across consecutive bubbles \
          instead of reverting them into stiff literal single-word fragments. Cross-check school years against stated ages \
          and 同い年 (same age) on the page (ages 12-15 = middle school, 15-18 = high school; C学/JC = middle school, \
@@ -247,7 +249,8 @@ fn build_proofread_prompts(
     );
     if with_image {
         system.push_str(
-            " Use the attached page to verify speakers, who is speaking to whom, scene context, \
+            " Use the attached page to verify speakers, their gender/pronouns and gendered terms \
+             (e.g. he/she, playboy vs party girl), who is speaking to whom, scene context, \
              and obvious OCR misreads of printed numerals, school years, or characters inside the listed bubbles \
              (for example, if the bubble clearly prints `C学Ⅱ年` while OCR says `CIII年`, fix the translation to match the printed text). \
              Do not translate extra lettering outside the listed turns.",
@@ -382,6 +385,7 @@ impl RustTranslator {
                     req.llamacpp_n_cpu_moe,
                     images,
                     vision,
+                    Some(0.12),
                 )
                 .await?
             }

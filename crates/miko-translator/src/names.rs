@@ -757,6 +757,75 @@ fn is_valid_auto_name_stem(stem: &str, stoplist: &HashSet<String>) -> bool {
 /// Извлекает «паспорт героев главы» для авторской манги без обращения к LLM:
 /// карточки знакомства `Имя(возраст)`, самопредставления `ボクは…Имя` и частые обращения с суффиксами (`≥ 2` раз).
 /// Все автозаписи помечаются `auto-lock:chapter-intro` и остаются строго локальными (отсекаются в `cloud_prompts`).
+/// Извлекает однозначный маркер пола (`male` / `female`) из строки представления или карточки персонажа.
+/// При наличии противоречивых маркеров обоих полов в одной строке возвращает `None`, чтобы не угадывать.
+fn infer_gender_hint_from_line(line: &str) -> Option<&'static str> {
+    const FEMALE_CUES: &[&str] = &[
+        "あたし",
+        "アタシ",
+        "叔母",
+        "伯母",
+        "おばさん",
+        "お姉さん",
+        "お姉ちゃん",
+        "おねえちゃん",
+        "お嬢様",
+        "女子",
+        "女の子",
+        "女のコ",
+        "少女",
+        "美少女",
+        "彼女",
+        "妹",
+        "姉",
+        "母",
+        "娘",
+        "妻",
+        "嫁",
+        "ママ",
+        "女生徒",
+        "女教師",
+        "JK",
+        "JC",
+        "JD",
+    ];
+    const MALE_CUES: &[&str] = &[
+        "ボクは",
+        "僕は",
+        "俺は",
+        "オレは",
+        "ボクの",
+        "僕の",
+        "俺の",
+        "オレの",
+        "叔父",
+        "伯父",
+        "おじさん",
+        "お兄さん",
+        "お兄ちゃん",
+        "おにいちゃん",
+        "男子",
+        "男の子",
+        "男のコ",
+        "少年",
+        "彼氏",
+        "弟",
+        "兄",
+        "父",
+        "息子",
+        "夫",
+        "旦那",
+        "パパ",
+    ];
+    let has_female = FEMALE_CUES.iter().any(|c| line.contains(c));
+    let has_male = MALE_CUES.iter().any(|c| line.contains(c));
+    match (has_male, has_female) {
+        (true, false) => Some("male"),
+        (false, true) => Some("female"),
+        _ => None,
+    }
+}
+
 pub fn extract_chapter_character_profiles(
     lines: &[String],
     user_glossary: &[GlossaryEntry],
@@ -769,7 +838,7 @@ pub fn extract_chapter_character_profiles(
     let mut seen_src: HashSet<String> = HashSet::new();
     let mut profiled_src: HashSet<String> = HashSet::new();
 
-    let mut add_entry = |src: &str, age: Option<u8>| {
+    let mut add_entry = |src: &str, age: Option<u8>, gender: Option<&'static str>| {
         let clean = src.trim_matches('・').trim_start_matches('ー');
         if !is_valid_auto_name_stem(clean, stoplist) || user_srcs.contains(clean) {
             return;
@@ -782,18 +851,20 @@ pub fn extract_chapter_character_profiles(
                 note: "auto-lock:chapter-intro".to_string(),
             });
         }
-        if let Some(a) = age {
-            if profiled_src.insert(clean.to_string()) && profiles.len() < 8 {
-                profiles.push(format!("{clean}={dst} ({a})"));
-            }
-        } else if !profiled_src.contains(clean) && profiles.len() < 8 {
-            profiled_src.insert(clean.to_string());
-            profiles.push(format!("{clean}={dst}"));
+        let label = match (age, gender) {
+            (Some(a), Some(g)) => format!("{clean}={dst} ({a}, {g})"),
+            (Some(a), None) => format!("{clean}={dst} ({a})"),
+            (None, Some(g)) => format!("{clean}={dst} ({g})"),
+            (None, None) => format!("{clean}={dst}"),
+        };
+        if profiled_src.insert(clean.to_string()) && profiles.len() < 8 {
+            profiles.push(label);
         }
     };
 
     // 1. Карточки знакомства с возрастом (`小村ハナ(14)`, `小村ユキエ(38)`)
     for line in lines {
+        let gender = infer_gender_hint_from_line(line);
         for caps in age_card_name_regex().captures_iter(line) {
             let Some(stem) = caps.get(1).map(|m| m.as_str()) else {
                 continue;
@@ -802,24 +873,25 @@ pub fn extract_chapter_character_profiles(
                 continue;
             };
             if (6..=95).contains(&age) {
-                add_entry(stem, Some(age));
+                add_entry(stem, Some(age), gender);
             }
         }
     }
 
     // 2. Самопредставления (`ボクは堀田キュウジ`, `タイムトラベラーのミクと言います`)
     for line in lines {
+        let gender = infer_gender_hint_from_line(line);
         for caps in self_intro_name_regex().captures_iter(line) {
             if let Some(m) = caps.get(1) {
                 let tail = &line[m.end()..];
                 if is_valid_self_intro_tail(tail) {
-                    add_entry(m.as_str(), None);
+                    add_entry(m.as_str(), None, gender);
                 }
             }
         }
         for caps in called_name_regex().captures_iter(line) {
             if let Some(m) = caps.get(1) {
-                add_entry(m.as_str(), None);
+                add_entry(m.as_str(), None, gender);
             }
         }
     }
@@ -904,8 +976,9 @@ mod tests {
         assert!(!map.contains_key("おじ"));
 
         assert!(profiles.iter().any(|p| p == "ハナ=Hana (14)"));
-        assert!(profiles.iter().any(|p| p == "ユキエ=Yukie (38)"));
-        assert!(profiles.iter().any(|p| p == "キュウジ=Kyuji"));
+        assert!(profiles.iter().any(|p| p == "ユキエ=Yukie (38, female)"));
+        assert!(profiles.iter().any(|p| p == "キュウジ=Kyuji (male)"));
+        assert_eq!(infer_gender_hint_from_line("姉と兄が来た"), None);
 
         // User glossary always wins
         let user = vec![GlossaryEntry {

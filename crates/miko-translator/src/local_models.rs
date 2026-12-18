@@ -502,7 +502,7 @@ pub fn recommended_n_cpu_moe(model_hint: &str, file_size_bytes: u64, override_n:
     } else if gb <= 20.0 {
         12
     } else if gb <= 24.5 {
-        18
+        19
     } else if gb <= 30.0 {
         20
     } else {
@@ -1014,7 +1014,7 @@ mod tests {
         let gb = 1024_u64 * 1024 * 1024;
         assert_eq!(recommended_n_cpu_moe("gemma-4-26B-A4B", 11 * gb, 0), 0);
         assert_eq!(recommended_n_cpu_moe("gemma-4-26B-A4B", 18 * gb, 0), 12);
-        assert_eq!(recommended_n_cpu_moe("gemma-4-26B-A4B", 23 * gb, 0), 18);
+        assert_eq!(recommended_n_cpu_moe("gemma-4-26B-A4B", 23 * gb, 0), 19);
         assert_eq!(recommended_n_cpu_moe("Qwen3.6-35B-A3B", 29 * gb, 0), 20);
         assert_eq!(recommended_n_cpu_moe("Qwen3.6-35B-A3B", 33 * gb, 0), 24);
         assert_eq!(recommended_n_cpu_moe("gemma-4-26B-A4B", 23 * gb, 14), 14);

@@ -292,7 +292,11 @@ mod tests {
         assert!(analysis
             .character_profiles
             .iter()
-            .any(|p| p == "ユキエ=Yukie (38)"));
+            .any(|p| p == "ユキエ=Yukie (38, female)"));
+        assert!(analysis
+            .character_profiles
+            .iter()
+            .any(|p| p == "キュウジ=Kyuji (male)"));
         assert!(analysis.name_lock.iter().any(|g| g.src == "サンスケ" && g.dst == "Sansuke"));
         assert!(analysis
             .name_lock
