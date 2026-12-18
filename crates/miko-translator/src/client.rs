@@ -1141,6 +1141,23 @@ impl RustTranslator {
             .ok_or(TranslatorError::UnavailableOrRefused)
     }
 
+    pub(crate) fn build_llamacpp_user_content(user_prompt: &str, images: &[&str]) -> Value {
+        if images.is_empty() {
+            return Value::String(user_prompt.to_string());
+        }
+        let mut parts: Vec<Value> = images
+            .iter()
+            .map(|image| {
+                json!({
+                    "type": "image_url",
+                    "image_url": {"url": format!("data:image/jpeg;base64,{image}")}
+                })
+            })
+            .collect();
+        parts.push(json!({"type": "text", "text": user_prompt}));
+        Value::Array(parts)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn call_llamacpp_chat(
         &self,
@@ -1153,6 +1170,32 @@ impl RustTranslator {
         jpeg: Option<&str>,
         vision: VisionDemand,
     ) -> Result<String, TranslatorError> {
+        let one = jpeg.into_iter().collect::<Vec<_>>();
+        self.call_llamacpp_chat_with_images(
+            operation,
+            model_ref,
+            sys_prompt,
+            user_prompt,
+            num_ctx,
+            n_cpu_moe,
+            &one,
+            vision,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn call_llamacpp_chat_with_images(
+        &self,
+        operation: &str,
+        model_ref: &str,
+        sys_prompt: &str,
+        user_prompt: &str,
+        num_ctx: u32,
+        n_cpu_moe: u32,
+        images: &[&str],
+        vision: VisionDemand,
+    ) -> Result<String, TranslatorError> {
         local_activity("queued");
         let lease = self
             .llamacpp
@@ -1160,7 +1203,8 @@ impl RustTranslator {
             .await;
         let _req_guard = self.llamacpp.begin_request_guard();
         local_activity("loading_model");
-        let effective_vision = if jpeg.is_some() {
+        let has_images = !images.is_empty();
+        let effective_vision = if has_images {
             VisionDemand::Required
         } else {
             vision
@@ -1175,12 +1219,13 @@ impl RustTranslator {
                     TranslatorError::ApiStatus { status: 503, body }
                 }
             })?;
-        if jpeg.is_some() && !self.llamacpp.vision_loaded().await {
+        if has_images && !self.llamacpp.vision_loaded().await {
             return Err(TranslatorError::VisionUnavailable);
         }
         let prof = inference_profile_for_model(model_ref, Some(num_ctx));
         let max_tokens = compute_local_max_tokens(prof.default_num_ctx, sys_prompt, user_prompt);
         let endpoint = format!("{base_url}/v1/chat/completions");
+        let user_content = Self::build_llamacpp_user_content(user_prompt, images);
 
         for use_strict_json in [true, false] {
             let mut body = json!({
@@ -1192,15 +1237,9 @@ impl RustTranslator {
                 "cache_prompt": true,
                 "messages": [
                     {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": user_prompt}
+                    {"role": "user", "content": user_content.clone()}
                 ]
             });
-            if let Some(image) = jpeg {
-                body["messages"][1]["content"] = json!([
-                    {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{image}")}},
-                    {"type": "text", "text": user_prompt}
-                ]);
-            }
             if use_strict_json {
                 if let Some(obj) = body.as_object_mut() {
                     obj.insert(
@@ -3862,5 +3901,18 @@ mod tests {
             "choices": [{"finish_reason": "stop", "message": {"content": "{\"0\": \"Hello!\"}"}}]
         });
         assert!(!detect_cloud_json_refusal(&ok_json, "{\"0\": \"Hello!\"}"));
+    }
+
+    #[test]
+    fn build_llamacpp_user_content_supports_text_and_multi_images() {
+        let plain = super::RustTranslator::build_llamacpp_user_content("hello", &[]);
+        assert_eq!(plain, json!("hello"));
+
+        let two = super::RustTranslator::build_llamacpp_user_content("review", &["AAA", "BBB"]);
+        let arr = two.as_array().expect("multimodal array");
+        assert_eq!(arr.len(), 3);
+        assert_eq!(arr[0]["image_url"]["url"], "data:image/jpeg;base64,AAA");
+        assert_eq!(arr[1]["image_url"]["url"], "data:image/jpeg;base64,BBB");
+        assert_eq!(arr[2], json!({"type": "text", "text": "review"}));
     }
 }

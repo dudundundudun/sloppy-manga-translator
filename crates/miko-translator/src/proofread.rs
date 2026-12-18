@@ -207,6 +207,7 @@ fn build_proofread_prompts(
     turns: Vec<Value>,
     verify_on_image_keys: &[String],
     with_image: bool,
+    page_count: usize,
 ) -> (String, String) {
     let mut cfg = req.prompt_config();
     cfg.anti_censorship = true;
@@ -259,8 +260,21 @@ fn build_proofread_prompts(
         &req.context_lines,
         &cfg,
     );
+    let page_hint = if page_count > 1 {
+        if with_image {
+            format!(
+                "Attached are {page_count} consecutive pages in reading order (`page`: 1..{page_count}). Compare each turn against its matching page image.\n"
+            )
+        } else {
+            format!(
+                "The following turns span {page_count} consecutive pages in reading order (`page`: 1..{page_count}).\n"
+            )
+        }
+    } else {
+        String::new()
+    };
     let mut user = format!(
-        "{dynamic}Review these turns. Return changed IDs only as a JSON object.\n{}",
+        "{dynamic}{page_hint}Review these turns. Return changed IDs only as a JSON object.\n{}",
         Value::Array(turns)
     );
     if with_image && !verify_on_image_keys.is_empty() {
@@ -282,10 +296,34 @@ impl RustTranslator {
         editable: &[bool],
         jpeg: Option<&str>,
     ) -> Result<usize, TranslatorError> {
+        let images = jpeg.into_iter().collect::<Vec<_>>();
+        self.proofread_local_pages(req, blocks, editable, None, &images)
+            .await
+    }
+
+    /// One or more consecutive ordered pages/fragments grouped into a single review call.
+    /// Keeps `system` byte-identical across single-page and multi-page calls for KV prefix caching.
+    pub async fn proofread_local_pages(
+        &self,
+        req: &TranslateBatchRequest,
+        blocks: &mut [TextBlock],
+        editable: &[bool],
+        block_pages: Option<&[usize]>,
+        images: &[&str],
+    ) -> Result<usize, TranslatorError> {
         let mut turns = Vec::new();
         let mut items = Vec::new();
         let mut keys = Vec::new();
         let mut verify_on_image_keys = Vec::new();
+        let distinct_pages = block_pages
+            .map(|ps| {
+                let mut uniq = ps.to_vec();
+                uniq.sort_unstable();
+                uniq.dedup();
+                uniq.len().max(1)
+            })
+            .unwrap_or(1)
+            .max(images.len().max(1));
         for (i, b) in blocks.iter().enumerate() {
             if b.is_deleted
                 || b.original_text.trim().is_empty()
@@ -301,35 +339,53 @@ impl RustTranslator {
                     verify_on_image_keys.push(key.clone());
                 }
             }
-            turns.push(json!({"id":key, "source":b.original_text, "draft":b.translated_text, "editable":edit,"printed_reading":b.furigana,"outside_balloon":b.is_free_text}));
+            let mut turn = if distinct_pages > 1 {
+                let page_no = block_pages.and_then(|ps| ps.get(i).copied()).unwrap_or(1);
+                json!({"id":key, "page":page_no, "source":b.original_text, "draft":b.translated_text, "editable":edit,"printed_reading":b.furigana,"outside_balloon":b.is_free_text})
+            } else {
+                json!({"id":key, "source":b.original_text, "draft":b.translated_text, "editable":edit,"printed_reading":b.furigana,"outside_balloon":b.is_free_text})
+            };
+            if let Some(obj) = turn.as_object_mut() {
+                if obj.get("printed_reading") == Some(&Value::Null) {
+                    obj.remove("printed_reading");
+                }
+            }
+            turns.push(turn);
             items.push((key, b.original_text.clone(), None));
         }
         if keys.is_empty() {
             return Ok(0);
         }
-        let (system, user) =
-            build_proofread_prompts(req, &items, turns, &verify_on_image_keys, jpeg.is_some());
+        let with_image = !images.is_empty();
+        let (system, user) = build_proofread_prompts(
+            req,
+            &items,
+            turns,
+            &verify_on_image_keys,
+            with_image,
+            distinct_pages,
+        );
         let (provider, model) = strip_model_prefix(&req.model);
         let raw = match provider {
             Some("llamacpp") => {
-                let vision = if jpeg.is_some() {
+                let vision = if with_image {
                     VisionDemand::Required
                 } else {
                     VisionDemand::Off
                 };
-                self.call_llamacpp_chat(
+                self.call_llamacpp_chat_with_images(
                     "Вычитка",
                     model,
                     &system,
                     &user,
                     req.local_num_ctx,
                     req.llamacpp_n_cpu_moe,
-                    jpeg,
+                    images,
                     vision,
                 )
                 .await?
             }
-            Some("ollama") if jpeg.is_none() => {
+            Some("ollama") if !with_image => {
                 self.call_ollama_chat(model, &system, &user, Some(req.local_num_ctx))
                     .await?
             }
@@ -603,6 +659,7 @@ mod tests {
             vec![json!({"id":"0","source":"ミク、待って","draft":"Wait, Miku","editable":true})],
             &[],
             true,
+            1,
         );
         req_p1.context_lines = vec!["前2 => Prev 2".into()];
         let items_p2 = vec![("0".to_string(), "別のセリフ".to_string(), None)];
@@ -612,6 +669,7 @@ mod tests {
             vec![json!({"id":"0","source":"別のセリフ","draft":"Another line","editable":true})],
             &[],
             true,
+            2,
         );
         assert!(
             pr_sys_1.starts_with(&tr_sys),
@@ -619,10 +677,41 @@ mod tests {
         );
         assert_eq!(
             pr_sys_1, pr_sys_2,
-            "proofread system must stay byte-identical across pages for KV prefix caching"
+            "proofread system must stay byte-identical across single-page and multi-page visual calls"
         );
         assert!(pr_user_1.contains("MANDATORY GLOSSARY"));
         assert!(pr_user_1.contains("Prev 1"));
         assert!(pr_user_2.contains("Prev 2"));
+        assert!(pr_user_2.contains("2 consecutive pages"));
+    }
+
+    #[test]
+    fn multi_page_user_prompt_and_turns_preserve_kv_cache_prefix() {
+        let b0 = miko_core::TextBlock {
+            original_text: "待って".into(),
+            translated_text: "Wait".into(),
+            ..Default::default()
+        };
+        let b1 = miko_core::TextBlock {
+            original_text: "本当？".into(),
+            translated_text: "Really?".into(),
+            ..Default::default()
+        };
+        let req = TranslateBatchRequest {
+            target_lang: "en".into(),
+            ..Default::default()
+        };
+        let mut blocks = vec![b0, b1];
+        let keys = vec!["0".to_string(), "1".to_string()];
+        let changed = apply_edits(
+            &req,
+            &mut blocks,
+            &keys,
+            r#"{"0": "Hold on!", "1": "Are you sure?"}"#,
+        )
+        .expect("valid flat json across multi-page block slice");
+        assert_eq!(changed, 2);
+        assert_eq!(blocks[0].translated_text, "Hold on!");
+        assert_eq!(blocks[1].translated_text, "Are you sure?");
     }
 }

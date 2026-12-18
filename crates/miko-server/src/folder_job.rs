@@ -174,6 +174,121 @@ struct ReviewState {
     saved_pending: std::collections::HashSet<usize>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct PlannedReviewChunk {
+    start: usize,
+    end: usize,
+    page_indices: Vec<usize>,
+    block_pages: Vec<usize>,
+    next_page: usize,
+    next_offset: usize,
+}
+
+fn count_active_review_turns(blocks: &[TextBlock]) -> usize {
+    blocks
+        .iter()
+        .filter(|b| {
+            !b.is_deleted
+                && !b.original_text.trim().is_empty()
+                && !b.translated_text.trim().is_empty()
+        })
+        .count()
+}
+
+fn has_editable_in_range(
+    range: std::ops::Range<usize>,
+    blocks: &[TextBlock],
+    pending: &std::collections::BTreeSet<usize>,
+    full_mode: bool,
+) -> bool {
+    range
+        .into_iter()
+        .any(|i| pending.contains(&i) && review_candidate(&blocks[i], full_mode))
+}
+
+fn plan_review_chunk(
+    slices: &[(usize, usize)],
+    blocks: &[TextBlock],
+    pending: &std::collections::BTreeSet<usize>,
+    cursor: (usize, usize),
+    local_num_ctx: u32,
+    visual: bool,
+    full_mode: bool,
+) -> PlannedReviewChunk {
+    let (start_page, offset) = cursor;
+    let max_turns = (local_num_ctx as usize / 320).clamp(4, 24);
+    let (p_start, p_len) = slices[start_page];
+    if offset > 0 || p_len > max_turns {
+        let start = p_start + offset;
+        let end = (start + max_turns).min(p_start + p_len);
+        let finished_page = end == p_start + p_len;
+        return PlannedReviewChunk {
+            start,
+            end,
+            page_indices: vec![start_page],
+            block_pages: vec![1; end - start],
+            next_page: if finished_page {
+                start_page + 1
+            } else {
+                start_page
+            },
+            next_offset: if finished_page {
+                0
+            } else {
+                offset + (end - start)
+            },
+        };
+    }
+
+    let (max_pages, max_grouped_active, max_grouped_raw) = if visual {
+        (
+            if local_num_ctx >= 6144 { 2usize } else { 1usize },
+            16usize,
+            max_turns.min(20),
+        )
+    } else {
+        (4usize, max_turns.min(18), max_turns)
+    };
+
+    let group_start = p_start;
+    let mut group_end = p_start + p_len;
+    let mut group_active = count_active_review_turns(&blocks[group_start..group_end]);
+    let mut page_indices = vec![start_page];
+    let mut block_pages = vec![1; p_len];
+    let mut next_page = start_page + 1;
+
+    while page_indices.len() < max_pages && next_page < slices.len() {
+        let (q_start, q_len) = slices[next_page];
+        if q_start != group_end || q_len > max_turns {
+            break;
+        }
+        if !has_editable_in_range(q_start..q_start + q_len, blocks, pending, full_mode) {
+            break;
+        }
+        let q_active = count_active_review_turns(&blocks[q_start..q_start + q_len]);
+        if group_active + q_active > max_grouped_active
+            || (group_end - group_start) + q_len > max_grouped_raw
+        {
+            break;
+        }
+        let page_no = page_indices.len() + 1;
+        page_indices.push(next_page);
+        block_pages.resize(block_pages.len() + q_len, page_no);
+        group_end += q_len;
+        group_active += q_active;
+        next_page += 1;
+    }
+
+    PlannedReviewChunk {
+        start: group_start,
+        end: group_end,
+        page_indices,
+        block_pages,
+        next_page,
+        next_offset: 0,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn review_batch(
     state: &AppState,
@@ -187,6 +302,7 @@ async fn review_batch(
     step_timer: (&AtomicU64, Instant),
 ) {
     let mut visual = cfg.use_image_context && req.model.starts_with("llamacpp::");
+    let full_mode = cfg.ultra_proofread_mode == "full";
     let mut changed = 0;
     let mut reviewed = 0;
     let mut failed = 0;
@@ -200,126 +316,18 @@ async fn review_batch(
     let abort = state.folder_abort_step.notified();
     tokio::pin!(abort);
     abort.as_mut().enable();
-    'pages: for (n, (page, &(start, len))) in pages.iter().zip(slices).enumerate() {
+    let mut page_cursor = 0usize;
+    let mut offset = 0usize;
+    let mut cached_thumbs: std::collections::HashMap<usize, Option<String>> =
+        std::collections::HashMap::new();
+    'pages: while page_cursor < pages.len().min(slices.len()) {
         if ctrl.is_cancelled() {
             break;
         }
-        let mut thumbnail = None;
-        let max_turns = (req.local_num_ctx as usize / 320).clamp(4, 24);
-        for first in (start..start + len).step_by(max_turns) {
-            let end = (first + max_turns).min(start + len);
-            let editable: Vec<_> = (first..end)
-                .map(|i| {
-                    progress.pending.contains(&i)
-                        && review_candidate(&blocks[i], cfg.ultra_proofread_mode == "full")
-                })
-                .collect();
-            if editable.contains(&true) {
-                step_timer
-                    .0
-                    .store(step_timer.1.elapsed().as_millis() as u64, AtomicOrd::SeqCst);
-                let label = format!(
-                    "Вычитка · стр. {} · {}/{}",
-                    page.global_idx + 1,
-                    n + 1,
-                    pages.len()
-                );
-                push_folder_state(state, |j| {
-                    j.phase = "proofread".into();
-                    j.message = label.clone();
-                    j.current_file = page.fname.clone();
-                    push_live_event_obj(
-                        &mut j.live,
-                        run_id,
-                        "proofread",
-                        &label,
-                        &req.model,
-                        0,
-                        pages.len(),
-                        n,
-                        false,
-                        Some(&label),
-                    );
-                });
-                if visual && thumbnail.is_none() {
-                    let path = page.img_path.clone();
-                    thumbnail = tokio::task::spawn_blocking(move || {
-                        page_thumbnail(&image::open(path).ok()?.into_rgb8())
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                }
-                req.lookahead_lines = blocks[end..]
-                    .iter()
-                    .filter(|b| !b.is_deleted && !b.original_text.trim().is_empty())
-                    .map(|b| &b.original_text)
-                    .chain(upcoming.iter())
-                    .take(cfg.lookahead_lines.min(8) as usize)
-                    .cloned()
-                    .collect();
-                let review = async {
-                    let part = &mut blocks[first..end];
-                    if let Some(jpeg) = thumbnail.as_deref().filter(|_| visual) {
-                        match state
-                            .translator
-                            .proofread_local_page(&req, part, &editable, Some(jpeg))
-                            .await
-                        {
-                            Ok(count) => {
-                                images += 1;
-                                progress.visual.insert(page.global_idx);
-                                return Ok(count);
-                            }
-                            Err(miko_translator::TranslatorError::Memory(limit)) => {
-                                // Free the vision projector before requesting text alone.
-                                visual = false;
-                                state.translator.llamacpp().try_unload_idle();
-                                push_folder_state(state, |j| {
-                                    j.logs.push(format!(
-                                        "[Вычитка] {limit}. Продолжаю по тексту без изображения."
-                                    ))
-                                });
-                            }
-                            Err(
-                                miko_translator::TranslatorError::VisionUnavailable
-                                | miko_translator::TranslatorError::ApiStatus { .. },
-                            ) => {
-                                visual = false;
-                                push_folder_state(state, |j| {
-                                    j.logs.push(
-                                    "[Вычитка] Изображение недоступно. Проверьте mmproj. Продолжаю по тексту.".into())
-                                });
-                            }
-                            Err(err) => return Err(err),
-                        }
-                    }
-                    state
-                        .translator
-                        .proofread_local_page(&req, part, &editable, None)
-                        .await
-                };
-                tokio::select! {
-                    _ = &mut abort => { skipped = true; break 'pages; }
-                    result = ctrl.await_or_cancel(review) => match result {
-                        Some(Ok(count)) => {
-                            progress.checked += editable.iter().filter(|&&v| v).count();
-                            reviewed += 1;
-                            changed += count;
-                            progress.pending.retain(|i| *i < first || *i >= end);
-                        }
-                        Some(Err(miko_translator::TranslatorError::Memory(limit))) => {
-                            failed+=1;
-                            push_folder_state(state,|j|j.logs.push(format!(
-                                "[Вычитка] {limit}. Сохранены переводы без оставшейся вычитки пачки ({} реплик).",progress.pending.len())));
-                            break 'pages;
-                        }
-                        Some(Err(_)) => { failed += 1; }
-                        None => break 'pages,
-                    }
-                }
-            }
-            for b in &blocks[first..end] {
+        let (p_start, p_len) = slices[page_cursor];
+        let rem_range = (p_start + offset)..(p_start + p_len);
+        if !has_editable_in_range(rem_range.clone(), blocks, &progress.pending, full_mode) {
+            for b in &blocks[rem_range] {
                 if !b.is_deleted && !b.translated_text.trim().is_empty() {
                     req.context_lines
                         .push(format!("{} => {}", b.original_text, b.translated_text));
@@ -327,7 +335,189 @@ async fn review_batch(
             }
             req.context_lines
                 .drain(..req.context_lines.len().saturating_sub(12));
+            page_cursor += 1;
+            offset = 0;
+            continue;
         }
+
+        let chunk = plan_review_chunk(
+            slices,
+            blocks,
+            &progress.pending,
+            (page_cursor, offset),
+            req.local_num_ctx,
+            visual,
+            full_mode,
+        );
+        let editable: Vec<_> = (chunk.start..chunk.end)
+            .map(|i| progress.pending.contains(&i) && review_candidate(&blocks[i], full_mode))
+            .collect();
+        step_timer
+            .0
+            .store(step_timer.1.elapsed().as_millis() as u64, AtomicOrd::SeqCst);
+        let first_p = chunk.page_indices[0];
+        let last_p = *chunk.page_indices.last().unwrap_or(&first_p);
+        let label = if first_p == last_p {
+            format!(
+                "Вычитка · стр. {} · {}/{}",
+                pages[first_p].global_idx + 1,
+                first_p + 1,
+                pages.len()
+            )
+        } else {
+            format!(
+                "Вычитка · стр. {}–{} · {}/{}",
+                pages[first_p].global_idx + 1,
+                pages[last_p].global_idx + 1,
+                last_p + 1,
+                pages.len()
+            )
+        };
+        push_folder_state(state, |j| {
+            j.phase = "proofread".into();
+            j.message = label.clone();
+            j.current_file = pages[first_p].fname.clone();
+            push_live_event_obj(
+                &mut j.live,
+                run_id,
+                "proofread",
+                &label,
+                &req.model,
+                0,
+                pages.len(),
+                last_p,
+                false,
+                Some(&label),
+            );
+        });
+        if visual {
+            let missing_pages: Vec<usize> = chunk
+                .page_indices
+                .iter()
+                .copied()
+                .filter(|p_idx| !cached_thumbs.contains_key(p_idx))
+                .collect();
+            for p_idx in missing_pages {
+                let path = pages[p_idx].img_path.clone();
+                let thumb = tokio::task::spawn_blocking(move || {
+                    page_thumbnail(&image::open(path).ok()?.into_rgb8())
+                })
+                .await
+                .ok()
+                .flatten();
+                cached_thumbs.insert(p_idx, thumb);
+            }
+        }
+        let thumbs_for_chunk: Vec<&str> = if visual {
+            let collected: Vec<&str> = chunk
+                .page_indices
+                .iter()
+                .filter_map(|p_idx| cached_thumbs.get(p_idx).and_then(|o| o.as_deref()))
+                .collect();
+            if collected.len() == chunk.page_indices.len() {
+                collected
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        req.lookahead_lines = blocks[chunk.end..]
+            .iter()
+            .filter(|b| !b.is_deleted && !b.original_text.trim().is_empty())
+            .map(|b| &b.original_text)
+            .chain(upcoming.iter())
+            .take(cfg.lookahead_lines.min(8) as usize)
+            .cloned()
+            .collect();
+        let review = async {
+            let part = &mut blocks[chunk.start..chunk.end];
+            if !thumbs_for_chunk.is_empty() {
+                match state
+                    .translator
+                    .proofread_local_pages(
+                        &req,
+                        part,
+                        &editable,
+                        Some(&chunk.block_pages),
+                        &thumbs_for_chunk,
+                    )
+                    .await
+                {
+                    Ok(count) => {
+                        return Ok((count, true));
+                    }
+                    Err(miko_translator::TranslatorError::Memory(limit)) => {
+                        // Free the vision projector before requesting text alone.
+                        visual = false;
+                        state.translator.llamacpp().try_unload_idle();
+                        push_folder_state(state, |j| {
+                            j.logs.push(format!(
+                                "[Вычитка] {limit}. Продолжаю по тексту без изображения."
+                            ))
+                        });
+                    }
+                    Err(
+                        miko_translator::TranslatorError::VisionUnavailable
+                        | miko_translator::TranslatorError::ApiStatus { .. },
+                    ) => {
+                        visual = false;
+                        push_folder_state(state, |j| {
+                            j.logs.push(
+                            "[Вычитка] Изображение недоступно. Проверьте mmproj. Продолжаю по тексту.".into())
+                        });
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            state
+                .translator
+                .proofread_local_pages(&req, part, &editable, Some(&chunk.block_pages), &[])
+                .await
+                .map(|count| (count, false))
+        };
+        tokio::select! {
+            _ = &mut abort => { skipped = true; break 'pages; }
+            result = ctrl.await_or_cancel(review) => match result {
+                Some(Ok((count, used_images))) => {
+                    if used_images {
+                        images += 1;
+                        for &p_idx in &chunk.page_indices {
+                            progress.visual.insert(pages[p_idx].global_idx);
+                        }
+                    }
+                    progress.checked += editable.iter().filter(|&&v| v).count();
+                    reviewed += 1;
+                    changed += count;
+                    progress.pending.retain(|i| *i < chunk.start || *i >= chunk.end);
+                }
+                Some(Err(miko_translator::TranslatorError::Memory(limit))) => {
+                    failed+=1;
+                    push_folder_state(state,|j|j.logs.push(format!(
+                        "[Вычитка] {limit}. Сохранены переводы без оставшейся вычитки пачки ({} реплик).",progress.pending.len())));
+                    break 'pages;
+                }
+                Some(Err(_)) => { failed += 1; }
+                None => break 'pages,
+            }
+        }
+        for b in &blocks[chunk.start..chunk.end] {
+            if !b.is_deleted && !b.translated_text.trim().is_empty() {
+                req.context_lines
+                    .push(format!("{} => {}", b.original_text, b.translated_text));
+            }
+        }
+        req.context_lines
+            .drain(..req.context_lines.len().saturating_sub(12));
+        if offset == 0 && chunk.next_page > page_cursor {
+            for &p_idx in &chunk.page_indices {
+                cached_thumbs.remove(&p_idx);
+            }
+        } else if chunk.next_page > page_cursor {
+            cached_thumbs.remove(&page_cursor);
+        }
+        page_cursor = chunk.next_page;
+        offset = chunk.next_offset;
     }
     progress.corrected = changed;
     progress.errors = failed;
@@ -5383,6 +5573,120 @@ mod tests {
         assert!(review_candidate(&b, false));
         b.is_deleted = true;
         assert!(!review_candidate(&b, true));
+    }
+
+    #[test]
+    fn plan_review_chunk_groups_adjacent_pages_within_visual_and_text_budgets() {
+        let mk = |src: &str, dst: &str| TextBlock {
+            original_text: src.into(),
+            translated_text: dst.into(),
+            ..Default::default()
+        };
+        // Pages: 5 + 5 + 6 + 4 blocks (total 20 contiguous blocks across 4 pages)
+        let mut blocks = Vec::new();
+        for _ in 0..5 {
+            blocks.push(mk("待って", "Wait"));
+        }
+        for _ in 0..5 {
+            blocks.push(mk("本当に？", "Really?"));
+        }
+        for _ in 0..6 {
+            blocks.push(mk("大丈夫？", "Are you okay?"));
+        }
+        for _ in 0..4 {
+            blocks.push(mk("うん", "Yeah"));
+        }
+        let slices = vec![(0, 5), (5, 5), (10, 6), (16, 4)];
+        let pending: std::collections::BTreeSet<usize> = (0..20).collect();
+
+        // Visual with ctx=8192 groups pages 0+1 (5+5=10 <= 12 active, max 2 images)
+        let vis_chunk = plan_review_chunk(&slices, &blocks, &pending, (0, 0), 8192, true, true);
+        assert_eq!(vis_chunk.start, 0);
+        assert_eq!(vis_chunk.end, 10);
+        assert_eq!(vis_chunk.page_indices, vec![0, 1]);
+        assert_eq!(
+            vis_chunk.block_pages,
+            vec![1, 1, 1, 1, 1, 2, 2, 2, 2, 2]
+        );
+        assert_eq!(vis_chunk.next_page, 2);
+        assert_eq!(vis_chunk.next_offset, 0);
+
+        // Next visual group at page 2 (6+4=10 <= 12) groups pages 2+3
+        let vis_chunk_2 = plan_review_chunk(
+            &slices,
+            &blocks,
+            &pending,
+            (vis_chunk.next_page, vis_chunk.next_offset),
+            8192,
+            true,
+            true,
+        );
+        assert_eq!(vis_chunk_2.page_indices, vec![2, 3]);
+        assert_eq!(vis_chunk_2.start, 10);
+        assert_eq!(vis_chunk_2.end, 20);
+
+        // Low ctx=4096 never groups >1 visual page
+        let low_ctx_vis = plan_review_chunk(&slices, &blocks, &pending, (0, 0), 4096, true, true);
+        assert_eq!(low_ctx_vis.page_indices, vec![0]);
+
+        // Text-only groups pages 0+1+2 (5+5+6=16 <= 18 active), leaving page 3 (would be 20 > 18)
+        let txt_chunk = plan_review_chunk(&slices, &blocks, &pending, (0, 0), 8192, false, true);
+        assert_eq!(txt_chunk.page_indices, vec![0, 1, 2]);
+        assert_eq!(txt_chunk.start, 0);
+        assert_eq!(txt_chunk.end, 16);
+        assert_eq!(txt_chunk.next_page, 3);
+
+        // Stops before a page without editable blocks so empty-edit pages aren't bundled with images
+        let partial_pending: std::collections::BTreeSet<usize> =
+            (0..5).chain(10..16).collect();
+        let skip_chunk =
+            plan_review_chunk(&slices, &blocks, &partial_pending, (0, 0), 8192, true, true);
+        assert_eq!(skip_chunk.page_indices, vec![0]);
+        assert_eq!(skip_chunk.next_page, 1);
+
+        // Non-contiguous slices are never grouped into a single block span
+        let gapped_slices = vec![(0, 4), (6, 4)];
+        let gapped_chunk = plan_review_chunk(
+            &gapped_slices,
+            &blocks,
+            &pending,
+            (0, 0),
+            8192,
+            true,
+            true,
+        );
+        assert_eq!(gapped_chunk.page_indices, vec![0]);
+        assert_eq!(gapped_chunk.end, 4);
+
+        // Visual budget of 16 active turns groups 8+7=15 (typical manga spread), but stops on 10+8=18
+        let mut dense_blocks = Vec::new();
+        for _ in 0..33 {
+            dense_blocks.push(mk("待って", "Wait"));
+        }
+        let dense_slices = vec![(0, 8), (8, 7), (15, 10), (25, 8)];
+        let dense_pending: std::collections::BTreeSet<usize> = (0..33).collect();
+        let spread = plan_review_chunk(
+            &dense_slices,
+            &dense_blocks,
+            &dense_pending,
+            (0, 0),
+            8192,
+            true,
+            true,
+        );
+        assert_eq!(spread.page_indices, vec![0, 1]);
+        assert_eq!(spread.end, 15);
+        let heavy_single = plan_review_chunk(
+            &dense_slices,
+            &dense_blocks,
+            &dense_pending,
+            (2, 0),
+            8192,
+            true,
+            true,
+        );
+        assert_eq!(heavy_single.page_indices, vec![2]);
+        assert_eq!(heavy_single.end, 25);
     }
 
     #[test]

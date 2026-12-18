@@ -1445,14 +1445,17 @@ impl LlamaCppManager {
                 "После нехватки видеопамяти отключён GPU-кэш экспертов MoE"
             );
         }
+        let boot_mem = crate::gpu::sample();
+        let (default_cache_ram_mib, default_ctx_checkpoints) =
+            recommended_cache_budget(total_bytes, boot_mem.ram_total_mib);
         let mut caps = LlamaSpawnCapabilities {
             reserve_mib: effective_reserve_mib,
             use_fit_flags: true,
             use_reasoning_flag: true,
             moe_cache_mib: (prof.is_moe && eff_moe > 0).then_some(cache_mib),
             use_kv_quant: true,
-            use_cache_ram_cap: true,
-            use_ctx_checkpoints: true,
+            cache_ram_mib: Some(default_cache_ram_mib),
+            ctx_checkpoints: Some(default_ctx_checkpoints),
             use_batch_flags: true,
             has_projector: projector.is_some(),
             image_max_tokens: projector.is_some().then_some(560),
@@ -1603,12 +1606,12 @@ impl LlamaCppManager {
                         || low_log.contains("unrecognized")
                         || low_log.contains("error while handling argument");
                     if attempt < 7 && is_arg_err {
-                        if caps.use_ctx_checkpoints
+                        if caps.ctx_checkpoints.is_some()
                             && (low_log.contains("ctx-checkpoints")
                                 || low_log.contains("swa-checkpoints")
                                 || low_log.contains("ctxcp"))
                         {
-                            caps.use_ctx_checkpoints = false;
+                            caps.ctx_checkpoints = None;
                             retry_with_adjusted_caps = true;
                             break;
                         }
@@ -1638,10 +1641,10 @@ impl LlamaCppManager {
                             retry_with_adjusted_caps = true;
                             break;
                         }
-                        if caps.use_cache_ram_cap
+                        if caps.cache_ram_mib.is_some()
                             && (low_log.contains("cache-ram") || low_log.contains("-cram"))
                         {
-                            caps.use_cache_ram_cap = false;
+                            caps.cache_ram_mib = None;
                             retry_with_adjusted_caps = true;
                             break;
                         }
@@ -1937,6 +1940,17 @@ pub(crate) fn effective_n_cpu_moe_for_launch(
     }
 }
 
+/// Подбирает объём `--cache-ram` и число `--ctx-checkpoints` по размеру модели и ОЗУ,
+/// чтобы чекпоинты конца страницы не стирали кэш общей системной инструкции (`pos_max ~ 1941`).
+pub(crate) fn recommended_cache_budget(total_bytes: u64, ram_total_mib: Option<u64>) -> (u32, u32) {
+    let tight_ram = ram_total_mib.is_none_or(|t| t <= 36_864) && total_bytes > 21_500_000_000;
+    if tight_ram {
+        (1024, 3)
+    } else {
+        (2048, 4)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LlamaSpawnCapabilities {
     pub reserve_mib: u32,
@@ -1944,8 +1958,8 @@ pub(crate) struct LlamaSpawnCapabilities {
     pub use_reasoning_flag: bool,
     pub moe_cache_mib: Option<u32>,
     pub use_kv_quant: bool,
-    pub use_cache_ram_cap: bool,
-    pub use_ctx_checkpoints: bool,
+    pub cache_ram_mib: Option<u32>,
+    pub ctx_checkpoints: Option<u32>,
     pub use_batch_flags: bool,
     pub has_projector: bool,
     pub image_max_tokens: Option<u32>,
@@ -2033,15 +2047,23 @@ pub(crate) fn build_llama_server_args(
         args.extend(["-ctk", "q8_0", "-ctv", "q8_0"].into_iter().map(OsString::from));
     }
 
-    if caps.use_cache_ram_cap {
-        // Ограничиваем RAM-кэш чекпоинтов до 1 ГБ (вместо дефолтных 8 ГБ), чтобы не душить ОЗУ на 32 ГБ ПК.
-        args.extend(["--cache-ram", "1024"].into_iter().map(OsString::from));
+    if let Some(cache_ram_mib) = caps.cache_ram_mib {
+        // Ограничиваем RAM-кэш чекпоинтов (1–2 ГБ вместо дефолтных 8 ГБ), чтобы не душить ОЗУ на 32 ГБ ПК.
+        args.extend(
+            ["--cache-ram", &cache_ram_mib.to_string()]
+                .into_iter()
+                .map(OsString::from),
+        );
     }
 
-    if caps.use_ctx_checkpoints {
-        // Ограничиваем число чекпоинтов SWA-контекста (по умолчанию 32):
-        // на Gemma 4 это предотвращает раздувание RAM на 10–25 ГБ и экономит ~2 ГБ VRAM.
-        args.extend(["--ctx-checkpoints", "1"].into_iter().map(OsString::from));
+    if let Some(ctx_checkpoints) = caps.ctx_checkpoints {
+        // Храним 3–4 чекпоинта вместо дефолтных 32 и вместо 1:
+        // это экономит гигабайты памяти, но НЕ даёт чекпоинту конца страницы стирать кэш системного промпта.
+        args.extend(
+            ["--ctx-checkpoints", &ctx_checkpoints.to_string()]
+                .into_iter()
+                .map(OsString::from),
+        );
     }
 
     if caps.use_batch_flags {
@@ -2459,8 +2481,8 @@ mod tests {
                 use_reasoning_flag: true,
                 moe_cache_mib: None,
                 use_kv_quant: true,
-                use_cache_ram_cap: true,
-                use_ctx_checkpoints: true,
+                cache_ram_mib: Some(1024),
+                ctx_checkpoints: Some(3),
                 use_batch_flags: true,
                 has_projector: false,
                 image_max_tokens: None,
@@ -2479,7 +2501,8 @@ mod tests {
         assert!(dense_args.windows(2).any(|w| w == ["-ctk", "q8_0"]));
         assert!(dense_args.windows(2).any(|w| w == ["-ctv", "q8_0"]));
         assert!(dense_args.windows(2).any(|w| w == ["--cache-ram", "1024"]));
-        assert!(dense_args.windows(2).any(|w| w == ["--ctx-checkpoints", "1"]));
+        assert!(dense_args.windows(2).any(|w| w == ["--ctx-checkpoints", "3"]));
+        assert!(!dense_args.iter().any(|s| s == "--spec-type"));
         assert!(dense_args.windows(2).any(|w| w == ["-b", "2048"]));
         assert!(dense_args.windows(2).any(|w| w == ["-ub", "512"]));
         assert!(!dense_args.iter().any(|s| s == "--image-max-tokens" || s == "--no-mmproj-offload"));
@@ -2504,8 +2527,8 @@ mod tests {
                 use_reasoning_flag: true,
                 moe_cache_mib: Some(moe_cache_mib(4096, true, false)),
                 use_kv_quant: true,
-                use_cache_ram_cap: true,
-                use_ctx_checkpoints: true,
+                cache_ram_mib: Some(2048),
+                ctx_checkpoints: Some(4),
                 use_batch_flags: true,
                 has_projector: true,
                 image_max_tokens: Some(560),
@@ -2519,6 +2542,12 @@ mod tests {
 
         assert!(moe_args.windows(2).any(|w| w == ["-fit", "off"]));
         assert!(!moe_args.iter().any(|w| w == "-fitt" || w == "--fit-ctx"));
+        assert!(!moe_args.iter().any(|w| w == "--spec-type"));
+        assert!(moe_args.windows(2).any(|w| w == ["--cache-ram", "2048"]));
+        assert!(moe_args.windows(2).any(|w| w == ["--ctx-checkpoints", "4"]));
+        assert_eq!(recommended_cache_budget(25_200_000_000, Some(31_863)), (1024, 3));
+        assert_eq!(recommended_cache_budget(18_000_000_000, Some(31_863)), (2048, 4));
+        assert_eq!(recommended_cache_budget(25_200_000_000, Some(65_536)), (2048, 4));
         assert_eq!(extra_layers(4096, Some(900), Some(8192)), 4);
         assert_eq!(extra_layers(4096, Some(900), Some(3100)), 1);
         assert_eq!(extra_layers(4096, Some(900), Some(1200)), 0);
@@ -2545,8 +2574,8 @@ mod tests {
                 use_reasoning_flag: false,
                 moe_cache_mib: None,
                 use_kv_quant: false,
-                use_cache_ram_cap: false,
-                use_ctx_checkpoints: false,
+                cache_ram_mib: None,
+                ctx_checkpoints: None,
                 use_batch_flags: false,
                 has_projector: false,
                 image_max_tokens: None,

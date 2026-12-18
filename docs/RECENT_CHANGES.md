@@ -11,6 +11,16 @@
 
 ## Последние изменения
 
+### 2026-12-18 · v7.4.3 (uncommitted) — Починка Prefix-кэша `--ctx-checkpoints` и группировка страниц при вычитке
+
+- **Сохранение чекпоинта системного промпта (`crates/miko-translator/src/llamacpp.rs`):**
+  - В `LlamaSpawnCapabilities` добавлен динамический расчёт `recommended_cache_budget` (`cache_ram_mib` + `ctx_checkpoints`): `--ctx-checkpoints 3` / `--cache-ram 1024` для тяжёлых моделей > 21,5 ГБ на 32 ГБ ОЗУ и `--ctx-checkpoints 4` / `--cache-ram 2048` при свободном запасе памяти — чекпоинты конца страницы больше не стирают чекпоинт общей системной инструкции (`pos_max ~ 1941`). По A/B-замеру на реальной 40-страничной главе (`31B Q6_K`) попадания в Prefix-кэш выросли с `9.9%` до `53.5%` (экономия ~98,5 с на чтении промптов).
+  - Спекулятивное декодирование `--spec-type ngram-simple` было протестировано на A/B-прогоне и намеренно **убрано**: на переводе JA→EN (где вход и выход на разных языках) принятие догадок составляло 6–16%, что на CPU-оффлоадной `31B` замедляло генерацию с `3.0` до `2.5 ток/с`.
+- **Группировка страниц в вычитке и поддержка нескольких изображений (`crates/miko-translator/src/{client,proofread}.rs`, `crates/miko-server/src/folder_job.rs`):**
+  - Добавлены `call_llamacpp_chat_with_images` и `proofread_local_pages`: поддерживают передачу нескольких последовательных изображений (`image_url`) с сохранением побайтово идентичного `system`-промпта (подсказка по `page` передаётся в `user`-сообщении, чтобы не сбрасывать KV Prefix-кэш).
+  - В `review_batch` добавлен планировщик `plan_review_chunk`: объединяет соседние смежные страницы с editable-репликами (до 2 страниц / <= 16 активных реплик и <= 20 блоков в визуальном режиме при `local_num_ctx >= 6144`, до 4 страниц / <= 18 реплик в текстовом режиме), сокращая число запросов вычитки.
+- **Проверка:** `cargo clippy --workspace --all-targets -- -D warnings` (0 предупреждений), `cargo test --workspace` (233 passed, 0 failed, 4 ignored), `node crates/miko-server/tests/reliability-ui.cjs` (OK), `cargo build --release -p miko-server` + `--self-check` (`SELF_CHECK OK`).
+
 ### 2026-12-18 · v7.4.3 (uncommitted) — Шаг 4 оптимизации: телеметрия скорости и Prefix-кэша `llama-server` в отчёте главы и QA-инспекторе
 
 - **Сбор метрик `timings` / `usage` (`crates/miko-translator/src/{llamacpp,client,lib}.rs`):**
