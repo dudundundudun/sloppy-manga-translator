@@ -1259,12 +1259,20 @@ impl LlamaCppManager {
         let want_vision = vision != VisionDemand::Off;
         let mut projector = self.projector_for(&model_path, want_vision);
         let eff_ctx = prof.default_num_ctx;
+        let boot_mem = crate::gpu::sample();
+        let prefer_cpu_mmproj = should_offload_mmproj_to_cpu(
+            prof.is_moe,
+            total_bytes,
+            projector.is_some(),
+            boot_mem.total_mib,
+            available_ram(&boot_mem),
+        );
         let base_moe = recommended_n_cpu_moe(model_ref, total_bytes, n_cpu_moe_override);
         let mut eff_moe = effective_n_cpu_moe_for_launch(
             prof.is_moe,
             base_moe,
             n_cpu_moe_override,
-            projector.is_some(),
+            projector.is_some() && !prefer_cpu_mmproj,
         );
         let mut mtp_drafter = self.mtp_drafter_for(&model_path, prof.is_moe, eff_moe);
         self.touch_activity();
@@ -1445,7 +1453,6 @@ impl LlamaCppManager {
                 "После нехватки видеопамяти отключён GPU-кэш экспертов MoE"
             );
         }
-        let boot_mem = crate::gpu::sample();
         let (default_cache_ram_mib, default_ctx_checkpoints) =
             recommended_cache_budget(total_bytes, boot_mem.ram_total_mib);
         let mut caps = LlamaSpawnCapabilities {
@@ -1459,11 +1466,11 @@ impl LlamaCppManager {
             use_batch_flags: true,
             has_projector: projector.is_some(),
             image_max_tokens: projector.is_some().then_some(560),
-            no_mmproj_offload: false,
+            no_mmproj_offload: prefer_cpu_mmproj,
             use_log_file: log_path.is_some(),
         };
         let mut tried_extra_moe_offload = false;
-        let mut tried_cpu_mmproj = false;
+        let mut tried_cpu_mmproj = prefer_cpu_mmproj;
         let mut failed_projector: Option<PathBuf> = None;
         let mut adjusted = false;
         let mut dense_adjustments = 0u32;
@@ -1938,6 +1945,23 @@ pub(crate) fn effective_n_cpu_moe_for_launch(
     } else {
         base_moe
     }
+}
+
+/// Для тяжёлых MoE-моделей (`>= 20 ГБ`, например Gemma 4 26B-A4B Q6_K/Q8_0) на 16 ГБ VRAM
+/// выгоднее держать проектор зрения `mmproj` (~0.75 ГБ) в ОЗУ (`--no-mmproj-offload`):
+/// это освобождает ~0.8–1.0 ГБ VRAM под дополнительные слои MoE на GPU и убирает лишние перезапуски.
+pub(crate) fn should_offload_mmproj_to_cpu(
+    is_moe: bool,
+    total_bytes: u64,
+    has_projector: bool,
+    vram_total_mib: Option<u64>,
+    ram_free_mib: Option<u64>,
+) -> bool {
+    is_moe
+        && has_projector
+        && total_bytes >= 20_000_000_000
+        && vram_total_mib.is_none_or(|t| t <= 17_408)
+        && ram_free_mib.is_none_or(|r| r >= 4096)
 }
 
 /// Подбирает объём `--cache-ram` и число `--ctx-checkpoints` по размеру модели и ОЗУ,
@@ -2548,6 +2572,11 @@ mod tests {
         assert_eq!(recommended_cache_budget(25_200_000_000, Some(31_863)), (1024, 3));
         assert_eq!(recommended_cache_budget(18_000_000_000, Some(31_863)), (2048, 4));
         assert_eq!(recommended_cache_budget(25_200_000_000, Some(65_536)), (2048, 4));
+        assert!(should_offload_mmproj_to_cpu(true, 22_640_000_000, true, Some(16_303), Some(18_000)));
+        assert!(!should_offload_mmproj_to_cpu(false, 25_200_000_000, true, Some(16_303), Some(18_000)));
+        assert!(!should_offload_mmproj_to_cpu(true, 12_000_000_000, true, Some(16_303), Some(18_000)));
+        assert!(!should_offload_mmproj_to_cpu(true, 22_640_000_000, true, Some(24_576), Some(18_000)));
+        assert!(!should_offload_mmproj_to_cpu(true, 22_640_000_000, true, Some(16_303), Some(2_048)));
         assert_eq!(extra_layers(4096, Some(900), Some(8192)), 4);
         assert_eq!(extra_layers(4096, Some(900), Some(3100)), 1);
         assert_eq!(extra_layers(4096, Some(900), Some(1200)), 0);
