@@ -11,7 +11,17 @@
 
 ## Последние изменения
 
-### 2026-12-18 · v7.4.3 (uncommitted) — Починка Prefix-кэша `--ctx-checkpoints` и группировка страниц при вычитке
+### 2026-12-18 · v7.4.3 (uncommitted) — Дорисовка всех готовых страниц при паузе, защита от перезапуска LLM на коротких просадках VRAM и изменяемый размер списка страниц
+
+- **Фаза 3 при паузе и стабильность визуальной вычитки (`crates/miko-server/src/folder_job.rs`):**
+  - В `render_and_publish_batch` добавлен флаг `finish_translated` и локальный `interrupted`: при дорисовывании очереди уже переведённых пачек в Фазе 3 после нажатия «Пауза/Стоп» (`finish_translated = true`) отрисовываются все готовые страницы, а не только первая (ранее `*acc.stopped_early` уже был `true` и прерывал цикл после первого `publish_group`).
+  - В `review_batch` при ошибке `TranslatorError::Memory` перед выгрузкой `mmproj` добавлена короткая пауза (`2–5 с`) и повтор визуальной вычитки: это защищает от ложных перезапусков `llama-server` и сброса Prefix-кэша при секундных просадках VRAM до ~930–980 МБ.
+- **Изменяемый размер списка страниц и защита информационного окна (`web_studio.html`):**
+  - Исправлено сжатие `.live-monitor-card.expanded` при длинном списке страниц (150+ стр.): карточка мониторинга теперь имеет `flex: 1 1 200px; min-height: 140px`, а список `.pages-scroll` при развёрнутом мониторе ограничен `--sidebar-pages-h` (по умолчанию `210px`).
+  - Между карточкой мониторинга и фильтром списка страниц добавлен перетаскиваемый горизонтальный разделитель `#sidebar-pages-splitter` (с сохранением высоты `sidebar_pages_height` в `localStorage` и сбросом по двойному клику).
+- **Проверка:** `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `node crates/miko-server/tests/reliability-ui.cjs`, `cargo build --release -p miko-server`, `--self-check`.
+
+### 2026-12-18 · v7.4.3 (43c53c5) — Починка Prefix-кэша `--ctx-checkpoints` и группировка страниц при вычитке
 
 - **Сохранение чекпоинта системного промпта (`crates/miko-translator/src/llamacpp.rs`):**
   - В `LlamaSpawnCapabilities` добавлен динамический расчёт `recommended_cache_budget` (`cache_ram_mib` + `ctx_checkpoints`): `--ctx-checkpoints 3` / `--cache-ram 1024` для тяжёлых моделей > 21,5 ГБ на 32 ГБ ОЗУ и `--ctx-checkpoints 4` / `--cache-ram 2048` при свободном запасе памяти — чекпоинты конца страницы больше не стирают чекпоинт общей системной инструкции (`pos_max ~ 1941`). По A/B-замеру на реальной 40-страничной главе (`31B Q6_K`) попадания в Prefix-кэш выросли с `9.9%` до `53.5%` (экономия ~98,5 с на чтении промптов).

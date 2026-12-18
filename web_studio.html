@@ -900,14 +900,25 @@
     }
 
     .live-monitor-card.expanded {
-      flex-shrink: 1;
-      min-height: 0;
-      max-height: 46vh;
+      flex: 1 1 200px;
+      min-height: 140px;
+      max-height: none;
       overflow-y: auto;
     }
 
     .live-monitor-card.expanded .lm-drawer-body {
       display: flex;
+    }
+
+    .sidebar-pages-splitter {
+      margin: 0 !important;
+      height: 10px;
+      flex-shrink: 0;
+    }
+
+    .sidebar-pages-splitter::after {
+      width: 64px;
+      height: 4px;
     }
 
     .lm-toggle-btn {
@@ -1148,7 +1159,7 @@
     }
 
     .pages-scroll {
-      flex: 1 1 auto;
+      flex: 1 1 0;
       background: rgba(12, 10, 19, 0.68);
       border: 1px solid var(--border-subtle);
       border-radius: 10px;
@@ -1158,6 +1169,11 @@
       flex-direction: column;
       gap: 2px;
       min-height: 68px;
+    }
+
+    .live-monitor-card.expanded.lm-split-active ~ .pages-scroll {
+      flex: 0 0 var(--sidebar-pages-h, 210px);
+      max-height: 74vh;
     }
 
     .page-row {
@@ -5179,6 +5195,8 @@
           </div>
         </div>
 
+        <div class="panel-splitter h-splitter sidebar-pages-splitter hidden" id="sidebar-pages-splitter" role="separator" aria-orientation="horizontal" tabindex="0" title="Потяните вверх или вниз, чтобы изменить размер списка страниц (двойной клик — сброс)"></div>
+
         <div class="pages-filter-bar" id="pages-filter-bar">
           <button class="pages-filter-btn active" id="pfilt-all" onclick="setPagesListFilter('all')">Все</button>
           <button class="pages-filter-btn" id="pfilt-wait" onclick="setPagesListFilter('wait')">Ждут</button>
@@ -7147,6 +7165,11 @@ Style & Localization Guidelines:
       document.documentElement.style.setProperty("--left-sidebar-w", (uiSettings.left_sidebar_width || 360) + "px");
       document.documentElement.style.setProperty("--right-editor-w", (uiSettings.right_editor_width || uiSettings.right_panel_width || 460) + "px");
       document.documentElement.style.setProperty("--bottom-editor-h", (uiSettings.bottom_panel_height || 340) + "px");
+      if (Number(uiSettings.sidebar_pages_height) >= 68) {
+        document.documentElement.style.setProperty("--sidebar-pages-h", Math.round(Number(uiSettings.sidebar_pages_height)) + "px");
+      } else {
+        document.documentElement.style.removeProperty("--sidebar-pages-h");
+      }
 
       const stageWrap = document.getElementById("main-stage-wrap");
       const mode = ["right", "bottom", "floating"].includes(uiSettings.editor_dock_mode)
@@ -17671,10 +17694,11 @@ Style & Localization Guidelines:
 
     /* ==================== DRAGGABLE SPLITTERS & FLOATING WINDOW ==================== */
     (function initSplittersAndFloatingDrag() {
-      let dragMode = null; // 'left-sidebar' | 'editor-right' | 'editor-bottom' | 'floating-editor' | 'inline-popup'
+      let dragMode = null; // 'left-sidebar' | 'sidebar-pages' | 'editor-right' | 'editor-bottom' | 'floating-editor' | 'inline-popup'
       let startX = 0, startY = 0, startSize = 0, startLeft = 0, startTop = 0;
 
       const leftSplitter = document.getElementById("left-sidebar-splitter");
+      const sidebarPagesSplitter = document.getElementById("sidebar-pages-splitter");
       const editorSplitter = document.getElementById("editor-splitter");
       const editorDragHandle = document.getElementById("editor-drag-handle");
       const popupDragBar = document.getElementById("inline-popup-drag-bar");
@@ -17683,6 +17707,7 @@ Style & Localization Guidelines:
         if (!dragMode) return;
         document.body.classList.remove("resizing-panels");
         if (leftSplitter) leftSplitter.classList.remove("dragging");
+        if (sidebarPagesSplitter) sidebarPagesSplitter.classList.remove("dragging");
         if (editorSplitter) editorSplitter.classList.remove("dragging");
         if (saveUi) saveLocalUiSettings();
         dragMode = null;
@@ -17698,6 +17723,25 @@ Style & Localization Guidelines:
           startSize = document.getElementById("bento-left").getBoundingClientRect().width;
           document.body.classList.add("resizing-panels");
           leftSplitter.classList.add("dragging");
+        });
+      }
+
+      if (sidebarPagesSplitter) {
+        sidebarPagesSplitter.addEventListener("pointerdown", (e) => {
+          if (e.button !== 0) return;
+          const pagesEl = document.getElementById("pages-list");
+          if (!pagesEl) return;
+          e.preventDefault();
+          dragMode = "sidebar-pages";
+          startY = e.clientY;
+          startSize = pagesEl.getBoundingClientRect().height;
+          document.body.classList.add("resizing-panels");
+          sidebarPagesSplitter.classList.add("dragging");
+        });
+        sidebarPagesSplitter.addEventListener("dblclick", () => {
+          delete uiSettings.sidebar_pages_height;
+          document.documentElement.style.removeProperty("--sidebar-pages-h");
+          saveLocalUiSettings();
         });
       }
 
@@ -17761,6 +17805,12 @@ Style & Localization Guidelines:
           uiSettings.left_sidebar_width = Math.round(nw);
           document.documentElement.style.setProperty("--left-sidebar-w", uiSettings.left_sidebar_width + "px");
           scheduleRelayoutBboxPins();
+        } else if (dragMode === "sidebar-pages") {
+          const leftEl = document.getElementById("bento-left");
+          const maxH = leftEl ? Math.max(120, Math.round(leftEl.getBoundingClientRect().height * 0.65)) : 460;
+          const nh = Math.max(68, Math.min(maxH, startSize - (e.clientY - startY)));
+          uiSettings.sidebar_pages_height = Math.round(nh);
+          document.documentElement.style.setProperty("--sidebar-pages-h", uiSettings.sidebar_pages_height + "px");
         } else if (dragMode === "editor-right") {
           const nw = Math.max(310, Math.min(window.innerWidth * 0.68, startSize - (e.clientX - startX)));
           uiSettings.right_panel_width = Math.round(nw);
@@ -18161,6 +18211,18 @@ Style & Localization Guidelines:
       return { activity, delayed: Boolean(active && waiting && !local && delay) };
     }
 
+    function syncSidebarPagesSplitter() {
+      const card = document.getElementById("live-monitor-card");
+      const splitter = document.getElementById("sidebar-pages-splitter");
+      const active = Boolean(card && card.style && card.style.display !== "none" && lmDetailsExpanded);
+      if (card && card.classList && typeof card.classList.toggle === "function") {
+        card.classList.toggle("lm-split-active", active);
+      }
+      if (splitter && splitter.classList && typeof splitter.classList.toggle === "function") {
+        splitter.classList.toggle("hidden", !active);
+      }
+    }
+
     function syncLiveMonitorExpandUi(hasActiveFlag = false) {
       const card = document.getElementById("live-monitor-card");
       const btn = document.getElementById("lm-btn-toggle-expand");
@@ -18169,6 +18231,7 @@ Style & Localization Guidelines:
         btn.classList.toggle("active", Boolean(lmDetailsExpanded) || Boolean(hasActiveFlag));
         btn.textContent = lmDetailsExpanded ? "Свернуть ▴" : "Управление ▾";
       }
+      syncSidebarPagesSplitter();
     }
 
     function toggleLiveMonitorDetails() {
@@ -18207,6 +18270,7 @@ Style & Localization Guidelines:
       lmUserHidden = true;
       const card = document.getElementById("live-monitor-card");
       if (card) card.style.display = "none";
+      syncSidebarPagesSplitter();
     }
 
     function formatLiveDuration(secVal) {
@@ -18227,9 +18291,11 @@ Style & Localization Guidelines:
       }
       if (!isActive && (!live.run_id || lmUserHidden)) {
         card.style.display = "none";
+        syncSidebarPagesSplitter();
         return;
       }
       card.style.display = "flex";
+      syncSidebarPagesSplitter();
 
       const stepElSec = Number(live.step_elapsed_sec || 0);
       const tokAge = live.last_token_age_sec;

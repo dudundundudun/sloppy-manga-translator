@@ -448,14 +448,44 @@ async fn review_batch(
                         return Ok((count, true));
                     }
                     Err(miko_translator::TranslatorError::Memory(limit)) => {
-                        // Free the vision projector before requesting text alone.
-                        visual = false;
-                        state.translator.llamacpp().try_unload_idle();
-                        push_folder_state(state, |j| {
-                            j.logs.push(format!(
-                                "[Вычитка] {limit}. Продолжаю по тексту без изображения."
-                            ))
-                        });
+                        // Brief VRAM dips (e.g. ~930–980 MiB for 2–4s) settle without restarting a 23 GB model.
+                        let wait_s = limit.wait_secs().clamp(2, 5);
+                        tokio::time::sleep(std::time::Duration::from_secs(wait_s)).await;
+                        match state
+                            .translator
+                            .proofread_local_pages(
+                                &req,
+                                part,
+                                &editable,
+                                Some(&chunk.block_pages),
+                                &thumbs_for_chunk,
+                            )
+                            .await
+                        {
+                            Ok(count) => return Ok((count, true)),
+                            Err(miko_translator::TranslatorError::Memory(limit2)) => {
+                                // Still short on VRAM after settle: free the vision projector before text alone.
+                                visual = false;
+                                state.translator.llamacpp().try_unload_idle();
+                                push_folder_state(state, |j| {
+                                    j.logs.push(format!(
+                                        "[Вычитка] {limit2}. Продолжаю по тексту без изображения."
+                                    ))
+                                });
+                            }
+                            Err(
+                                miko_translator::TranslatorError::VisionUnavailable
+                                | miko_translator::TranslatorError::ApiStatus { .. },
+                            ) => {
+                                visual = false;
+                                push_folder_state(state, |j| {
+                                    j.logs.push(
+                                        "[Вычитка] Изображение недоступно. Проверьте mmproj. Продолжаю по тексту.".into(),
+                                    )
+                                });
+                            }
+                            Err(err) => return Err(err),
+                        }
                     }
                     Err(
                         miko_translator::TranslatorError::VisionUnavailable
@@ -716,6 +746,7 @@ async fn render_and_publish_batch(
     step_started_ms: &Arc<AtomicU64>,
     job: RenderBatchJob,
     shrink_last_page: bool,
+    finish_translated: bool,
     acc: &mut RenderBatchAcc<'_>,
 ) -> bool {
     let b_num = job.b_num;
@@ -735,17 +766,20 @@ async fn render_and_publish_batch(
     while pages.peek().is_some() {
         let mut staged = Vec::new();
         let mut rendered = Vec::new();
+        let mut interrupted = false;
         let group_start = Instant::now();
         for _ in 0..8 {
             let Some(mut p) = pages.next() else {
                 break;
             };
             let is_final_page = shrink_last_page && pages.peek().is_none();
-            if state.folder_stop_flag.load(AtomicOrd::SeqCst)
+            if !finish_translated
+                && state.folder_stop_flag.load(AtomicOrd::SeqCst)
                 && p.blocks
                     .iter()
                     .any(|b| needs_translation(b, &opts.target_lang))
             {
+                interrupted = true;
                 *acc.stopped_early = true;
                 break;
             }
@@ -1109,7 +1143,7 @@ async fn render_and_publish_batch(
                 }
             });
         }
-        if *acc.stopped_early {
+        if interrupted {
             return true;
         }
     }
@@ -3342,6 +3376,7 @@ async fn process_batches(
                 &step_started_ms,
                 job,
                 shrink_last,
+                false,
                 &mut acc,
             )
             .await
@@ -3403,6 +3438,7 @@ async fn process_batches(
                 &step_started_ms,
                 job,
                 shrink_last,
+                true,
                 &mut acc,
             )
             .await
