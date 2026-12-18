@@ -175,6 +175,28 @@ pub(crate) enum Engine {
 }
 
 impl AppState {
+    pub(crate) fn bind_onnx_release(&self) {
+        // Capture the engines weakly. Never retain AppState through its translator.
+        let ocr = Arc::downgrade(&self.ocr_engine);
+        let cleaner = Arc::downgrade(&self.cleaner_engine);
+        let event = self.memory_event.clone();
+        self.translator.llamacpp().set_onnx_release(move || {
+            let ocr = ocr
+                .upgrade()
+                .and_then(|g| g.lock().unwrap_or_else(|e| e.into_inner()).take());
+            let cleaner = cleaner
+                .upgrade()
+                .and_then(|g| g.lock().unwrap_or_else(|e| e.into_inner()).take());
+            if ocr.is_none() && cleaner.is_none() {
+                return false;
+            }
+            miko_ort::drop_on_onnx_thread((ocr, cleaner));
+            *event.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some("Перед запуском llama.cpp освобождена память OCR и очистки");
+            true
+        });
+    }
+
     pub(crate) fn note_pressure(&self, message: &'static str) {
         tracing::warn!("{message}");
         *self.memory_event.lock().unwrap_or_else(|e| e.into_inner()) = Some(message);
@@ -204,24 +226,24 @@ impl AppState {
             pressure,
             Pressure::Limited | Pressure::Low | Pressure::Critical
         ) {
-            let mut dropped = false;
-            if engine != Engine::Ocr {
-                dropped |= self
-                    .ocr_engine
+            let dropped_ocr = if engine != Engine::Ocr {
+                self.ocr_engine
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .take()
-                    .is_some();
-            }
-            if engine != Engine::Cleaner {
-                dropped |= self
-                    .cleaner_engine
+            } else {
+                None
+            };
+            let dropped_cleaner = if engine != Engine::Cleaner {
+                self.cleaner_engine
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .take()
-                    .is_some();
-            }
-            if dropped {
+            } else {
+                None
+            };
+            if dropped_ocr.is_some() || dropped_cleaner.is_some() {
+                miko_ort::drop_on_onnx_thread((dropped_ocr, dropped_cleaner));
                 self.note_pressure("Освобождена память неактивного движка ONNX");
                 pressure = gpu::pressure(read());
             }
@@ -244,11 +266,68 @@ impl AppState {
         }
         Ok(lease)
     }
+
+    /// Выполняет операцию с OCR-движком под общей блокировкой устройства `admit_onnx`
+    /// и строго на едином постоянном потоке `miko-onnx-worker` (без утечек cuDNN-хендлов).
+    pub(crate) fn with_ocr_engine<T, F>(&self, label: &str, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&mut miko_ocr::RustOcrEngine) -> Result<T, String> + Send + 'static,
+        T: Send + 'static,
+    {
+        let _device = self.admit_onnx(label, Engine::Ocr)?;
+        let ocr_mutex = self.ocr_engine.clone();
+        let base_dir = self.base_dir.clone();
+        miko_ort::run_on_onnx_thread(move || {
+            let mut guard = ocr_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                let eng = miko_ocr::RustOcrEngine::load(&base_dir, true)
+                    .map_err(|e| e.to_string())?;
+                *guard = Some(eng);
+            }
+            f(guard.as_mut().expect("ocr engine initialized"))
+        })
+    }
+
+    /// Выполняет операцию с движком очистки под общей блокировкой устройства `admit_onnx`
+    /// и строго на едином постоянном потоке `miko-onnx-worker`.
+    pub(crate) fn with_cleaner_engine<T, F>(&self, label: &str, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&mut miko_cleaner::RustCleanerEngine) -> Result<T, String> + Send + 'static,
+        T: Send + 'static,
+    {
+        let _device = self.admit_onnx(label, Engine::Cleaner)?;
+        let cleaner_mutex = self.cleaner_engine.clone();
+        let base_dir = self.base_dir.clone();
+        miko_ort::run_on_onnx_thread(move || {
+            let mut guard = cleaner_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(miko_cleaner::RustCleanerEngine::load(&base_dir, true));
+            }
+            f(guard.as_mut().expect("cleaner engine initialized"))
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn hybrid_second_batch_releases_cleaner_even_before_pressure() {
+        let state = AppState::init_in_memory(std::env::temp_dir()).unwrap();
+        let manager = state.translator.llamacpp().clone();
+        let lease = manager.acquire_device("Глава · перевод").await;
+        *state.cleaner_engine.lock().unwrap() = Some(miko_cleaner::RustCleanerEngine::new_cv_only(
+            state.base_dir.clone(),
+        ));
+        assert!(manager.release_onnx_locked(&lease));
+        assert!(state.cleaner_engine.lock().unwrap().is_none());
+        assert!(!manager.release_onnx_locked(&lease));
+        let weak = Arc::downgrade(&state);
+        drop(state);
+        assert!(weak.upgrade().is_none());
+        assert!(!manager.release_onnx_locked(&lease));
+    }
+
     #[test]
     fn admission_releases_resources_and_bounds_low_memory_waits() {
         let state = AppState::init_in_memory(std::env::temp_dir()).unwrap();

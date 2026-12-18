@@ -49,9 +49,12 @@
      - Сопоставляет 18+ термины со встроенным каноном (`assets/canon_en_adult.json` + пользовательские оверрайды из SQLite `canon_overrides`).
      - Вычисляет плотность NSFW (`nsfw_line_ratio`, `nsfw_explicit_lines`) и формирует краткий `chapter_brief` (<= 600 символов).
 
-2. **Разбиение на пачки и управление VRAM**
+2. **Разбиение на пачки, фазовый режим и управление VRAM**
    - `build_page_batch_ranges` (`batch_plan.rs`) делит страницы на пачки по `batch_pages` (до 100) с авто-слиянием/балансировкой мелких «хвостов» по 1–5 страниц.
-   - Перед запуском локальной `llama-server` освобождает VRAM от ONNX-движков OCR/клинера (выгружая `ocr_engine` / `cleaner_engine`), чтобы максимум видеопамяти достался LLM.
+   - Для глав с локальной LLM (`llama.cpp` / Ollama) или гибридной локальной вычиткой / 18+ разделением после prepass включается **фазовый конвейер** (`should_defer_batch_render`): все пачки сначала переводятся и вычитываются подряд с чекпоинтами `checkpoint_drafts` и синхронизацией `rolling_context`, а очистка ONNX и вёрстка всех страниц выполняются одним проходом в Фазе 3 — без выгрузки и перезагрузки GGUF между пачками.
+   - При новом запуске или перезапуске `llama.cpp` (а также при остатке VRAM `< 4 GiB` на уже запущенном сервере) менеджер под общей блокировкой устройства выгружает простаивающие движки OCR и очистки на постоянном потоке `miko-onnx-worker`; при свободном запасе `>= 4 GiB` (`Pressure::Normal`) ONNX-движки остаются резидентными рядом с лёгкой LLM.
+   - В конце главы автоматическая выгрузка `llama-server` выполняется только при критическом дефиците VRAM (`< 1 GiB`), чтобы при нормальном остатке модель оставалась горячей для редактора и следующей главы (10-минутный idle-watchdog и выгрузка по потребности в `admit_onnx` сохраняются).
+   - Если сработала защита по памяти, `folder_job.rs` сохраняет полученные переводы и ожидающую вычитку, а уже полностью переведённые пачки из очереди Фазы 3 очищает и публикует. После прерываемого ожидания повторяются только недостающие реплики в той же локальной модели с сохранением привязки к страницам (лимит — два повтора на пачку).
 
 3. **Гибридный перевод (`miko-translator/src/client.rs`)**
    - `AppConfig::translation_snapshot` исключает облачные настройки из профиля `local_only`. Для отдельных реплик, CLI, глав и ручных действий используются те же настройки разделения. Привязка ключа к адресату описана в [справочнике API](docs/API_AND_CONFIG.md).
@@ -62,7 +65,8 @@
    - **Раздельный режим Cloud + 18+ (`preflight_nsfw_split`):** явные 18+ фразы сразу маршрутизируются на локальную модель, а обычные реплики — в облако (с откатом оставшихся на локальную, если облако упало или вернуло 502/отказ).
    - **Локальный путь (`llama.cpp` / Ollama):**
      - **Динамический мега-батчинг** (`partition_ranges_for_local_budget`): упаковывает всю пачку (~80–120 фраз) в минимальное число равномерных запросов с авто-делением пополам при переполнении контекста.
-     - `LlamaCppManager` (`llamacpp.rs`) поднимает `tools/llama_cpp/llama-server.exe` с флагами `-ngl auto -fit on -fitt <llamacpp_reserve_mib> --fit-ctx 8192 -fa on -np 1 --jinja -c <ctx> -ctk q8_0 -ctv q8_0 --cache-ram 1024 --reasoning off --log-file logs/llama_server.log`, привязывает процесс к Win32 Job Object (`KILL_ON_JOB_CLOSE`) и выгружает его через 10 мин простоя (`LLAMA_IDLE_UNLOAD_SECS = 600`).
+     - `LlamaCppManager` (`llamacpp.rs`) поднимает `tools/llama_cpp/llama-server.exe` с флагами `-ngl auto -fit on -fitt <llamacpp_reserve_mib> --fit-ctx 8192 -fa on -np 1 --jinja -c <ctx> -ctk q8_0 -ctv q8_0 --cache-ram 1024 --ctx-checkpoints 1 -b 2048 -ub 512/1024 --reasoning off --log-file logs/llama_server.log` (и `--image-max-tokens 560` при `mmproj`, с авто-откатом на `--no-mmproj-offload` при нехватке VRAM и сохранением телеметрии `LlamaInferenceStats` из `timings`), привязывает процесс к Win32 Job Object (`KILL_ON_JOB_CLOSE`) и выгружает его через 10 мин простоя (`LLAMA_IDLE_UNLOAD_SECS = 600`).
+     - Для Prefix Caching (`cache_prompt: true`) статический `system`-промпт фиксируется неизменным на всю главу (`prompts.rs`), динамический контекст чанка перенесён в `user`, а `proofread.rs` дописывает правила вычитки строго в хвост `system`. При включённой визуальной вычитке прогрев и перевод сразу стартуют с `mmproj` (`VisionDemand::Prefer`), исключая перезагрузку модели перед вычиткой.
      - Таймаут `http_local` — **900 секунд**.
    - **Post-QA Linter (`qa_lint.rs`):** проверяет каждую переведённую реплику на `NameDrift`, `CanonForbidden`, `GrammarAnchor`, `StyleBan`, `UntranslatedJp`; в режиме `fix_and_retry` исправляет по правилам и отправляет проблемные строки на точечный доперевод.
    - Анализ с `chapter_prepass` учитывает актуальные сохранённые страницы всей главы и результаты OCR даже при повторе отдельных файлов. Перед очередной пачкой восстанавливаются до 16 последних реплик. Фоновая подготовка наследует контекст с теми же правилами исключения локальных реплик.
@@ -100,8 +104,8 @@
 - `src/storage.rs` — `StudioDb`, SQLite WAL. Таблица `cache_maintenance` хранит версию проверки переводов. `purge_refusal_cache` обрабатывает старые строки порциями по 512 и пропускает обработанную версию. Схема таблиц описана в `docs/API_AND_CONFIG.md`.
 - `src/lib.rs` (149) — экспорты, `is_text_already_in_target_lang`, `is_translation_effectively_unchanged`.
 
-### `crates/miko-ort` (431 строка) — ONNX Runtime
-- `src/lib.rs` (431) — динамический поиск и инициализация `onnxruntime.dll` (`ORT_DYLIB_PATH` -> `models/ort_runtime/`), авто-поиск CUDA DLL (`MIKO_CUDA_DLL_DIR`, `CUDA_PATH`, PyTorch `torch/lib`), `scan_onnx_inventory`, `verify_onnx_model`, выбор EP (`Cuda` -> `DirectMl` -> `Cpu`).
+### `crates/miko-ort` — ONNX Runtime
+- `src/lib.rs` — динамический поиск и инициализация `onnxruntime.dll` (`ORT_DYLIB_PATH` -> `models/ort_runtime/`), авто-поиск CUDA DLL (`MIKO_CUDA_DLL_DIR`, `CUDA_PATH`, PyTorch `torch/lib`), `scan_onnx_inventory`, `verify_onnx_model`, выбор EP (`Cuda` с `ArenaExtendStrategy::SameAsRequested` + `Heuristic` -> `DirectMl` без memory pattern -> `Cpu`), выделенный постоянный поток `miko-onnx-worker` (`run_on_onnx_thread`, `drop_on_onnx_thread`) и сжатие CUDA-арены (`cuda_shrink_run_options`).
 
 ### `crates/miko-ocr` — детекция и распознавание текста
 - `src/languages.rs` — приоритет словаря из `models/onnx`, затем из `models/manga-ocr-nar-small`, затем встроенного. `OcrCapabilities` показывает состав словаря и наличие файлов для интерфейса. Поле `japanese` отражает предварительную проверку.

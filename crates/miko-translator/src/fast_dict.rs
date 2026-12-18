@@ -415,5 +415,10 @@ mod tests {
             note: String::new(),
         }];
         assert!(db.lookup("ちかっ", "en", false, &user_g).is_none());
+
+        // Контекстно-зависимые いいぞ / いいよ / ううん не перехватываются жёстким словарём
+        assert!(db.lookup("いいぞ…", "en", false, &[]).is_none());
+        assert!(db.lookup("いいよ…", "en", false, &[]).is_none());
+        assert!(db.lookup("ううん", "en", false, &[]).is_none());
     }
 }

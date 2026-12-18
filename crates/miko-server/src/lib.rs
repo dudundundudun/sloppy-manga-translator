@@ -66,7 +66,7 @@ pub struct AppState {
     pub startup_ms: u128,
     resources: RwLock<Value>,
     chapter_memory: Mutex<resources::ChapterMemory>,
-    memory_event: Mutex<Option<&'static str>>,
+    memory_event: Arc<Mutex<Option<&'static str>>>,
     pub db: StudioDb,
     pub config: RwLock<AppConfig>,
     pub folder_job: RwLock<FolderJobState>,
@@ -82,8 +82,8 @@ pub struct AppState {
     pub ollama_pull_state: RwLock<bootstrap::OllamaPullProgress>,
     pub hf_cancel_flag: Arc<AtomicBool>,
     pub llamacpp_install_state: RwLock<llm_hub::LlamaInstallProgress>,
-    pub ocr_engine: Mutex<Option<RustOcrEngine>>,
-    pub cleaner_engine: Mutex<Option<RustCleanerEngine>>,
+    pub ocr_engine: Arc<Mutex<Option<RustOcrEngine>>>,
+    pub cleaner_engine: Arc<Mutex<Option<RustCleanerEngine>>>,
     pub translator: Arc<RustTranslator>,
     pub renderer: Arc<RustRendererEngine>,
     pub folder_stop_flag: Arc<AtomicBool>,
@@ -126,7 +126,7 @@ impl AppState {
             .set_reserve_mib(cfg.llamacpp_reserve_mib);
         translator.set_local_runtime_options(cfg.local_num_ctx, cfg.llamacpp_n_cpu_moe);
 
-        Ok(Arc::new(Self {
+        let state = Arc::new(Self {
             base_dir,
             persist_config: true,
             started_at: t0,
@@ -149,8 +149,8 @@ impl AppState {
             ollama_pull_state: RwLock::new(bootstrap::OllamaPullProgress::default()),
             hf_cancel_flag: Arc::new(AtomicBool::new(false)),
             llamacpp_install_state: RwLock::new(llm_hub::LlamaInstallProgress::default()),
-            ocr_engine: Mutex::new(None),
-            cleaner_engine: Mutex::new(None),
+            ocr_engine: Default::default(),
+            cleaner_engine: Default::default(),
             translator,
             renderer,
             folder_stop_flag: Arc::new(AtomicBool::new(false)),
@@ -162,7 +162,9 @@ impl AppState {
             picker_busy: Arc::new(AtomicBool::new(false)),
             picker_child_pid: Mutex::new(None),
             shutdown_notify: Notify::new(),
-        }))
+        });
+        state.bind_onnx_release();
+        Ok(state)
     }
 
     pub fn init_in_memory(
@@ -183,7 +185,7 @@ impl AppState {
             .llamacpp()
             .set_reserve_mib(cfg.llamacpp_reserve_mib);
         translator.set_local_runtime_options(cfg.local_num_ctx, cfg.llamacpp_n_cpu_moe);
-        Ok(Arc::new(Self {
+        let state = Arc::new(Self {
             base_dir,
             persist_config: false,
             started_at: t0,
@@ -206,8 +208,8 @@ impl AppState {
             ollama_pull_state: RwLock::new(bootstrap::OllamaPullProgress::default()),
             hf_cancel_flag: Arc::new(AtomicBool::new(false)),
             llamacpp_install_state: RwLock::new(llm_hub::LlamaInstallProgress::default()),
-            ocr_engine: Mutex::new(None),
-            cleaner_engine: Mutex::new(None),
+            ocr_engine: Default::default(),
+            cleaner_engine: Default::default(),
             translator,
             renderer,
             folder_stop_flag: Arc::new(AtomicBool::new(false)),
@@ -219,7 +221,9 @@ impl AppState {
             picker_busy: Arc::new(AtomicBool::new(false)),
             picker_child_pid: Mutex::new(None),
             shutdown_notify: Notify::new(),
-        }))
+        });
+        state.bind_onnx_release();
+        Ok(state)
     }
 
     pub fn persist_config_if_enabled(&self, cfg: &AppConfig) {
@@ -1839,20 +1843,10 @@ async fn run_ocr_rust(
     let st_clone = state.clone();
 
     let res = tokio::task::spawn_blocking(move || {
-        let _device = st_clone.admit_onnx("Студия · OCR", crate::resources::Engine::Ocr)?;
-        let mut guard = st_clone
-            .ocr_engine
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            let eng = RustOcrEngine::load(&st_clone.base_dir, true).map_err(|e| e.to_string())?;
-            *guard = Some(eng);
-        }
-        guard
-            .as_mut()
-            .expect("initialized")
-            .process_image_path(&img_owned, &opts)
-            .map_err(|e| e.to_string())
+        st_clone.with_ocr_engine("Студия · OCR", move |eng| {
+            eng.process_image_path(&img_owned, &opts)
+                .map_err(|e| e.to_string())
+        })
     })
     .await;
 
@@ -1965,39 +1959,23 @@ async fn run_clean_rust(
         let blocks = match supplied_blocks {
             Some(b) if !b.is_empty() => b,
             _ => {
-                let _device = st_clone.admit_onnx("Студия · OCR", crate::resources::Engine::Ocr)?;
-                let mut ocr_guard = st_clone
-                    .ocr_engine
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if ocr_guard.is_none() {
-                    let eng =
-                        RustOcrEngine::load(&st_clone.base_dir, true).map_err(|e| e.to_string())?;
-                    *ocr_guard = Some(eng);
-                }
-                let ocr_res = ocr_guard
-                    .as_mut()
-                    .expect("ocr initialized")
-                    .process_rgb_image(&rgb, &OcrOptions::default())
-                    .map_err(|e| e.to_string())?;
-                ocr_res.blocks
+                let rgb_ocr = rgb.clone();
+                st_clone.with_ocr_engine("Студия · OCR", move |eng| {
+                    eng.process_rgb_image(&rgb_ocr, &OcrOptions::default())
+                        .map(|r| r.blocks)
+                        .map_err(|e| e.to_string())
+                })?
             }
         };
 
-        let _device = st_clone.admit_onnx("Студия · очистка", crate::resources::Engine::Cleaner)?;
-        let mut clean_guard = st_clone
-            .cleaner_engine
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if clean_guard.is_none() {
-            *clean_guard = Some(RustCleanerEngine::load(&st_clone.base_dir, true));
-        }
         let src_str = img_owned.to_string_lossy().to_string();
-        let clean_res = clean_guard
-            .as_mut()
-            .expect("cleaner initialized")
-            .clean_image(&rgb, &blocks, &opts, Some(&src_str), mtime)
-            .map_err(|e| e.to_string())?;
+        let mut clean_opts = opts;
+        clean_opts.shrink_cuda_arena = true;
+        let blocks_for_clean = blocks.clone();
+        let clean_res = st_clone.with_cleaner_engine("Студия · очистка", move |eng| {
+            eng.clean_image(&rgb, &blocks_for_clean, &clean_opts, Some(&src_str), mtime)
+                .map_err(|e| e.to_string())
+        })?;
 
         if let Some(ref op) = out_owned {
             clean_res

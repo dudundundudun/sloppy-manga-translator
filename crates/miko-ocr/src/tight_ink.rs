@@ -1,5 +1,7 @@
-use image::RgbImage;
-use miko_cleaner::connected_components;
+use crate::preprocess::crop_with_padding;
+use image::{Rgb, RgbImage};
+use miko_cleaner::{connected_components, fill_polygon};
+use miko_core::clip_polygon_to_rect;
 
 fn luma_u8(r: u8, g: u8, b: u8) -> u8 {
     ((0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32).round() as i32).clamp(0, 255) as u8
@@ -214,6 +216,116 @@ pub fn compute_tight_ink_bbox(
         return valid_hint.unwrap_or([bx1, by1, bx2, by2]);
     }
     [ink_x1, ink_y1, ink_x2, ink_y2]
+}
+
+/// Вырезает фрагмент изображения для OCR с отступом `pad`; если передан контур `mask_poly`
+/// (для перекрывающихся/сдвоенных бабблов), заливает пиксели снаружи полигона медианным фоном
+/// внутри баббла, чтобы OCR не подхватывал перегородку `(` и чужие иероглифы соседнего облачка.
+pub fn crop_bubble_for_ocr(
+    img: &RgbImage,
+    bbox: [i32; 4],
+    pad: i32,
+    mask_poly: Option<&[[i32; 2]]>,
+) -> RgbImage {
+    let Some(poly) = mask_poly.filter(|p| p.len() >= 3) else {
+        return crop_with_padding(img, bbox, pad);
+    };
+    let iw = img.width() as i32;
+    let ih = img.height() as i32;
+    if iw <= 1 || ih <= 1 {
+        return crop_with_padding(img, bbox, pad);
+    }
+    let cx1 = (bbox[0] - pad).clamp(0, iw - 1);
+    let cy1 = (bbox[1] - pad).clamp(0, ih - 1);
+    let cx2 = (bbox[2] + pad).clamp(cx1 + 1, iw);
+    let cy2 = (bbox[3] + pad).clamp(cy1 + 1, ih);
+    let cw = (cx2 - cx1) as usize;
+    let ch = (cy2 - cy1) as usize;
+
+    let clipped = clip_polygon_to_rect(poly, [cx1, cy1, cx2, cy2]);
+    if clipped.len() < 3 {
+        return crop_with_padding(img, bbox, pad);
+    }
+    let local_poly: Vec<[i32; 2]> = clipped.iter().map(|&[px, py]| [px - cx1, py - cy1]).collect();
+    let mask = fill_polygon(&local_poly, cw, ch);
+    let inside_cnt = mask.iter().filter(|&&v| v > 0).count();
+    if inside_cnt < 36 {
+        return crop_with_padding(img, bbox, pad);
+    }
+
+    let step = (inside_cnt / 1024).max(1);
+    let mut rs = Vec::with_capacity(inside_cnt.min(1024) + 1);
+    let mut gs = Vec::with_capacity(inside_cnt.min(1024) + 1);
+    let mut bs = Vec::with_capacity(inside_cnt.min(1024) + 1);
+    let mut seen = 0usize;
+    for y in 0..ch {
+        let row = y * cw;
+        for x in 0..cw {
+            if mask[row + x] > 0 {
+                if seen.is_multiple_of(step) {
+                    let p = img.get_pixel((cx1 + x as i32) as u32, (cy1 + y as i32) as u32);
+                    rs.push(p[0]);
+                    gs.push(p[1]);
+                    bs.push(p[2]);
+                }
+                seen += 1;
+            }
+        }
+    }
+    let bg = Rgb([
+        percentile_u8(&rs, 50.0).round() as u8,
+        percentile_u8(&gs, 50.0).round() as u8,
+        percentile_u8(&bs, 50.0).round() as u8,
+    ]);
+
+    let mut out = RgbImage::from_pixel(cw as u32, ch as u32, bg);
+    for y in 0..ch {
+        let row = y * cw;
+        for x in 0..cw {
+            if mask[row + x] > 0 {
+                let p = *img.get_pixel((cx1 + x as i32) as u32, (cy1 + y as i32) as u32);
+                out.put_pixel(x as u32, y as u32, p);
+            }
+        }
+    }
+    out
+}
+
+/// Вычисляет плотный `text_bbox` строго по чернилам внутри полигона баббла `poly`
+/// (возвращает `None`, если внутри полигона не нашлось чернил — вызывающий код откатывается к обычному боксу).
+pub fn compute_tight_ink_bbox_masked(
+    img: &RgbImage,
+    bubble_bbox: [i32; 4],
+    poly: &[[i32; 2]],
+) -> Option<[i32; 4]> {
+    if poly.len() < 3 {
+        return None;
+    }
+    let iw = img.width() as i32;
+    let ih = img.height() as i32;
+    if iw <= 2 || ih <= 2 {
+        return None;
+    }
+    let bx1 = bubble_bbox[0].clamp(0, iw - 2);
+    let by1 = bubble_bbox[1].clamp(0, ih - 2);
+    let bx2 = bubble_bbox[2].clamp(bx1 + 2, iw);
+    let by2 = bubble_bbox[3].clamp(by1 + 2, ih);
+    let masked = crop_bubble_for_ocr(img, [bx1, by1, bx2, by2], 0, Some(poly));
+    let (has_ink, _) = has_meaningful_ink(&masked, false);
+    if !has_ink {
+        return None;
+    }
+    let local_tb = compute_tight_ink_bbox(
+        &masked,
+        [0, 0, masked.width() as i32, masked.height() as i32],
+        None,
+        false,
+    );
+    let gx1 = (bx1 + local_tb[0]).clamp(bx1, bx2 - 2);
+    let gy1 = (by1 + local_tb[1]).clamp(by1, by2 - 2);
+    let gx2 = (bx1 + local_tb[2]).clamp(gx1 + 2, bx2);
+    let gy2 = (by1 + local_tb[3]).clamp(gy1 + 2, by2);
+    Some([gx1, gy1, gx2, gy2])
 }
 
 /// Проверяет, имеет ли кандидат без полигона `YOLO26s-seg` реальную замкнутую светлую полость и тёмную рамку

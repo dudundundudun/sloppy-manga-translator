@@ -198,6 +198,7 @@ impl RustTranslator {
                             req.local_num_ctx,
                             req.llamacpp_n_cpu_moe,
                             None,
+                            crate::llamacpp::VisionDemand::Off,
                         )
                         .await
                     }

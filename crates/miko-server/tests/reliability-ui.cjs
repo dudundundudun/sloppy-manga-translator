@@ -12,6 +12,7 @@ assert.equal(ids.length,new Set(ids).size);
   const ctx = {};
   vm.runInNewContext(excerpt("function qualitySummary(", "function renderChapterNames("), ctx);
   assert(!ctx.qualitySummary({}).includes("undefined"));
+  assert.match(ctx.qualitySummary({quality_run:{checked:0,corrected:0,review_errors:0,memory_retries:2,memory_pause:"726 МиБ"}}),/повторов после нехватки памяти 2.*726 МиБ/);
   const s = ctx.qualitySummary({recovered:1,quality_run:{checked:12,corrected:3,review_errors:0,
     memory:{starts:2,adjustments:1,min_vram_mib:0,min_ram_mib:545,below_target:6,samples:8,critical_samples:2}}});
   assert.match(s,/вычитано 12.*VRAM 0 МиБ.*6 из 8.*критических 2.*545 МиБ/);
@@ -392,6 +393,11 @@ async function testMonitor() {
     .map(id=>[id,{style:{},classList:{toggle:noop}}]));
   const dom={document:{getElementById:id=>widgets[id],querySelectorAll:()=>[]}};
   vm.runInNewContext(excerpt("    let lmUserHidden =", "    function syncActivePageRowInList("),dom);
+  dom.renderLiveMonitor({status:"running",live:{stage:"memory_wait",activity:"memory_wait",memory_wait_secs:37,step_elapsed_sec:100}});
+  assert.match(widgets["lm-run-badge"].textContent,/повтор через 37 с/);
+  assert.equal(widgets["lm-stall-banner"].style.display,"none");
+  dom.renderLiveMonitor({status:"stopped",live:{run_id:"retry",memory_paused:true}});
+  assert.match(widgets["lm-run-badge"].textContent,/памяти.*сохранён/);
   for(const [activity,label] of [["loading_model","Подготовка модели"],["awaiting_response","Ожидание ответа модели"],
     ["received","Ответ получен"],["saving","Сохранение страниц"],["saved","Запись завершена"]]) {
     dom.renderLiveMonitor({status:"running",live:{...stalled,activity,expected_keys:3,received_keys:1}});

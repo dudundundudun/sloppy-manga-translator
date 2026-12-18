@@ -2,15 +2,16 @@ use crate::detectors::{
     box_iou, fuse_detections, RtDetrDetector, YoloBubbleDetector, YoloSegDetector,
 };
 use crate::filter::{
-    classify_filter_reason, is_hallucinated_ocr_text, is_likely_sfx_text, is_punct_only,
-    is_pure_sigh_text, sanitize_nar_stutter, should_skip_sfx_block,
+    classify_filter_reason, is_hallucinated_ocr_text, is_likely_sfx_text,
+    is_oversized_unanchored_single_char_noise, is_punct_only, is_pure_sigh_text,
+    sanitize_nar_stutter, should_skip_sfx_block,
 };
 use crate::nar::{NarError, NarRecognizer};
 use crate::preprocess::crop_with_padding;
 use crate::reading_order::sort_detections_reading_order;
 use crate::tight_ink::{
-    compute_tight_ink_bbox, find_enclosing_diagram_box, has_meaningful_ink,
-    verify_closed_bubble_cavity,
+    compute_tight_ink_bbox, compute_tight_ink_bbox_masked, crop_bubble_for_ocr,
+    find_enclosing_diagram_box, has_meaningful_ink, verify_closed_bubble_cavity,
 };
 use image::RgbImage;
 use miko_core::{normalize_clean_bbox, TextBlock};
@@ -247,23 +248,55 @@ impl RustOcrEngine {
                 }
             }
 
-            let tight_tb = compute_tight_ink_bbox(img, det.bbox, det.text_bbox, det.is_free_text);
+            let overlaps_sibling_bubble = !det.is_free_text
+                && existing_bubble_boxes.iter().any(|&eb| {
+                    if eb == det.bbox || box_iou(eb, det.bbox) >= 0.85 {
+                        return false;
+                    }
+                    let ix1 = eb[0].max(det.bbox[0]);
+                    let iy1 = eb[1].max(det.bbox[1]);
+                    let ix2 = eb[2].min(det.bbox[2]);
+                    let iy2 = eb[3].min(det.bbox[3]);
+                    ix2 > ix1 && iy2 > iy1
+                });
+            let (tight_tb, ocr_mask_poly) = if overlaps_sibling_bubble {
+                if let Some(poly) = det.bubble_polygon.as_deref().filter(|p| p.len() >= 3) {
+                    if let Some(masked_tb) = compute_tight_ink_bbox_masked(img, det.bbox, poly) {
+                        (masked_tb, Some(poly))
+                    } else {
+                        (
+                            compute_tight_ink_bbox(img, det.bbox, det.text_bbox, det.is_free_text),
+                            None,
+                        )
+                    }
+                } else {
+                    (
+                        compute_tight_ink_bbox(img, det.bbox, det.text_bbox, det.is_free_text),
+                        None,
+                    )
+                }
+            } else {
+                (
+                    compute_tight_ink_bbox(img, det.bbox, det.text_bbox, det.is_free_text),
+                    None,
+                )
+            };
             let ocr_box = if !det.is_free_text {
                 tight_tb
             } else {
                 det.bbox
             };
-            let raw_crop = crop_with_padding(img, ocr_box, 0);
+            let raw_crop = crop_bubble_for_ocr(img, ocr_box, 0, ocr_mask_poly);
             let (has_ink, ink_px) = has_meaningful_ink(&raw_crop, det.is_free_text);
             if !has_ink {
                 continue;
             }
 
-            let padded_crop = crop_with_padding(img, ocr_box, 8);
+            let padded_crop = crop_bubble_for_ocr(img, ocr_box, 8, ocr_mask_poly);
             let mut recognized = recognize_nar_adaptive(&mut self.nar, &padded_crop)?;
             if is_hallucinated_ocr_text(&recognized, ink_px, det.is_free_text) {
                 if !det.is_free_text && ocr_box != det.bbox {
-                    let fallback_crop = crop_with_padding(img, det.bbox, 10);
+                    let fallback_crop = crop_bubble_for_ocr(img, det.bbox, 10, ocr_mask_poly);
                     let fb_txt = recognize_nar_adaptive(&mut self.nar, &fallback_crop)?;
                     if !is_hallucinated_ocr_text(&fb_txt, ink_px, false) {
                         recognized = fb_txt;
@@ -284,6 +317,15 @@ impl RustOcrEngine {
                 && det.confidence < 0.65
                 && recognized.chars().count() <= 2
             {
+                continue;
+            }
+            if is_oversized_unanchored_single_char_noise(
+                &recognized,
+                det.bbox,
+                det.is_free_text,
+                det.bubble_polygon.is_some(),
+                det.confidence,
+            ) {
                 continue;
             }
             if opts.skip_sfx

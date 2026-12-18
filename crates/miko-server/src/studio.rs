@@ -8,11 +8,10 @@ use axum::response::{IntoResponse, Json, Response};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use image::{ImageFormat, RgbImage};
-use miko_cleaner::RustCleanerEngine;
 use miko_core::models::normalize_clean_bbox;
 use miko_core::security::reject_unc_path;
 use miko_core::TextBlock;
-use miko_ocr::{OcrOptions, RustOcrEngine};
+use miko_ocr::OcrOptions;
 use miko_renderer::{
     auto_diamond_wrap_lines, measure_text_width, resolve_font_for_text, FontCache, RenderOptions,
 };
@@ -420,26 +419,13 @@ pub async fn retranslate_single_block(
             .to_rgb8();
         let src_str = src_p.to_string_lossy().to_string();
         let mtime = file_stamp_ns(&src_p);
-        let _device =
-            st_clone.admit_onnx("Страница · очистка", crate::resources::Engine::Cleaner)?;
-        let mut cguard = st_clone
-            .cleaner_engine
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if cguard.is_none() {
-            *cguard = Some(RustCleanerEngine::load(&st_clone.base_dir, true));
-        }
-        let clean_res = cguard
-            .as_mut()
-            .expect("cleaner init")
-            .clean_image(
-                &rgb,
-                &blocks,
-                &crate::translation::clean_options(&cfg.pipeline_mode, true),
-                Some(&src_str),
-                mtime,
-            )
-            .map_err(|e| e.to_string())?;
+        let mut clean_opts = crate::translation::clean_options(&cfg.pipeline_mode, true);
+        clean_opts.shrink_cuda_arena = true;
+        let blocks_for_clean = blocks.clone();
+        let clean_res = st_clone.with_cleaner_engine("Страница · очистка", move |eng| {
+            eng.clean_image(&rgb, &blocks_for_clean, &clean_opts, Some(&src_str), mtime)
+                .map_err(|e| e.to_string())
+        })?;
         let default_font_path = cfg.resolve_default_font_path(&st_clone.base_dir);
         let render_res = st_clone
             .renderer
@@ -720,28 +706,19 @@ async fn run_full_rgb_pipeline(
     let rgb_ocr = rgb.clone();
     let min_tlen = min_text_length.max(1);
     let ocr_res = tokio::task::spawn_blocking(move || {
-        let _device = st_ocr.admit_onnx("Страница · OCR", crate::resources::Engine::Ocr)?;
-        let mut guard = st_ocr.ocr_engine.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            let eng = RustOcrEngine::load(&st_ocr.base_dir, true).map_err(|e| e.to_string())?;
-            *guard = Some(eng);
-        }
-        guard
-            .as_mut()
-            .expect("ocr initialized")
-            .process_rgb_image(
-                &rgb_ocr,
-                &OcrOptions {
-                    detect_free_text,
-                    text_filter_mode,
-                    min_text_length: min_tlen,
-                    rtl: ocr.rtl,
-                    skip_sfx,
-                    skip_sighs,
-                    ..Default::default()
-                },
-            )
-            .map_err(|e| e.to_string())
+        let ocr_opts = OcrOptions {
+            detect_free_text,
+            text_filter_mode,
+            min_text_length: min_tlen,
+            rtl: ocr.rtl,
+            skip_sfx,
+            skip_sighs,
+            ..Default::default()
+        };
+        st_ocr.with_ocr_engine("Страница · OCR", move |eng| {
+            eng.process_rgb_image(&rgb_ocr, &ocr_opts)
+                .map_err(|e| e.to_string())
+        })
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -762,6 +739,8 @@ async fn run_full_rgb_pipeline(
     );
     template.use_cache = use_cache;
     template.anti_censorship = anti_censorship_override.unwrap_or(cfg.anti_censorship_prompt);
+    template.prefer_vision_session =
+        initial_review && cfg.use_image_context && template.model.starts_with("llamacpp::");
     let mut image_used = false;
     let mut request = template.clone();
     request.blocks = ocr_res.blocks;
@@ -831,25 +810,19 @@ async fn run_full_rgb_pipeline(
     let (rendered_img, clean_ep, blocks_out, clean_ms, render_ms) =
         tokio::task::spawn_blocking(move || -> Result<_, String> {
             let clean_start = Instant::now();
-            let _device =
-                st_cr.admit_onnx("Страница · очистка", crate::resources::Engine::Cleaner)?;
-            let mut cguard = st_cr
-                .cleaner_engine
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if cguard.is_none() {
-                *cguard = Some(RustCleanerEngine::load(&st_cr.base_dir, true));
-            }
-            let cleaner = cguard.as_mut().expect("cleaner init");
-            let clean_res = cleaner
-                .clean_image(
+            let mut clean_opts = translation::clean_options(&mode, use_cache && src_str.is_some());
+            clean_opts.shrink_cuda_arena = true;
+            let blocks_for_clean = blocks_final.clone();
+            let clean_res = st_cr.with_cleaner_engine("Страница · очистка", move |eng| {
+                eng.clean_image(
                     &rgb,
-                    &blocks_final,
-                    &translation::clean_options(&mode, use_cache && src_str.is_some()),
+                    &blocks_for_clean,
+                    &clean_opts,
                     src_str.as_deref(),
                     src_mtime,
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())
+            })?;
             let ep = clean_res.timings.ep.clone();
             let clean_ms = clean_start.elapsed().as_millis();
             let render_start = Instant::now();
@@ -1477,26 +1450,13 @@ pub async fn save_edited_page(
         let src_str = src_clone.to_string_lossy().to_string();
         let mtime = file_stamp_ns(&src_clone);
 
-        let _device =
-            st_clone.admit_onnx("Страница · очистка", crate::resources::Engine::Cleaner)?;
-        let mut cguard = st_clone
-            .cleaner_engine
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if cguard.is_none() {
-            *cguard = Some(RustCleanerEngine::load(&st_clone.base_dir, true));
-        }
-        let clean_res = cguard
-            .as_mut()
-            .expect("cleaner init")
-            .clean_image(
-                &rgb,
-                &blocks,
-                &crate::translation::clean_options(&cfg.pipeline_mode, true),
-                Some(&src_str),
-                mtime,
-            )
-            .map_err(|e| e.to_string())?;
+        let mut clean_opts = crate::translation::clean_options(&cfg.pipeline_mode, true);
+        clean_opts.shrink_cuda_arena = true;
+        let blocks_for_clean = blocks.clone();
+        let clean_res = st_clone.with_cleaner_engine("Страница · очистка", move |eng| {
+            eng.clean_image(&rgb, &blocks_for_clean, &clean_opts, Some(&src_str), mtime)
+                .map_err(|e| e.to_string())
+        })?;
 
         let default_font_path = if let Some(ref df) = explicit_default_font {
             let mut tmp_cfg = cfg.clone();

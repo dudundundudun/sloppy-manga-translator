@@ -4,7 +4,12 @@ use miko_core::TextBlock;
 
 // Only borrow contiguous blank paper. If a border, artwork or a second
 // bubble lies in the proposed rectangle, retain the original cavity.
-pub(crate) fn expand(img: &RgbImage, blocks: &[TextBlock], index: usize) -> Option<TextBlock> {
+pub(crate) fn expand(
+    img: &RgbImage,
+    blocks: &[TextBlock],
+    suppressed: &[bool],
+    index: usize,
+) -> Option<TextBlock> {
     let b = &blocks[index];
     let [x, y, r, d] = b.bbox;
     if b.is_free_text
@@ -28,6 +33,7 @@ pub(crate) fn expand(img: &RgbImage, blocks: &[TextBlock], index: usize) -> Opti
     if blocks.iter().enumerate().any(|(j, other)| {
         let [a, b, c, d] = other.bbox;
         j != index
+            && !suppressed.get(j).copied().unwrap_or(false)
             && !other.is_deleted
             && a < right + 24
             && c > l - 24

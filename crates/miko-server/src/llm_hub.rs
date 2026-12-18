@@ -2118,15 +2118,23 @@ pub async fn post_llamacpp_warmup(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<LlamaWarmupPayload>,
 ) -> Response {
-    let (num_ctx, n_moe) = state
+    let (num_ctx, n_moe, want_vision) = state
         .config
         .read()
-        .map(|c| (c.local_num_ctx, c.llamacpp_n_cpu_moe))
-        .unwrap_or((4096, 0));
+        .map(|c| {
+            let vision = c.use_image_context
+                && matches!(
+                    c.pipeline_mode.as_str(),
+                    "ultra" | "accuracy" | "hq" | "max" | "high"
+                )
+                && matches!(c.ultra_proofread_mode.as_str(), "full" | "selective");
+            (c.local_num_ctx, c.llamacpp_n_cpu_moe, vision)
+        })
+        .unwrap_or((4096, 0, false));
     match state
         .translator
         .llamacpp()
-        .ensure_running(&payload.model, num_ctx, n_moe)
+        .ensure_running_with_vision(&payload.model, num_ctx, n_moe, want_vision)
         .await
     {
         Ok(url) => {

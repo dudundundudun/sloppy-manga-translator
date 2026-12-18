@@ -94,6 +94,28 @@ pub fn is_hallucinated_ocr_text(text: &str, ink_pixels: usize, is_free_text: boo
     false
 }
 
+/// Отсеивает ложные срабатывания детектора на пустой одежде/фоне без полигона баббла,
+/// когда на огромной рамке (`>= 24 000 px²`) с низкой уверенностью (`< 0.55`) OCR выдаёт
+/// лишь 1 случайный символ (например, `〜へ` на воротнике размером 340×276).
+pub fn is_oversized_unanchored_single_char_noise(
+    text: &str,
+    bbox: [i32; 4],
+    is_free_text: bool,
+    has_bubble_polygon: bool,
+    confidence: f32,
+) -> bool {
+    if is_free_text || has_bubble_polygon || confidence >= 0.55 || is_dialogue_whitelist(text) {
+        return false;
+    }
+    let core = strip_punct_re().replace_all(text.trim(), "");
+    if core.chars().count() > 1 {
+        return false;
+    }
+    let w = i64::from((bbox[2] - bbox[0]).max(1));
+    let h = i64::from((bbox[3] - bbox[1]).max(1));
+    w * h >= 24_000
+}
+
 #[inline]
 fn is_katakana_char(c: char) -> bool {
     ('\u{30A0}'..='\u{30FF}').contains(&c)
@@ -665,12 +687,40 @@ pub fn normalize_school_roman_numerals(text: &str) -> String {
     }
 }
 
+/// Убирает паразитные краевые слэши/палки (`/`, `\`, `|`), которые NAR-OCR иногда
+/// считывает с наклонных стенок острых бабблов непосредственно рядом с каной/кандзи (`/ぁッ` -> `ぁッ`).
+fn strip_spurious_ocr_edge_slashes(text: &str) -> String {
+    let trimmed = text.trim();
+    if !trimmed.chars().any(is_japanese_script_char) {
+        return trimmed.to_string();
+    }
+    let mut s = trimmed;
+    while let Some(rest) = s.strip_prefix(['/', '\\', '|']) {
+        let rest_t = rest.trim_start();
+        if rest_t.chars().next().is_some_and(is_japanese_script_char) {
+            s = rest_t;
+        } else {
+            break;
+        }
+    }
+    while let Some(rest) = s.strip_suffix(['/', '\\', '|']) {
+        let rest_t = rest.trim_end();
+        if rest_t.chars().next_back().is_some_and(is_japanese_script_char) {
+            s = rest_t;
+        } else {
+            break;
+        }
+    }
+    s.to_string()
+}
+
 /// Схлопывает аномальное парное заикание и вырожденные хвосты `manga-ocr-nar-small`
 /// на переполненных длинных горизонтальных строках (например, `'今今ははチチュームを5着描きまたたが'` -> `'今はチチュームを5着描きたが'`,
 /// `'これれら着着て'` -> `'これら着て'`, `'24444422ahhhhh0000000...ののののの'` -> без мусорных серий),
 /// сохраняя нетронутыми обычные реплики и эмоциональные возгласы (`'おおおおぉ!!'`, `'ああ…'`).
 pub fn sanitize_nar_stutter(text: &str) -> String {
-    let normalized = normalize_school_roman_numerals(text.trim());
+    let edge_clean = strip_spurious_ocr_edge_slashes(text);
+    let normalized = normalize_school_roman_numerals(&edge_clean);
     let trimmed = normalized.as_str();
     let chars: Vec<char> = trimmed.chars().collect();
     if chars.len() < 10 {
@@ -764,5 +814,44 @@ mod tests {
         assert_eq!(normalize_school_roman_numerals("PART III"), "PART III");
         assert_eq!(normalize_school_roman_numerals("C棟"), "C棟");
         assert_eq!(normalize_school_roman_numerals("B2F"), "B2F");
+    }
+
+    #[test]
+    fn sanitize_strips_edge_slashes_before_jp_and_filters_oversized_clothing_noise() {
+        assert_eq!(sanitize_nar_stutter("/ぁッ"), "ぁッ");
+        assert_eq!(sanitize_nar_stutter("|あッ/"), "あッ");
+        assert_eq!(sanitize_nar_stutter("1/2の確率"), "1/2の確率");
+        assert_eq!(sanitize_nar_stutter("/path/only"), "/path/only");
+
+        // 77.webp #7: huge non-polygon low-conf clothing box with 1 kana char "〜へ"
+        assert!(is_oversized_unanchored_single_char_noise(
+            "〜へ",
+            [937, 1504, 1277, 1780],
+            false,
+            false,
+            0.472
+        ));
+        // Real polygon bubble or high-conf or question or multi-char must be kept
+        assert!(!is_oversized_unanchored_single_char_noise(
+            "〜へ",
+            [937, 1504, 1277, 1780],
+            false,
+            true,
+            0.472
+        ));
+        assert!(!is_oversized_unanchored_single_char_noise(
+            "へ?",
+            [937, 1504, 1277, 1780],
+            false,
+            false,
+            0.472
+        ));
+        assert!(!is_oversized_unanchored_single_char_noise(
+            "あ",
+            [100, 100, 170, 210],
+            false,
+            false,
+            0.472
+        ));
     }
 }

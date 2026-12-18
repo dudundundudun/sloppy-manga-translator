@@ -732,7 +732,8 @@
       flex-direction: column;
       gap: 7px;
       padding: 10px 11px;
-      overflow: hidden;
+      overflow-y: auto;
+      overflow-x: hidden;
       min-height: 0;
     }
 
@@ -896,6 +897,13 @@
       gap: 6px;
       padding-top: 6px;
       border-top: 1px solid rgba(148, 163, 184, 0.16);
+    }
+
+    .live-monitor-card.expanded {
+      flex-shrink: 1;
+      min-height: 0;
+      max-height: 46vh;
+      overflow-y: auto;
     }
 
     .live-monitor-card.expanded .lm-drawer-body {
@@ -1149,7 +1157,7 @@
       display: flex;
       flex-direction: column;
       gap: 2px;
-      min-height: 160px;
+      min-height: 68px;
     }
 
     .page-row {
@@ -1206,6 +1214,11 @@
       flex-direction: column;
       gap: 7px;
       flex-shrink: 0;
+      position: sticky;
+      bottom: 0;
+      z-index: 3;
+      background: var(--bg-bento);
+      padding-top: 4px;
     }
 
     .sidebar-flags-row {
@@ -16804,10 +16817,12 @@ Style & Localization Guidelines:
         }
 
         const newTr = data.new_block?.translated_text || "";
+        const replIds = Array.isArray(data.replaced_block_ids) ? data.replaced_block_ids : [];
+        const replNote = replIds.length > 0 ? ` (заменены ${replIds.map(id => `#${id}`).join(", ")})` : "";
         if (newTr) {
-          sayMiko(`Добавлен блок #${newId} · «${newTr}»` + translationSummary(data.applied));
+          sayMiko(`Добавлен блок #${newId}${replNote} · «${newTr}»` + translationSummary(data.applied));
         } else {
-          sayMiko(`Область #${newId} добавлена! Введи нужный текст перевода для #${newId} и нажми «Сохранить»~ ✏️`);
+          sayMiko(`Область #${newId}${replNote} добавлена! Введи нужный текст перевода для #${newId} и нажми «Сохранить»~ ✏️`);
         }
         if (currentFolder) inspectCurrentFolder({ preserveCurrentSelection: true });
       } catch (e) {
@@ -18125,6 +18140,7 @@ Style & Localization Guidelines:
       pass0: "Pass 0",
       llm: "ИИ",
       micro_retry: "Доперевод",
+      memory_wait: "Ожидание памяти",
       proofread: "Вычитка",
       clean: "Вёрстка",
       render: "Вёрстка",
@@ -18224,7 +18240,8 @@ Style & Localization Guidelines:
         (curStage === "llm" || curStage === "micro_retry") && stepElSec >= 15);
       const isRateWait = curStage === "rate_limit_wait" || Number(live.rate_limit_remaining_sec || 0) > 0;
       const isRatePaused = Boolean(live.rate_limit_paused) || curStage === "paused_429";
-      const isStalled = delayed && !isRateWait && !isRatePaused;
+      const memoryWait = isActive && curStage === "memory_wait";
+      const isStalled = delayed && !isRateWait && !isRatePaused && !memoryWait;
       card.classList.toggle("stalled", isStalled);
       if (isStalled && !lmAutoExpandedForStall) {
         lmDetailsExpanded = true;
@@ -18258,6 +18275,8 @@ Style & Localization Guidelines:
         const stShort = LM_STAGE_SHORT_NAMES[activity] ? ` · ${LM_STAGE_SHORT_NAMES[activity]}` : "";
         if (isStopping) {
           badgeEl.textContent = bTot > 0 ? `⏸ Пачка ${bIdx}/${bTot} · Пауза…` : "⏸ Остановка и сохранение…";
+        } else if (memoryWait) {
+          badgeEl.textContent = "⏳ Ожидание памяти · повтор через " + Number(live.memory_wait_secs || 0) + " с";
         } else if (isActive) {
           badgeEl.textContent = bTot > 0 ? `Пачка ${bIdx}/${bTot}${stShort}` : `В работе${stShort}`;
         } else if (status === "completed") {
@@ -18265,7 +18284,7 @@ Style & Localization Guidelines:
         } else if (status === "partial") {
           badgeEl.textContent = "Пропуски · страниц с ошибкой " + (st.failed_files?.length || 0) + " · реплик без перевода " + (st.missing_blocks || 0);
         } else if (status === "stopped") {
-          badgeEl.textContent = "⏸ Пауза";
+          badgeEl.textContent = live.memory_paused ? "⏸ Недостаточно памяти · прогресс сохранён" : "⏸ Пауза";
         } else {
           badgeEl.textContent = "❌ Ошибка";
         }
@@ -18276,7 +18295,7 @@ Style & Localization Guidelines:
         totEl.textContent = `${formatLiveDuration(st.elapsed_sec)} · ${st.current ?? st.done ?? 0}/${st.total || 0}`;
       }
 
-      const shownStage = curStage === "saved" ? "saving" : curStage;
+      const shownStage = memoryWait ? "llm" : curStage === "saved" ? "saving" : curStage;
       const curOrderIdx = LM_STAGE_ORDER.indexOf(shownStage);
       document.querySelectorAll("#lm-stages .lm-pill").forEach(pill => {
         const pSt = pill.dataset.stage || "";
@@ -18929,11 +18948,17 @@ Style & Localization Guidelines:
       const run = data.quality_run;
       if (run) {
         info.push("Последний запуск", "вычитано " + run.checked + " · исправлено " + run.corrected + " · ошибок вычитки " + run.review_errors);
+        if (run.memory_retries) info.push("повторов после нехватки памяти " + run.memory_retries);
+        if (run.memory_pause) info.push("Пауза · " + run.memory_pause);
         const m = run.memory;
         if (m) {
           info.push("запусков модели " + m.starts + " · коррекций " + m.adjustments);
           if (m.min_vram_mib != null) info.push("минимум свободной VRAM " + m.min_vram_mib + " МиБ · ниже цели " + m.below_target + " из " + m.samples + " замеров · критических " + m.critical_samples);
           if (m.min_ram_mib != null) info.push("минимум свободной ОЗУ " + m.min_ram_mib + " МиБ");
+        }
+        const p = run.llm_perf;
+        if (p && p.requests > 0) {
+          info.push("ИИ " + p.decode_tok_s + " ток/с · ввод " + p.prompt_tok_s + " ток/с · кэш промпта " + p.cache_hit_pct + "% (" + p.requests + " запр.)");
         }
       }
       return info.join(" · ");

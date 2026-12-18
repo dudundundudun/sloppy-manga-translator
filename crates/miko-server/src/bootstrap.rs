@@ -1367,8 +1367,15 @@ async fn verify_installation(
         if st.bootstrap_cancel_flag.load(Ordering::SeqCst) {
             return Err("CANCELLED".into());
         }
-        *st.ocr_engine.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *st.cleaner_engine.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let old_ocr = st.ocr_engine.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let old_cleaner = st
+            .cleaner_engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if old_ocr.is_some() || old_cleaner.is_some() {
+            miko_ort::drop_on_onnx_thread((old_ocr, old_cleaner));
+        }
         let Some((stage, files)) = candidates else {
             return verification::verify(&st.base_dir, gpu, false);
         };

@@ -82,7 +82,12 @@ impl NeuralStrokeSegmenter {
         Ok(Self { session, ep })
     }
 
-    fn run_slice(&mut self, slice_rgb: &RgbImage, conf_thresh: f32) -> Result<Vec<u8>, OrtError> {
+    fn run_slice(
+        &mut self,
+        slice_rgb: &RgbImage,
+        conf_thresh: f32,
+        shrink_cuda_arena: bool,
+    ) -> Result<Vec<u8>, OrtError> {
         let (sw, sh) = (slice_rgb.width() as usize, slice_rgb.height() as usize);
         let mut out_mask = vec![0u8; sw * sh];
         if sw == 0 || sh == 0 {
@@ -97,9 +102,18 @@ impl NeuralStrokeSegmenter {
             .first()
             .map(|i| i.name().to_string())
             .unwrap_or_else(|| "images".to_string());
-        let outputs = self
-            .session
-            .run(miko_ort::ort::inputs![in_name => in_tensor])?;
+        let shrink_opts = (shrink_cuda_arena && self.ep == ExecutionProviderKind::Cuda)
+            .then(miko_ort::cuda_shrink_run_options)
+            .transpose()
+            .ok()
+            .flatten();
+        let outputs = if let Some(ref opts) = shrink_opts {
+            self.session
+                .run_with_options(miko_ort::ort::inputs![in_name => in_tensor], opts)?
+        } else {
+            self.session
+                .run(miko_ort::ort::inputs![in_name => in_tensor])?
+        };
 
         let (s0, d0) = outputs["output0"].try_extract_tensor::<f32>()?;
         let (s1, d1) = outputs["output1"].try_extract_tensor::<f32>()?;
@@ -235,6 +249,16 @@ impl NeuralStrokeSegmenter {
 
     /// Строит вероятностную маску текстовых штрихов `0..255` для всей страницы (с нарезкой для длинных вебтунов).
     pub fn segment_page(&mut self, img: &RgbImage, conf_thresh: f32) -> Result<Vec<u8>, OrtError> {
+        self.segment_page_with_shrink(img, conf_thresh, false)
+    }
+
+    /// То же, что `segment_page`, с опциональным сжатием CUDA-арены на последнем слайсе страницы.
+    pub fn segment_page_with_shrink(
+        &mut self,
+        img: &RgbImage,
+        conf_thresh: f32,
+        shrink_cuda_arena: bool,
+    ) -> Result<Vec<u8>, OrtError> {
         let (w, h) = img.dimensions();
         let wu = w as usize;
         let hu = h as usize;
@@ -243,7 +267,7 @@ impl NeuralStrokeSegmenter {
         }
 
         if (h as f32) <= (w as f32) * 1.8 {
-            return self.run_slice(img, conf_thresh);
+            return self.run_slice(img, conf_thresh, shrink_cuda_arena);
         }
 
         let mut full_mask = vec![0u8; wu * hu];
@@ -254,10 +278,11 @@ impl NeuralStrokeSegmenter {
 
         while y < h {
             let end_y = (y + slice_h).min(h);
+            let is_last = end_y >= h;
             let real_y = end_y.saturating_sub(slice_h);
             let sh = end_y - real_y;
             let sub = crop_imm(img, 0, real_y, w, sh).to_image();
-            let sub_mask = self.run_slice(&sub, conf_thresh)?;
+            let sub_mask = self.run_slice(&sub, conf_thresh, shrink_cuda_arena && is_last)?;
             let oy = real_y as usize;
             let shu = sh as usize;
             for sy in 0..shu {
@@ -270,7 +295,7 @@ impl NeuralStrokeSegmenter {
                     }
                 }
             }
-            if end_y >= h {
+            if is_last {
                 break;
             }
             y += step;

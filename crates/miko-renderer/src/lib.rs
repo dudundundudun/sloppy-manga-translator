@@ -1617,7 +1617,7 @@ mod tests {
             bbox: [181, 60, 231, 180],
             ..b.clone()
         };
-        assert!(crate::transform::expand(&img, &[b.clone(), neighbor], 0).is_none());
+        assert!(crate::transform::expand(&img, &[b.clone(), neighbor], &[false, false], 0).is_none());
         img.put_pixel(184, 120, image::Rgb([0; 3]));
         assert!(draw(&img, "expand_bubble") == draw(&img, "shrink"));
     }
@@ -1706,5 +1706,80 @@ mod tests {
             }
         }
         assert!(dark_px > 40, "expected dark pixels for ■ro, got {dark_px}");
+    }
+
+    #[test]
+    fn test_suppressed_matryoshka_parent_does_not_slice_child_double_bubbles() {
+        // Регрессия `28.webp #4/#5 + #7`:
+        // два сдвоенных баббла #4 (правый) и #5 (левый), поверх которых лежит подавленный
+        // родитель-матрёшка #7. Скрытый #7 не должен распиливать полости #4 и #5 пополам!
+        let fonts_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("fonts");
+        let engine = RustRendererEngine::new(fonts_dir);
+        let img = image::RgbImage::from_pixel(600, 700, image::Rgb([255, 255, 255]));
+
+        let make_pair = || {
+            vec![
+                TextBlock {
+                    id: 4,
+                    bbox: [200, 56, 361, 356],
+                    text_bbox: Some([200, 116, 361, 354]),
+                    bubble_polygon: Some(vec![[233, 65], [361, 65], [361, 356], [233, 356]]),
+                    original_text: "俺はまだ正常だ大丈夫大丈夫".into(),
+                    translated_text: "I'm still normal. It's okay, it's okay.".into(),
+                    ..Default::default()
+                },
+                TextBlock {
+                    id: 5,
+                    bbox: [103, 161, 290, 509],
+                    text_bbox: Some([112, 164, 287, 452]),
+                    bubble_polygon: Some(vec![[110, 161], [250, 161], [250, 495], [110, 495]]),
+                    original_text: "正常正常正常…".into(),
+                    translated_text: "Normal, normal, normal…".into(),
+                    ..Default::default()
+                },
+            ]
+        };
+
+        let opts = RenderOptions {
+            min_font_size: 12,
+            max_font_size: 32,
+            ..Default::default()
+        };
+
+        let mut clean_blocks = make_pair();
+        let clean_res = engine
+            .render_page(&img, &mut clean_blocks, &opts)
+            .expect("render clean pair");
+        assert_eq!(clean_res.blocks_rendered, 2);
+
+        let mut with_ghost = make_pair();
+        with_ghost.push(TextBlock {
+            id: 7,
+            bbox: [93, 55, 380, 546],
+            original_text: "俺はまだ正常だ大丈夫大丈夫正常正常正常…".into(),
+            translated_text: "I'm still normal. It's okay, okay. Normal, normal, normal…".into(),
+            ..Default::default()
+        });
+        let ghost_res = engine
+            .render_page(&img, &mut with_ghost, &opts)
+            .expect("render pair with suppressed parent");
+        assert_eq!(ghost_res.blocks_rendered, 2);
+        assert_eq!(
+            with_ghost[2].rendered_font_size, None,
+            "matryoshka parent #7 must stay suppressed"
+        );
+        assert_eq!(
+            with_ghost[0].rendered_font_size, clean_blocks[0].rendered_font_size,
+            "suppressed parent must not shrink right bubble #4 font size"
+        );
+        assert_eq!(
+            with_ghost[1].rendered_font_size, clean_blocks[1].rendered_font_size,
+            "suppressed parent must not shrink left bubble #5 font size"
+        );
     }
 }

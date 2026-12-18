@@ -50,19 +50,22 @@
       "category": "act",
       "jp": [],
       "expand_kana": false,
-      "jp_regex": "(イクッ?|イっちゃ|イキそう|イキま|イってしま)",
+      "jp_regex": "(イクッ?|イっちゃ|イキそう|イキま|イってしま|イった)",
       "en": "cum / I'm cumming / gonna cum / came",
       "en_alts": ["cumming", "come"],
       "forbid_en": [
         "(?i)^\\W*wet\\W*$",
         "(?i)\\bsqueez(?:e|ed|ing)\\b",
-        "(?i)^\\W*go+\\W*$"
+        "(?i)^\\W*go+\\W*$",
+        "(?i)\\bcummed\\b"
       ],
       "auto_fix": [
         { "from": "(?i)^\\s*wet([!?.…♥♡~\\s]*)$", "to": "I'm cumming$1" },
-        { "from": "(?i)^\\s*squeezed\\s+again([!?.…♥♡~\\s]*)$", "to": "I'm cumming again$1" }
+        { "from": "(?i)^\\s*squeezed\\s+again([!?.…♥♡~\\s]*)$", "to": "I'm cumming again$1" },
+        { "from": "(?i)\\b(has|have|had|'ve|’ve|'d|’d)\\s+cummed\\b", "to": "$1 come" },
+        { "from": "(?i)\\bcummed\\b", "to": "came" }
       ],
-      "note": "イク/イっちゃう in adult context means cumming, never 'wet', 'going', or 'squeezed'.",
+      "note": "イク/イっちゃう/イった in adult context means cumming, never 'wet', 'going', 'squeezed', or non-word 'cummed' (use 'came' / 'come').",
       "priority": 95
     },
     {

@@ -34,6 +34,9 @@ pub struct CleanOptions {
     pub use_cache: bool,
     pub neural_conf: f32,
     pub skip_untranslated: bool,
+    /// Сжать CUDA-арену памяти (`memory.enable_memory_arena_shrinkage`) на завершающем
+    /// прогоне этой страницы (используется на последней странице фазы и в одиночных правках).
+    pub shrink_cuda_arena: bool,
 }
 
 impl Default for CleanOptions {
@@ -45,6 +48,7 @@ impl Default for CleanOptions {
             use_cache: true,
             neural_conf: 0.25,
             skip_untranslated: false,
+            shrink_cuda_arena: false,
         }
     }
 }
@@ -1859,7 +1863,7 @@ impl RustCleanerEngine {
         let t_seg = Instant::now();
         let neural_mask = if opts.use_neural_segmenter {
             if let Some(ref mut seg) = self.segmenter {
-                Some(seg.segment_page(img, opts.neural_conf)?)
+                Some(seg.segment_page_with_shrink(img, opts.neural_conf, opts.shrink_cuda_arena)?)
             } else {
                 None
             }
@@ -1868,8 +1872,14 @@ impl RustCleanerEngine {
         };
         let seg_ms = t_seg.elapsed().as_millis();
 
+        if let Some(ref mut lama) = self.lama {
+            lama.set_shrink_cuda_arena(opts.shrink_cuda_arena);
+        }
         self.lama_failed = false;
         let mut res = self.clean_image_with_neural_mask(img, blocks, neural_mask.as_deref(), opts);
+        if let Some(ref mut lama) = self.lama {
+            lama.set_shrink_cuda_arena(false);
+        }
         res.timings.seg_ms = seg_ms;
         res.timings.total_ms = t_total.elapsed().as_millis();
 

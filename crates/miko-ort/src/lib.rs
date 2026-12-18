@@ -1,10 +1,11 @@
 pub use ort;
 use ort::ep;
-use ort::session::{Session, SessionInputValue};
+use ort::session::{RunOptions, Session, SessionInputValue};
 use ort::value::{Tensor, TensorElementType, ValueType};
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{mpsc, OnceLock};
 use std::time::Instant;
 use thiserror::Error;
 
@@ -68,6 +69,72 @@ pub struct ModelVerifyReport {
 }
 
 static ORT_ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
+
+thread_local! {
+    static ON_ONNX_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+struct OnnxWorkerPool {
+    tx: mpsc::Sender<Box<dyn FnOnce() + Send + 'static>>,
+}
+
+fn onnx_worker() -> &'static OnnxWorkerPool {
+    static WORKER: OnceLock<OnnxWorkerPool> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send + 'static>>();
+        std::thread::Builder::new()
+            .name("miko-onnx-worker".into())
+            .spawn(move || {
+                ON_ONNX_WORKER.with(|c| c.set(true));
+                while let Ok(job) = rx.recv() {
+                    job();
+                }
+            })
+            .expect("spawn miko-onnx-worker thread");
+        OnnxWorkerPool { tx }
+    })
+}
+
+/// Выполняет замыкание строго на едином постоянном потоке `miko-onnx-worker`.
+/// Изолирует инициализацию, инференс и освобождение CUDA/ONNX-сессий в одном OS-потоке,
+/// предотвращая накопление per-thread cuDNN-хендлов и случайные ошибки `CUDNN_STATUS_INTERNAL_ERROR`
+/// из пула короткоживущих потоков `tokio::task::spawn_blocking`.
+/// Вызов реентрантен: если код уже исполняется на `miko-onnx-worker`, замыкание выполняется сразу.
+pub fn run_on_onnx_thread<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    if ON_ONNX_WORKER.with(|c| c.get()) {
+        return f();
+    }
+    let (res_tx, res_rx) = mpsc::sync_channel::<std::thread::Result<R>>(1);
+    let job = Box::new(move || {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        let _ = res_tx.send(res);
+    });
+    onnx_worker()
+        .tx
+        .send(job)
+        .expect("miko-onnx-worker channel closed");
+    match res_rx.recv().expect("miko-onnx-worker response dropped") {
+        Ok(val) => val,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+/// Освобождает ONNX/CUDA-объект строго на постоянном потоке `miko-onnx-worker`.
+pub fn drop_on_onnx_thread<T: Send + 'static>(value: T) {
+    run_on_onnx_thread(move || drop(value));
+}
+
+/// Создаёт `RunOptions` со сжатием CUDA-арены памяти (`gpu:0`) по завершении прогона.
+/// Возвращает незанятые регионы BFCArena системе без уничтожения самой `Session`.
+pub fn cuda_shrink_run_options() -> Result<RunOptions, OrtError> {
+    let mut opts = RunOptions::new()?;
+    opts.set("memory.enable_memory_arena_shrinkage", "gpu:0")?;
+    Ok(opts)
+}
 
 #[cfg(windows)]
 fn ort_dylib_filename() -> &'static str {
@@ -278,6 +345,7 @@ fn create_session_detailed(
             (
                 ExecutionProviderKind::Cuda,
                 ep::CUDA::default()
+                    .with_arena_extend_strategy(ep::ArenaExtendStrategy::SameAsRequested)
                     .with_conv_algorithm_search(ep::cuda::ConvAlgorithmSearch::Heuristic)
                     .build(),
             ),
@@ -287,10 +355,15 @@ fn create_session_detailed(
             ),
         ] {
             let attempt = || -> Result<Session, OrtError> {
-                Ok(Session::builder(env)?
+                let mut builder = Session::builder(env)?
                     .with_execution_providers([provider.error_on_failure()])
-                    .map_err(|e| OrtError::DynamicLoad(e.to_string()))?
-                    .commit_from_file(model_path)?)
+                    .map_err(|e| OrtError::DynamicLoad(e.to_string()))?;
+                if kind == ExecutionProviderKind::DirectMl {
+                    builder = builder
+                        .with_memory_pattern(false)
+                        .map_err(|e| OrtError::DynamicLoad(e.to_string()))?;
+                }
+                Ok(builder.commit_from_file(model_path)?)
             };
             match attempt() {
                 Ok(session) => {
@@ -382,6 +455,14 @@ pub fn verify_onnx_model(
     model_path: &Path,
     prefer_gpu: bool,
 ) -> Result<ModelVerifyReport, OrtError> {
+    let owned_path = model_path.to_path_buf();
+    run_on_onnx_thread(move || verify_onnx_model_inner(&owned_path, prefer_gpu))
+}
+
+fn verify_onnx_model_inner(
+    model_path: &Path,
+    prefer_gpu: bool,
+) -> Result<ModelVerifyReport, OrtError> {
     let t_load = Instant::now();
     let (mut session, ep, fallback_reason) = create_session_detailed(model_path, prefer_gpu)?;
     let load_ms = t_load.elapsed().as_millis();
@@ -408,7 +489,16 @@ pub fn verify_onnx_model(
     }
 
     let t_inf = Instant::now();
-    let outputs = session.run(named_inputs)?;
+    let shrink_opts = (ep == ExecutionProviderKind::Cuda)
+        .then(cuda_shrink_run_options)
+        .transpose()
+        .ok()
+        .flatten();
+    let outputs = if let Some(ref opts) = shrink_opts {
+        session.run_with_options(named_inputs, opts)?
+    } else {
+        session.run(named_inputs)?
+    };
     let infer_ms = t_inf.elapsed().as_millis();
 
     let mut outputs_desc = Vec::new();
@@ -445,5 +535,28 @@ mod tests {
         let inv = scan_onnx_inventory(missing);
         assert!(inv.models.is_empty());
         assert!(create_session(&missing.join("fake.onnx"), false).is_err());
+    }
+
+    #[test]
+    fn onnx_worker_thread_is_persistent_reentrant_and_recovers_from_panic() {
+        let caller_tid = std::thread::current().id();
+        let tid1 = run_on_onnx_thread(|| std::thread::current().id());
+        let tid2 = run_on_onnx_thread(|| {
+            // Реентрантный вложенный вызов не должен вызывать deadlock
+            let nested = run_on_onnx_thread(|| std::thread::current().id());
+            assert_eq!(nested, std::thread::current().id());
+            nested
+        });
+        assert_ne!(tid1, caller_tid);
+        assert_eq!(tid1, tid2, "all ONNX calls must share one persistent OS thread");
+
+        let panicked = std::panic::catch_unwind(|| {
+            run_on_onnx_thread(|| -> usize { panic!("synthetic onnx worker panic") })
+        });
+        assert!(panicked.is_err());
+
+        // После паники поток обязан остаться живым и обслуживать следующие задачи
+        let tid3 = run_on_onnx_thread(|| std::thread::current().id());
+        assert_eq!(tid3, tid1);
     }
 }

@@ -24,7 +24,10 @@ pub use client::{
 };
 pub use fast_dict::{builtin_fast_dict, FastDict, FastDictStats, FastMatch, FastMatchKind};
 pub use jmnedict::{builtin_jmnedict_db, JmnedictDb, JmnedictStats};
-pub use llamacpp::{LlamaCppManager, LlamaCppStatus, LocalGgufEntry};
+pub use llamacpp::{
+    LlamaCppManager, LlamaCppStatus, LlamaInferenceStats, LlamaInferenceSummary, LocalGgufEntry,
+    VisionDemand,
+};
 pub use local_models::{
     assess_hardware_fit, assess_hardware_fit_for_model, build_ollama_modelfile,
     effective_resident_bytes_llamacpp, extract_gguf_quant, find_recommended_model,
@@ -39,7 +42,7 @@ pub use names::{
     FandomSeries, NameCandidate,
 };
 pub use prompts::{
-    build_translation_prompts, build_translation_prompts_with_config,
+    build_dynamic_prompt_context, build_translation_prompts, build_translation_prompts_with_config,
     compose_context_with_series_hint, compute_translation_cache_key,
     compute_translation_cache_key_with_prompts, detect_direct_address_qa_hints,
     detect_source_language, detect_split_sentence_hints, extract_series_hint_from_path,
@@ -889,11 +892,11 @@ mod tests {
             ..Default::default()
         };
 
-        let (sys_def, _user_def) =
+        let (sys_def, user_def) =
             build_translation_prompts_with_config("ru", &items, &g, &[], &default_cfg);
         assert!(sys_def.contains("[EXTENDED FICTION LOCALIZATION CONTEXT]"));
         assert!(sys_def.contains("MANDATORY OUTPUT CONTRACT:"));
-        assert!(sys_def.contains("七香 => Нанака"));
+        assert!(user_def.contains("七香 => Нанака"));
 
         let (sys_cust, user_cust) =
             build_translation_prompts_with_config("ru", &items, &g, &[], &custom_sys_cfg);
@@ -904,7 +907,7 @@ mod tests {
         // Защищённый JSON-контракт и глоссарий обязаны сохраняться при любом кастомном промпте!
         assert!(sys_cust.contains("MANDATORY OUTPUT CONTRACT:"));
         assert!(sys_cust.contains("Return ONLY a flat valid JSON object"));
-        assert!(sys_cust.contains("七香 => Нанака (героиня)"));
+        assert!(user_cust.contains("七香 => Нанака (героиня)"));
         assert!(user_cust.contains("\"0\": \"七香、行こう…\""));
 
         // Ключ кэша ОБЯЗАН меняться при изменении любого поля промпта или флага антицензуры
@@ -1132,18 +1135,20 @@ mod tests {
             ..Default::default()
         };
 
-        let (sys_en, _) = build_translation_prompts_with_config("en", &items, &[], &[], &cfg_on);
-        assert!(sys_en.contains("ADULT MANGA CANON"));
-        assert!(sys_en.contains("ちんちん"));
-        assert!(sys_en.contains("\"dick\""));
+        let (_sys_en, user_en) =
+            build_translation_prompts_with_config("en", &items, &[], &[], &cfg_on);
+        assert!(user_en.contains("ADULT MANGA CANON"));
+        assert!(user_en.contains("ちんちん"));
+        assert!(user_en.contains("\"dick\""));
         assert!(
-            !sys_en.contains("フェラ"),
+            !user_en.contains("フェラ"),
             "unmatched canon entries must NOT bloat the prompt"
         );
 
-        let (sys_ru, _) = build_translation_prompts_with_config("ru", &items, &[], &[], &cfg_on);
+        let (sys_ru, user_ru) =
+            build_translation_prompts_with_config("ru", &items, &[], &[], &cfg_on);
         assert!(
-            !sys_ru.contains("ADULT MANGA CANON"),
+            !sys_ru.contains("ADULT MANGA CANON") && !user_ru.contains("ADULT MANGA CANON"),
             "English adult canon must not inject into Russian prompts"
         );
 

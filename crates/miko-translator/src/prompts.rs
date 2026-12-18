@@ -917,8 +917,114 @@ pub fn detect_split_sentence_hints(items: &[(String, String, Option<usize>)]) ->
     hints
 }
 
+/// Формирует динамический контекст для конкретного чанка/страницы (совпавший глоссарий,
+/// канон 18+, QA-исправления, подсказки связности диалога, последние реплики и lookahead).
+/// Выносится в `user`-сообщение, чтобы `system`-префикс оставался байт-в-байт неизменным
+/// на всю главу и полностью попадал в KV-кэш `llama-server` (`cache_prompt: true`).
+pub fn build_dynamic_prompt_context(
+    target_lang: &str,
+    items: &[(String, String, Option<usize>)],
+    glossary: &[GlossaryEntry],
+    context_lines: &[String],
+    prompt_cfg: &PromptConfig,
+) -> String {
+    let is_en = target_lang.trim().eq_ignore_ascii_case("en");
+    let mut dynamic = String::new();
+
+    let batch_texts: Vec<String> = items.iter().map(|(_, s, _)| s.clone()).collect();
+    let matched_glossary = filter_matching_glossary(glossary, &batch_texts);
+    if !matched_glossary.is_empty() {
+        dynamic.push_str("MANDATORY GLOSSARY (always apply exact names/terms):\n");
+        for g in &matched_glossary {
+            if g.note.trim().is_empty() {
+                dynamic.push_str(&format!("- {} => {}\n", g.src, g.dst));
+            } else {
+                dynamic.push_str(&format!("- {} => {} ({})\n", g.src, g.dst, g.note.trim()));
+            }
+        }
+        dynamic.push('\n');
+    }
+
+    if is_en && prompt_cfg.adult_canon_en && !batch_texts.is_empty() {
+        let canon_block = if prompt_cfg.canon_overrides.is_empty() {
+            let hits = match_canon(builtin_canon_en(), &batch_texts);
+            build_canon_prompt_block(&hits, 12)
+        } else {
+            let merged = merge_overrides(builtin_canon_en(), &prompt_cfg.canon_overrides);
+            let hits = match_canon(&merged, &batch_texts);
+            build_canon_prompt_block(&hits, 12)
+        };
+        if !canon_block.is_empty() {
+            dynamic.push_str(&canon_block);
+            if !dynamic.ends_with('\n') {
+                dynamic.push('\n');
+            }
+            dynamic.push('\n');
+        }
+    }
+
+    if !prompt_cfg.qa_hints.is_empty() {
+        dynamic.push_str("QA CORRECTIONS (must follow):\n");
+        for h in prompt_cfg.qa_hints.iter().take(8) {
+            let trimmed = h.trim();
+            if !trimmed.is_empty() {
+                dynamic.push_str(&format!("- {trimmed}\n"));
+            }
+        }
+        dynamic.push('\n');
+    }
+
+    let mut dialogue_hints = detect_direct_address_qa_hints(items);
+    dialogue_hints.extend(detect_split_sentence_hints(items));
+    if !dialogue_hints.is_empty() {
+        dynamic.push_str("DIALOGUE CONTINUITY HINTS:\n");
+        for h in &dialogue_hints {
+            dynamic.push_str(&format!("- {h}\n"));
+        }
+        dynamic.push('\n');
+    }
+
+    if !context_lines.is_empty() {
+        dynamic.push_str("RECENT CONTEXT (do not repeat in output):\n");
+        let start = context_lines.len().saturating_sub(12);
+        for line in &context_lines[start..] {
+            dynamic.push_str(&format!("- {line}\n"));
+        }
+        dynamic.push('\n');
+    }
+
+    let lookahead_clean: Vec<String> = prompt_cfg
+        .lookahead_lines
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .take(8)
+        .map(|s| {
+            if s.chars().count() <= 80 {
+                s.to_string()
+            } else {
+                let mut cut: String = s.chars().take(79).collect();
+                cut.push('…');
+                cut
+            }
+        })
+        .collect();
+    if !lookahead_clean.is_empty() {
+        dynamic.push_str("UPCOMING LINES (context only, never translate or output these):\n");
+        for line in &lookahead_clean {
+            dynamic.push_str(&format!("- {line}\n"));
+        }
+        dynamic.push('\n');
+    }
+
+    dynamic
+}
+
 /// Формирует system + user промпты с пользовательским System Prompt, 18+ преамбулой, заметками к главе,
 /// каноничным 18+ словарём (`ADULT MANGA CANON`), `CHAPTER BRIEF`, `UPCOMING LINES` и защищённым плоским JSON-контрактом.
+/// Статическая шапка (стиль, `CHAPTER BRIEF`, заметки серии, контракт вывода) фиксирована в `system`
+/// для максимального переиспользования KV-кэша префикса (`Prefix Caching`), а зависящий от чанка
+/// контекст (глоссарий чанка, канон чанка, подсказки, последние 12 реплик, lookahead) идёт в `user`.
 pub fn build_translation_prompts_with_config(
     target_lang: &str,
     items: &[(String, String, Option<usize>)],
@@ -986,84 +1092,6 @@ pub fn build_translation_prompts_with_config(
          3. Never include explanations, markdown fences, `<think>` blocks, `[shape: ...]`, or extra keys.\n"
     ));
 
-    let batch_texts: Vec<String> = items.iter().map(|(_, s, _)| s.clone()).collect();
-    let matched_glossary = filter_matching_glossary(glossary, &batch_texts);
-    if !matched_glossary.is_empty() {
-        body.push_str("\nMANDATORY GLOSSARY (always apply exact names/terms):\n");
-        for g in &matched_glossary {
-            if g.note.trim().is_empty() {
-                body.push_str(&format!("- {} => {}\n", g.src, g.dst));
-            } else {
-                body.push_str(&format!("- {} => {} ({})\n", g.src, g.dst, g.note.trim()));
-            }
-        }
-    }
-
-    if is_en && prompt_cfg.adult_canon_en && !batch_texts.is_empty() {
-        let canon_block = if prompt_cfg.canon_overrides.is_empty() {
-            let hits = match_canon(builtin_canon_en(), &batch_texts);
-            build_canon_prompt_block(&hits, 12)
-        } else {
-            let merged = merge_overrides(builtin_canon_en(), &prompt_cfg.canon_overrides);
-            let hits = match_canon(&merged, &batch_texts);
-            build_canon_prompt_block(&hits, 12)
-        };
-        if !canon_block.is_empty() {
-            body.push('\n');
-            body.push_str(&canon_block);
-        }
-    }
-
-    if !prompt_cfg.qa_hints.is_empty() {
-        body.push_str("\nQA CORRECTIONS (must follow):\n");
-        for h in prompt_cfg.qa_hints.iter().take(8) {
-            let trimmed = h.trim();
-            if !trimmed.is_empty() {
-                body.push_str(&format!("- {trimmed}\n"));
-            }
-        }
-    }
-
-    let mut dialogue_hints = detect_direct_address_qa_hints(items);
-    dialogue_hints.extend(detect_split_sentence_hints(items));
-    if !dialogue_hints.is_empty() {
-        body.push_str("\nDIALOGUE CONTINUITY HINTS:\n");
-        for h in &dialogue_hints {
-            body.push_str(&format!("- {h}\n"));
-        }
-    }
-
-    if !context_lines.is_empty() {
-        body.push_str("\nRECENT CONTEXT (do not repeat in output):\n");
-        let start = context_lines.len().saturating_sub(12);
-        for line in &context_lines[start..] {
-            body.push_str(&format!("- {line}\n"));
-        }
-    }
-
-    let lookahead_clean: Vec<String> = prompt_cfg
-        .lookahead_lines
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .take(8)
-        .map(|s| {
-            if s.chars().count() <= 80 {
-                s.to_string()
-            } else {
-                let mut cut: String = s.chars().take(79).collect();
-                cut.push('…');
-                cut
-            }
-        })
-        .collect();
-    if !lookahead_clean.is_empty() {
-        body.push_str("\nUPCOMING LINES (context only, never translate or output these):\n");
-        for line in &lookahead_clean {
-            body.push_str(&format!("- {line}\n"));
-        }
-    }
-
     let sys = if prompt_cfg.anti_censorship {
         let custom_ac = prompt_cfg.anti_censorship_custom_prompt.trim();
         if custom_ac.is_empty() {
@@ -1079,6 +1107,9 @@ pub fn build_translation_prompts_with_config(
     } else {
         body
     };
+
+    let dynamic =
+        build_dynamic_prompt_context(target_lang, items, glossary, context_lines, prompt_cfg);
 
     // JSON object keys are strings. Serializing a Map sorts "10" before "2".
     // Write entries in reading order, escaping both keys and dialogue with serde.
@@ -1096,7 +1127,7 @@ pub fn build_translation_prompts_with_config(
     }
 
     let mut user = format!(
-        "Translate each key's text into {lang_label} and output ONLY a flat JSON object:\n{}",
+        "{dynamic}Translate each key's text into {lang_label} and output ONLY a flat JSON object:\n{}",
         format_args!("{{\n{}\n}}", lines.join(",\n"))
     );
     if !budgets.is_empty() {
@@ -1604,15 +1635,15 @@ mod tests {
         assert!(hints[0].contains("Turns 0→1"));
         assert!(hints[0].contains("2nd-person 'you'"));
 
-        let (sys, _) = build_translation_prompts_with_config(
+        let (_sys, user) = build_translation_prompts_with_config(
             "en",
             &two_person,
             &[],
             &[],
             &PromptConfig::default(),
         );
-        assert!(sys.contains("DIALOGUE CONTINUITY HINTS:"));
-        assert!(sys.contains("Turns 0→1"));
+        assert!(user.contains("DIALOGUE CONTINUITY HINTS:"));
+        assert!(user.contains("Turns 0→1"));
 
         // Three-person counter-examples must NOT emit false 2nd-person hints
         let three_person_a = vec![
@@ -1723,5 +1754,81 @@ mod tests {
         assert!(!detailed.translations.contains_key("1"));
         assert!(!detailed.translations.contains_key("2"));
         assert_eq!(detailed.refused_keys, vec!["1".to_string(), "2".to_string()]);
+    }
+
+    #[test]
+    fn system_prompt_prefix_is_invariant_across_different_chunks_and_contexts() {
+        let glossary = vec![
+            GlossaryEntry {
+                src: "ミク".into(),
+                dst: "Miku".into(),
+                note: "heroine".into(),
+            },
+            GlossaryEntry {
+                src: "ユキエ".into(),
+                dst: "Yukie".into(),
+                note: "aunt".into(),
+            },
+        ];
+        let cfg_a = PromptConfig {
+            chapter_brief: "CHAPTER BRIEF:\nCharacters: ミク=Miku (15)".into(),
+            lookahead_lines: vec!["次のセリフA".into()],
+            qa_hints: vec!["Fix name A".into()],
+            ..Default::default()
+        };
+        let cfg_b = PromptConfig {
+            chapter_brief: "CHAPTER BRIEF:\nCharacters: ミク=Miku (15)".into(),
+            lookahead_lines: vec!["次のセリフB".into()],
+            qa_hints: Vec::new(),
+            ..Default::default()
+        };
+        let chunk_a = vec![(
+            "0".to_string(),
+            "ミクのちんちんすごい".to_string(),
+            Some(30),
+        )];
+        let chunk_b = vec![
+            (
+                "0".to_string(),
+                "あんちゃんはユキエちゃんの甥っ子なんだってな".to_string(),
+                None,
+            ),
+            (
+                "1".to_string(),
+                "はい、これからお世話になる母方の叔母なんです".to_string(),
+                None,
+            ),
+        ];
+
+        let (sys_a, user_a) = build_translation_prompts_with_config(
+            "en",
+            &chunk_a,
+            &glossary,
+            &["前 => Before A".into()],
+            &cfg_a,
+        );
+        let (sys_b, user_b) = build_translation_prompts_with_config(
+            "en",
+            &chunk_b,
+            &glossary,
+            &["前 => Before B".into()],
+            &cfg_b,
+        );
+
+        assert_eq!(
+            sys_a, sys_b,
+            "system prompt must stay byte-identical across chunks for KV prefix caching"
+        );
+        assert!(user_a.contains("MANDATORY GLOSSARY"));
+        assert!(user_a.contains("ミク => Miku"));
+        assert!(user_a.contains("ADULT MANGA CANON"));
+        assert!(user_a.contains("QA CORRECTIONS"));
+        assert!(user_a.contains("RECENT CONTEXT"));
+        assert!(user_a.contains("UPCOMING LINES"));
+        assert!(user_b.contains("DIALOGUE CONTINUITY HINTS:"));
+        assert!(user_b.contains("ユキエ => Yukie"));
+        assert!(!sys_a.contains("RECENT CONTEXT (do not repeat"));
+        assert!(!sys_a.contains("Before A"));
+        assert!(!sys_a.contains("MANDATORY GLOSSARY"));
     }
 }

@@ -30,8 +30,8 @@ pub use preprocess::{
 };
 pub use reading_order::sort_detections_reading_order;
 pub use tight_ink::{
-    compute_tight_ink_bbox, find_enclosing_diagram_box, has_meaningful_ink,
-    verify_closed_bubble_cavity,
+    compute_tight_ink_bbox, compute_tight_ink_bbox_masked, crop_bubble_for_ocr,
+    find_enclosing_diagram_box, has_meaningful_ink, verify_closed_bubble_cavity,
 };
 
 #[cfg(test)]
@@ -631,6 +631,71 @@ mod tests {
         assert!(
             !verify_closed_bubble_cavity(&leaky_face, [20, 20, 135, 158]),
             "open face cavity leaking >18% of light perimeter must NOT pass"
+        );
+    }
+
+    #[test]
+    fn test_polygon_masked_ocr_crop_excludes_sibling_bubble_bleed_for_light_and_dark_bubbles() {
+        // Имитация сдвоенного баббла (`28.webp #4/#5`):
+        // левая доля: полигон x=10..150, собственный текст x=90..115;
+        // правая доля: текст x=165..195, но прямоугольник левой доли `bbox` заходит до x=200!
+        let mut img = RgbImage::from_pixel(240, 220, Rgb([255, 255, 255]));
+        for y in 40..170 {
+            for x in 90..115 {
+                img.put_pixel(x, y, Rgb([15, 15, 15]));
+            }
+            for x in 165..195 {
+                img.put_pixel(x, y, Rgb([15, 15, 15]));
+            }
+        }
+        let left_poly = vec![[10, 20], [150, 20], [150, 200], [10, 200]];
+        let overlapping_bbox = [10, 20, 200, 200];
+
+        let masked_tb = compute_tight_ink_bbox_masked(&img, overlapping_bbox, &left_poly)
+            .expect("must find ink inside left polygon");
+        assert!(
+            masked_tb[2] <= 125,
+            "masked tight text_bbox must NOT include right sibling ink at x=165..195, got {:?}",
+            masked_tb
+        );
+        assert!(
+            masked_tb[0] >= 80 && masked_tb[0] <= 95,
+            "masked tight text_bbox must preserve left ink at x=90..115, got {:?}",
+            masked_tb
+        );
+
+        let crop = crop_bubble_for_ocr(&img, overlapping_bbox, 8, Some(&left_poly));
+        let mut right_bleed_dark = 0usize;
+        for y in 40..170 {
+            for x in 165..195 {
+                let cx = (x - (overlapping_bbox[0] - 8).max(0)) as u32;
+                let cy = (y - (overlapping_bbox[1] - 8).max(0)) as u32;
+                if crop.get_pixel(cx, cy)[0] < 120 {
+                    right_bleed_dark += 1;
+                }
+            }
+        }
+        assert_eq!(
+            right_bleed_dark, 0,
+            "sibling bubble ink outside polygon must be masked to white background"
+        );
+
+        // Инвертированный чёрный баббл с белым текстом: снаружи полигона заливается чёрным фоном
+        let mut dark_img = RgbImage::from_pixel(240, 220, Rgb([12, 12, 12]));
+        for y in 40..170 {
+            for x in 90..115 {
+                dark_img.put_pixel(x, y, Rgb([248, 248, 248]));
+            }
+            for x in 165..195 {
+                dark_img.put_pixel(x, y, Rgb([248, 248, 248]));
+            }
+        }
+        let dark_crop = crop_bubble_for_ocr(&dark_img, overlapping_bbox, 0, Some(&left_poly));
+        let px_out = dark_crop.get_pixel(170, 100);
+        assert!(
+            px_out[0] < 40,
+            "dark inverted bubble must mask outside polygon with dark background, got {:?}",
+            px_out
         );
     }
 }

@@ -10,6 +10,7 @@ const LAMA_SIZE: usize = 512;
 pub struct AnimeLamaInpainter {
     session: Session,
     pub ep: ExecutionProviderKind,
+    shrink_cuda_arena: bool,
 }
 
 #[inline]
@@ -89,15 +90,36 @@ fn downsample_mask_box_any(mask: &[u8], src_w: usize, src_h: usize, tx: usize, t
 impl AnimeLamaInpainter {
     pub fn load(onnx_path: &Path, prefer_gpu: bool) -> Result<Self, OrtError> {
         let (session, ep) = create_session(onnx_path, prefer_gpu)?;
-        Ok(Self { session, ep })
+        Ok(Self {
+            session,
+            ep,
+            shrink_cuda_arena: false,
+        })
+    }
+
+    /// Включает или отключает сжатие CUDA-арены (`memory.enable_memory_arena_shrinkage`)
+    /// после следующего инференса LaMa (для возврата VRAM в конце серии/фазы).
+    pub fn set_shrink_cuda_arena(&mut self, enabled: bool) {
+        self.shrink_cuda_arena = enabled;
     }
 
     fn run_512(&mut self, img_chw: Vec<f32>, mask_chw: Vec<f32>) -> Result<Vec<f32>, OrtError> {
         let img_t = Tensor::from_array(([1usize, 3, LAMA_SIZE, LAMA_SIZE], img_chw))?;
         let mask_t = Tensor::from_array(([1usize, 1, LAMA_SIZE, LAMA_SIZE], mask_chw))?;
-        let outputs = self
-            .session
-            .run(miko_ort::ort::inputs!["image" => img_t, "mask" => mask_t])?;
+        let shrink_opts = (self.shrink_cuda_arena && self.ep == ExecutionProviderKind::Cuda)
+            .then(miko_ort::cuda_shrink_run_options)
+            .transpose()
+            .ok()
+            .flatten();
+        let outputs = if let Some(ref opts) = shrink_opts {
+            self.session.run_with_options(
+                miko_ort::ort::inputs!["image" => img_t, "mask" => mask_t],
+                opts,
+            )?
+        } else {
+            self.session
+                .run(miko_ort::ort::inputs!["image" => img_t, "mask" => mask_t])?
+        };
         if let Some(v) = outputs.get("inpainted") {
             let (_shape, slice) = v.try_extract_tensor::<f32>()?;
             return Ok(slice.to_vec());

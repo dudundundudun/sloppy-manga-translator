@@ -117,13 +117,110 @@ fn has_dark_wall_between(img: &RgbImage, a: [i32; 2], b: [i32; 2]) -> bool {
     false
 }
 
+/// Предварительно вычисляет, какие блоки не должны рендериться (удалённые, пустые,
+/// неизменённые без пользовательских масок, родительские обёртки-матрёшки поверх 2+ бабблов
+/// или узкие осколки внутри родителя), чтобы скрытые «призрачные» блоки также не участвовали
+/// в разрезании полостей соседних бабблов в `build_cavity_mask`.
+fn compute_suppressed_blocks(blocks: &[TextBlock]) -> Vec<bool> {
+    let mut suppressed = vec![false; blocks.len()];
+    for (idx, blk) in blocks.iter().enumerate() {
+        let has_strokes = blk
+            .custom_mask_strokes
+            .as_ref()
+            .is_some_and(|s| !s.is_empty());
+        if blk.is_deleted
+            || (!has_strokes && is_translation_effectively_unchanged(blk))
+            || blk.translated_text.trim().is_empty()
+        {
+            suppressed[idx] = true;
+            continue;
+        }
+        // Защита при перерисовке кэша: различаем две противоположные ситуации!
+        // 1) Родительская обёртка-матрёшка поверх 2+ полноценных бабблов (сумма площадей детей >= 68% от родителя, `018.webp #9`) -> пропускаем родителя!
+        // 2) Осколочные узкие столбики внутри ОДНОГО широкого баббла (сумма площадей детей < 68% от родителя, `021.webp #5/#7` внутри `#6`) -> пропускаем осколки, рендерим полный баббл `#6`!
+        if !blk.is_free_text {
+            let area_self = ((blk.bbox[2] - blk.bbox[0]).max(1) as i64)
+                * ((blk.bbox[3] - blk.bbox[1]).max(1) as i64);
+            let mut child_cnt = 0usize;
+            let mut child_area_sum = 0i64;
+            let mut enclosing_parent_idx: Option<usize> = None;
+
+            for (j, oth) in blocks.iter().enumerate() {
+                if j == idx
+                    || oth.is_deleted
+                    || oth.is_free_text
+                    || oth.translated_text.trim().is_empty()
+                {
+                    continue;
+                }
+                let area_o = ((oth.bbox[2] - oth.bbox[0]).max(1) as i64)
+                    * ((oth.bbox[3] - oth.bbox[1]).max(1) as i64);
+                let ix1 = blk.bbox[0].max(oth.bbox[0]);
+                let iy1 = blk.bbox[1].max(oth.bbox[1]);
+                let ix2 = blk.bbox[2].min(oth.bbox[2]);
+                let iy2 = blk.bbox[3].min(oth.bbox[3]);
+                let inter = ((ix2 - ix1).max(0) as i64) * ((iy2 - iy1).max(0) as i64);
+
+                if area_o * 100 < area_self * 86 && inter * 100 >= area_o * 72 {
+                    child_cnt += 1;
+                    child_area_sum += area_o;
+                }
+                if area_self * 100 < area_o * 60 && inter * 100 >= area_self * 78 {
+                    enclosing_parent_idx = Some(j);
+                }
+            }
+            if child_cnt >= 2 && child_area_sum * 100 >= area_self * 68 {
+                suppressed[idx] = true;
+                continue;
+            }
+            if let Some(p_idx) = enclosing_parent_idx {
+                let p_box = blocks[p_idx].bbox;
+                let area_p = ((p_box[2] - p_box[0]).max(1) as i64)
+                    * ((p_box[3] - p_box[1]).max(1) as i64);
+                let mut p_child_sum = 0i64;
+                let mut p_child_cnt = 0usize;
+                for (k, cand) in blocks.iter().enumerate() {
+                    if k == p_idx
+                        || cand.is_deleted
+                        || cand.is_free_text
+                        || cand.translated_text.trim().is_empty()
+                    {
+                        continue;
+                    }
+                    let area_c = ((cand.bbox[2] - cand.bbox[0]).max(1) as i64)
+                        * ((cand.bbox[3] - cand.bbox[1]).max(1) as i64);
+                    if area_c * 100 >= area_p * 86 {
+                        continue;
+                    }
+                    let ix1 = p_box[0].max(cand.bbox[0]);
+                    let iy1 = p_box[1].max(cand.bbox[1]);
+                    let ix2 = p_box[2].min(cand.bbox[2]);
+                    let iy2 = p_box[3].min(cand.bbox[3]);
+                    let inter_c = ((ix2 - ix1).max(0) as i64) * ((iy2 - iy1).max(0) as i64);
+                    if inter_c * 100 >= area_c * 72 {
+                        p_child_cnt += 1;
+                        p_child_sum += area_c;
+                    }
+                }
+                // Если родитель не подавлен (его дети покрывают < 68% площади или ребёнок вообще один) — подавляем узкий осколок!
+                if p_child_cnt < 2 || p_child_sum * 100 < area_p * 68 {
+                    suppressed[idx] = true;
+                }
+            }
+        }
+    }
+    suppressed
+}
+
 /// Строит маску доступной полости СТРОГО в границах `blk.bbox`:
 /// доращивает обрезанные сбоку/снизу полигоны по реальной светлой полости на `cleaned_img` (фикс `014.webp #4`!)
 /// и разделяет общие полости сдвоенных бабблов строго по шву между центрами без отпиливания ширины отдельным бабблом сверху!
+#[allow(clippy::too_many_arguments)]
 fn build_cavity_mask(
     cleaned_img: &RgbImage,
     blk: &TextBlock,
     all_blocks: &[TextBlock],
+    suppressed: &[bool],
     self_idx: usize,
     img_w: i32,
     img_h: i32,
@@ -260,7 +357,11 @@ fn build_cavity_mask(
         let self_cx = (self_anchor[0] + self_anchor[2]) / 2;
         let self_cy = (self_anchor[1] + self_anchor[3]) / 2;
         for (j, other) in all_blocks.iter().enumerate() {
-            if j == self_idx || other.is_deleted || other.is_free_text {
+            if j == self_idx
+                || suppressed.get(j).copied().unwrap_or(false)
+                || other.is_deleted
+                || other.is_free_text
+            {
                 continue;
             }
             if other.translated_text.trim().is_empty() && other.original_text.trim().is_empty() {
@@ -272,6 +373,14 @@ fn build_cavity_mask(
             let ix2 = ob[2].min(x2);
             let iy2 = ob[3].min(y2);
             if ix2 <= ix1 || iy2 <= iy1 {
+                continue;
+            }
+            // Контейнерная обёртка (один бокс накрывает >= 72% площади другого) не является соседним
+            // сдвоенным бабблом и никогда не должна «распиливать» середину внутреннего баббла.
+            let inter_area = ((ix2 - ix1) as i64) * ((iy2 - iy1) as i64);
+            let self_area = ((x2 - x1).max(1) as i64) * ((y2 - y1).max(1) as i64);
+            let other_area = ((ob[2] - ob[0]).max(1) as i64) * ((ob[3] - ob[1]).max(1) as i64);
+            if inter_area * 100 >= self_area.min(other_area) * 72 {
                 continue;
             }
             let other_cx = (ob[0] + ob[2]) / 2;
@@ -403,96 +512,17 @@ impl RustRendererEngine {
         let page_area = (iw.max(1) as usize) * (ih.max(1) as usize);
         let mut prepared: Vec<PreparedBlock> = Vec::new();
         let mut harm_inputs: Vec<PageHarmonizeInput> = Vec::new();
+        let suppressed = compute_suppressed_blocks(blocks);
 
         for (idx, blk) in blocks.iter().enumerate() {
-            let has_strokes = blk
-                .custom_mask_strokes
-                .as_ref()
-                .is_some_and(|s| !s.is_empty());
-            if blk.is_deleted || (!has_strokes && is_translation_effectively_unchanged(blk)) {
+            if suppressed[idx] {
                 continue;
             }
-            let raw_text = if !blk.translated_text.trim().is_empty() {
-                blk.translated_text.trim()
-            } else {
-                continue;
-            };
-            // Защита при перерисовке кэша: различаем две противоположные ситуации!
-            // 1) Родительская обёртка-матрёшка поверх 2+ полноценных бабблов (сумма площадей детей >= 68% от родителя, `018.webp #9`) -> пропускаем родителя!
-            // 2) Осколочные узкие столбики внутри ОДНОГО широкого баббла (сумма площадей детей < 68% от родителя, `021.webp #5/#7` внутри `#6`) -> пропускаем осколки, рендерим полный баббл `#6`!
-            if !blk.is_free_text {
-                let area_self = ((blk.bbox[2] - blk.bbox[0]).max(1) as i64)
-                    * ((blk.bbox[3] - blk.bbox[1]).max(1) as i64);
-                let mut child_cnt = 0usize;
-                let mut child_area_sum = 0i64;
-                let mut enclosing_parent_idx: Option<usize> = None;
-
-                for (j, oth) in blocks.iter().enumerate() {
-                    if j == idx
-                        || oth.is_deleted
-                        || oth.is_free_text
-                        || oth.translated_text.trim().is_empty()
-                    {
-                        continue;
-                    }
-                    let area_o = ((oth.bbox[2] - oth.bbox[0]).max(1) as i64)
-                        * ((oth.bbox[3] - oth.bbox[1]).max(1) as i64);
-                    let ix1 = blk.bbox[0].max(oth.bbox[0]);
-                    let iy1 = blk.bbox[1].max(oth.bbox[1]);
-                    let ix2 = blk.bbox[2].min(oth.bbox[2]);
-                    let iy2 = blk.bbox[3].min(oth.bbox[3]);
-                    let inter = ((ix2 - ix1).max(0) as i64) * ((iy2 - iy1).max(0) as i64);
-
-                    if area_o * 100 < area_self * 86 && inter * 100 >= area_o * 72 {
-                        child_cnt += 1;
-                        child_area_sum += area_o;
-                    }
-                    if area_self * 100 < area_o * 60 && inter * 100 >= area_self * 78 {
-                        enclosing_parent_idx = Some(j);
-                    }
-                }
-                if child_cnt >= 2 && child_area_sum * 100 >= area_self * 68 {
-                    continue;
-                }
-                if let Some(p_idx) = enclosing_parent_idx {
-                    let p_box = blocks[p_idx].bbox;
-                    let area_p = ((p_box[2] - p_box[0]).max(1) as i64)
-                        * ((p_box[3] - p_box[1]).max(1) as i64);
-                    let mut p_child_sum = 0i64;
-                    let mut p_child_cnt = 0usize;
-                    for (k, cand) in blocks.iter().enumerate() {
-                        if k == p_idx
-                            || cand.is_deleted
-                            || cand.is_free_text
-                            || cand.translated_text.trim().is_empty()
-                        {
-                            continue;
-                        }
-                        let area_c = ((cand.bbox[2] - cand.bbox[0]).max(1) as i64)
-                            * ((cand.bbox[3] - cand.bbox[1]).max(1) as i64);
-                        if area_c * 100 >= area_p * 86 {
-                            continue;
-                        }
-                        let ix1 = p_box[0].max(cand.bbox[0]);
-                        let iy1 = p_box[1].max(cand.bbox[1]);
-                        let ix2 = p_box[2].min(cand.bbox[2]);
-                        let iy2 = p_box[3].min(cand.bbox[3]);
-                        let inter_c = ((ix2 - ix1).max(0) as i64) * ((iy2 - iy1).max(0) as i64);
-                        if inter_c * 100 >= area_c * 72 {
-                            p_child_cnt += 1;
-                            p_child_sum += area_c;
-                        }
-                    }
-                    // Если родитель не подавлен (его дети покрывают < 68% площади или ребёнок вообще один) — подавляем узкий осколок!
-                    if p_child_cnt < 2 || p_child_sum * 100 < area_p * 68 {
-                        continue;
-                    }
-                }
-            }
+            let raw_text = blk.translated_text.trim();
 
             let expanded =
                 if blk.overflow_mode.as_deref().unwrap_or(&opts.overflow_mode) == "expand_bubble" {
-                    crate::transform::expand(cleaned_img, blocks, idx)
+                    crate::transform::expand(cleaned_img, blocks, &suppressed, idx)
                 } else {
                     None
                 };
@@ -500,6 +530,7 @@ impl RustRendererEngine {
                 cleaned_img,
                 expanded.as_ref().unwrap_or(blk),
                 blocks,
+                &suppressed,
                 idx,
                 iw,
                 ih,

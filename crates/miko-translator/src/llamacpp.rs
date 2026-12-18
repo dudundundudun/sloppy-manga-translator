@@ -42,11 +42,25 @@ pub struct LocalGgufEntry {
     pub shard_rel_paths: Vec<String>,
 }
 
+/// Запрос на подключение мультимодального проектора `mmproj` при запуске `llama-server`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisionDemand {
+    /// Обычный текстовый запрос: проектор не требуется (но уже загруженный процесс переиспользуется).
+    Off,
+    /// Текстовый запрос или прогрев перед планируемой визуальной вычиткой:
+    /// загружаем `mmproj` сразу, чтобы избежать лишнего перезапуска модели позже;
+    /// если именно этот проектор уже не смог загрузиться на текущем процессе, не зацикливаем рестарты.
+    Prefer,
+    /// Запрос с реальным изображением (`image_url`): проектор обязателен.
+    Required,
+}
+
 /// Текущее состояние встроенного турбо-движка `llama-server`.
 #[derive(Debug, Clone, Serialize)]
 pub struct LlamaCppStatus {
     pub device: DeviceStatus,
     pub projector_active: bool,
+    pub projector_on_cpu: bool,
     pub mtp_active: bool,
     pub installed: bool,
     pub binary_path: Option<String>,
@@ -64,12 +78,15 @@ struct RunningLlamaProcess {
     _job: Option<win_job::WinJobHandle>,
     model_path: PathBuf,
     projector: Option<PathBuf>,
+    projector_on_cpu: bool,
+    failed_projector: Option<PathBuf>,
     mtp_drafter: Option<PathBuf>,
     rel_model_name: String,
     port: u16,
     num_ctx: u32,
     n_cpu_moe: u32,
     requested_reserve_mib: u32,
+    effective_reserve_mib: u32,
     used_fit: bool,
     planned_moe: u32,
     automatic_moe: bool,
@@ -295,11 +312,156 @@ fn extra_layers(target: u32, free: Option<u64>, ram: Option<u64>) -> u32 {
         .min(ram.saturating_sub(2048) / 1024) as u32
 }
 
+/// Подбирает повышенный запас `-fitt` (шагом 512 МиБ) для плотных моделей с `-fit on`,
+/// если после загрузки осталось меньше 1024 МиБ свободной видеопамяти.
+fn next_dense_reserve_mib(
+    current_reserve: u32,
+    requested_reserve: u32,
+    free_mib: Option<u64>,
+) -> Option<u32> {
+    let free = free_mib?;
+    if free >= 1024 {
+        return None;
+    }
+    let cap = requested_reserve.saturating_add(2048).min(6144);
+    if current_reserve >= cap {
+        return None;
+    }
+    // Целимся минимум в ~1280 МиБ свободной VRAM, чтобы небольшой шум Windows/DWM не бил в порог 1024 МиБ.
+    let deficit = 1280u64.saturating_sub(free);
+    let step = (deficit.div_ceil(512) * 512).max(512) as u32;
+    let next = current_reserve.saturating_add(step).min(cap);
+    (next > current_reserve).then_some(next)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryLimit {
+    Vram { free_mib: u64, wait_secs: u64 },
+    Ram { free_mib: u64 },
+}
+impl MemoryLimit {
+    pub fn wait_secs(self) -> u64 {
+        match self {
+            Self::Vram { wait_secs, .. } => wait_secs,
+            Self::Ram { .. } => 10,
+        }
+    }
+}
+impl std::fmt::Display for MemoryLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Vram { free_mib, .. } => write!(
+                f,
+                "При проверке было свободно {free_mib} МиБ видеопамяти при минимуме 1024 МиБ"
+            ),
+            Self::Ram { free_mib } => {
+                write!(
+                    f,
+                    "При проверке было свободно {free_mib} МиБ ОЗУ при минимуме 1536 МиБ"
+                )
+            }
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LaunchError {
+    #[error("{0}")]
+    Memory(MemoryLimit),
+    #[error("{0}")]
+    Other(String),
+}
+impl From<String> for LaunchError {
+    fn from(s: String) -> Self {
+        Self::Other(s)
+    }
+}
+
+// On an automatic retry don't immediately recreate the same critical VRAM
+// conditions. This is GPU cache for experts already in RAM, so shrinking it
+// doesn't move additional weights into scarce system memory.
+fn moe_cache_mib(reserve_mib: u32, automatic: bool, pressure_retry: bool) -> u32 {
+    if automatic && pressure_retry {
+        0
+    } else {
+        4096u32.saturating_sub(reserve_mib).min(2048)
+    }
+}
+
+fn cooldown_remaining(elapsed: Duration) -> u64 {
+    60u64.saturating_sub(elapsed.as_secs())
+}
+
 #[derive(Default)]
 struct LoadHistory {
     stats: LoadStats,
-    pressure_backoff: Option<(PathBuf, u32, Instant)>,
+    pressure_backoff: Option<(PathBuf, u32, bool, Instant, u64)>,
     tuned: BTreeMap<(PathBuf, u32, bool, u32, u32), u32>,
+    tuned_reserve: BTreeMap<(PathBuf, u32, bool, u32), u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct LlamaInferenceStats {
+    pub requests: u64,
+    pub cache_tokens: u64,
+    pub prompt_tokens: u64,
+    pub prompt_ms: f64,
+    pub predicted_tokens: u64,
+    pub predicted_ms: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct LlamaInferenceSummary {
+    pub requests: u64,
+    pub cache_tokens: u64,
+    pub prompt_tokens: u64,
+    pub cache_hit_pct: f64,
+    pub prompt_tok_s: f64,
+    pub predicted_tokens: u64,
+    pub decode_tok_s: f64,
+    pub prompt_ms: u64,
+    pub predicted_ms: u64,
+}
+
+impl LlamaInferenceStats {
+    pub fn delta_since(&self, baseline: &Self) -> LlamaInferenceSummary {
+        let requests = self.requests.saturating_sub(baseline.requests);
+        let cache_tokens = self.cache_tokens.saturating_sub(baseline.cache_tokens);
+        let prompt_tokens = self.prompt_tokens.saturating_sub(baseline.prompt_tokens);
+        let predicted_tokens = self
+            .predicted_tokens
+            .saturating_sub(baseline.predicted_tokens);
+        let prompt_ms_f = (self.prompt_ms - baseline.prompt_ms).max(0.0);
+        let predicted_ms_f = (self.predicted_ms - baseline.predicted_ms).max(0.0);
+        let total_in = cache_tokens.saturating_add(prompt_tokens);
+        let round1 = |v: f64| (v * 10.0).round() / 10.0;
+        let cache_hit_pct = if total_in > 0 {
+            round1((cache_tokens as f64) * 100.0 / (total_in as f64))
+        } else {
+            0.0
+        };
+        let prompt_tok_s = if prompt_ms_f > 0.0 && prompt_tokens > 0 {
+            round1((prompt_tokens as f64) * 1000.0 / prompt_ms_f)
+        } else {
+            0.0
+        };
+        let decode_tok_s = if predicted_ms_f > 0.0 && predicted_tokens > 0 {
+            round1((predicted_tokens as f64) * 1000.0 / predicted_ms_f)
+        } else {
+            0.0
+        };
+        LlamaInferenceSummary {
+            requests,
+            cache_tokens,
+            prompt_tokens,
+            cache_hit_pct,
+            prompt_tok_s,
+            predicted_tokens,
+            decode_tok_s,
+            prompt_ms: prompt_ms_f.round() as u64,
+            predicted_ms: predicted_ms_f.round() as u64,
+        }
+    }
 }
 
 /// Управляет локальными GGUF-моделями и жизненным циклом фонового `llama-server`.
@@ -314,15 +476,88 @@ pub struct LlamaCppManager {
     device: Mutex<()>,
     activity: std::sync::Mutex<Activity>,
     loads: std::sync::Mutex<LoadHistory>,
+    inference: std::sync::Mutex<LlamaInferenceStats>,
+    release_onnx: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl LlamaCppManager {
+    /// Always called under the device lease. Use a weak reference to the owner.
+    pub fn set_onnx_release(&self, release: impl Fn() -> bool + Send + Sync + 'static) {
+        let _ = self.release_onnx.set(Box::new(release));
+    }
+
+    pub fn release_onnx_locked(&self, lease: &DeviceLease<'_>) -> bool {
+        assert!(std::ptr::eq(self, lease.manager));
+        self.release_onnx.get().is_some_and(|release| release())
+    }
+
     pub fn load_stats(&self) -> LoadStats {
         self.loads
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .stats
             .clone()
+    }
+
+    pub fn inference_stats(&self) -> LlamaInferenceStats {
+        self.inference
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Фиксирует счётчики `timings` (и fallback `usage`) из ответа `llama-server /v1/chat/completions`
+    /// для оценки скорости генерации и доли попаданий Prefix-кэша за главу.
+    pub fn record_inference_response(&self, val: &serde_json::Value) {
+        let timings = val.get("timings");
+        let usage = val.get("usage");
+        let cache_n = timings
+            .and_then(|t| t.get("cache_n"))
+            .and_then(|v| v.as_u64())
+            .or_else(|| {
+                usage
+                    .and_then(|u| u.get("prompt_tokens_details"))
+                    .and_then(|d| d.get("cached_tokens"))
+                    .and_then(|v| v.as_u64())
+            })
+            .unwrap_or(0);
+        let prompt_n = timings
+            .and_then(|t| t.get("prompt_n"))
+            .and_then(|v| v.as_u64())
+            .or_else(|| {
+                usage
+                    .and_then(|u| u.get("prompt_tokens"))
+                    .and_then(|v| v.as_u64())
+                    .map(|total| total.saturating_sub(cache_n))
+            })
+            .unwrap_or(0);
+        let prompt_ms = timings
+            .and_then(|t| t.get("prompt_ms"))
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+        let predicted_n = timings
+            .and_then(|t| t.get("predicted_n"))
+            .and_then(|v| v.as_u64())
+            .or_else(|| {
+                usage
+                    .and_then(|u| u.get("completion_tokens"))
+                    .and_then(|v| v.as_u64())
+            })
+            .unwrap_or(0);
+        let predicted_ms = timings
+            .and_then(|t| t.get("predicted_ms"))
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+
+        let mut stats = self.inference.lock().unwrap_or_else(|e| e.into_inner());
+        stats.requests += 1;
+        stats.cache_tokens = stats.cache_tokens.saturating_add(cache_n);
+        stats.prompt_tokens = stats.prompt_tokens.saturating_add(prompt_n);
+        stats.prompt_ms += prompt_ms;
+        stats.predicted_tokens = stats.predicted_tokens.saturating_add(predicted_n);
+        stats.predicted_ms += predicted_ms;
     }
 
     pub fn new(base_dir: Option<PathBuf>) -> Self {
@@ -342,6 +577,8 @@ impl LlamaCppManager {
             device: Mutex::new(()),
             activity: Default::default(),
             loads: Default::default(),
+            inference: Default::default(),
+            release_onnx: Default::default(),
         }
     }
 
@@ -378,7 +615,7 @@ impl LlamaCppManager {
         let p = guard.as_ref()?;
         Some((
             p.rel_model_name.clone(),
-            p.used_fit.then_some(p.requested_reserve_mib),
+            p.used_fit.then_some(p.effective_reserve_mib),
         ))
     }
 
@@ -711,6 +948,7 @@ impl LlamaCppManager {
                 }),
                 device: self.device_status(),
                 projector_active: proc_info.projector.is_some(),
+                projector_on_cpu: proc_info.projector_on_cpu,
                 mtp_active: proc_info.mtp_drafter.is_some(),
                 running: true,
                 active_model: Some(proc_info.rel_model_name.clone()),
@@ -718,7 +956,7 @@ impl LlamaCppManager {
                 num_ctx: Some(proc_info.num_ctx),
                 active_reserve_mib: proc_info
                     .used_fit
-                    .then_some(proc_info.requested_reserve_mib),
+                    .then_some(proc_info.effective_reserve_mib),
                 n_cpu_moe: Some(proc_info.n_cpu_moe),
             }
         } else {
@@ -730,6 +968,7 @@ impl LlamaCppManager {
                 }),
                 device: self.device_status(),
                 projector_active: false,
+                projector_on_cpu: false,
                 mtp_active: false,
                 running: false,
                 active_model: None,
@@ -906,15 +1145,34 @@ impl LlamaCppManager {
         num_ctx_override: u32,
         n_cpu_moe_override: u32,
     ) -> Result<String, String> {
+        self.ensure_running_with_vision(model_ref, num_ctx_override, n_cpu_moe_override, false)
+            .await
+    }
+
+    /// Starts or reuses a local server, optionally requesting vision (`mmproj`) upfront
+    /// so subsequent VLM proofreading does not trigger a full model reload.
+    pub async fn ensure_running_with_vision(
+        &self,
+        model_ref: &str,
+        num_ctx_override: u32,
+        n_cpu_moe_override: u32,
+        prefer_vision: bool,
+    ) -> Result<String, String> {
         let lease = self.acquire_device(format!("Загрузка · {model_ref}")).await;
+        let vision = if prefer_vision {
+            VisionDemand::Prefer
+        } else {
+            VisionDemand::Off
+        };
         self.ensure_running_locked(
             &lease,
             model_ref,
             num_ctx_override,
             n_cpu_moe_override,
-            false,
+            vision,
         )
         .await
+        .map_err(|e| e.to_string())
     }
 
     pub async fn ensure_running_locked(
@@ -923,14 +1181,15 @@ impl LlamaCppManager {
         model_ref: &str,
         num_ctx_override: u32,
         n_cpu_moe_override: u32,
-        vision: bool,
-    ) -> Result<String, String> {
+        vision: VisionDemand,
+    ) -> Result<String, LaunchError> {
         assert!(std::ptr::eq(self, lease.manager));
         let bin_path = self.find_binary().ok_or_else(|| {
             "Турбо-движок llama-server.exe не установлен. Нажмите «Установить llama.cpp» в настройках.".to_string()
         })?;
         let (model_path, total_bytes, _) = self.resolve_gguf_path(model_ref)?;
         self.launch_model(
+            lease,
             bin_path,
             model_ref,
             model_path,
@@ -960,8 +1219,19 @@ impl LlamaCppManager {
             .try_fold(0u64, |n, p| p.metadata().map(|m| n.saturating_add(m.len())))
             .map_err(|e| e.to_string())?;
         let _request = self.begin_request_guard();
-        self.launch_model(bin, name, primary, total, context, 0, false)
-            .await?;
+        self.release_onnx_locked(lease);
+        self.launch_model(
+            lease,
+            bin,
+            name,
+            primary,
+            total,
+            context,
+            0,
+            VisionDemand::Off,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         self.stop_locked(lease).await;
         Ok(())
     }
@@ -969,14 +1239,15 @@ impl LlamaCppManager {
     #[allow(clippy::too_many_arguments)]
     async fn launch_model(
         &self,
+        lease: &DeviceLease<'_>,
         bin_path: PathBuf,
         model_ref: &str,
         model_path: PathBuf,
         total_bytes: u64,
         num_ctx_override: u32,
         n_cpu_moe_override: u32,
-        vision: bool,
-    ) -> Result<String, String> {
+        vision: VisionDemand,
+    ) -> Result<String, LaunchError> {
         let prof = inference_profile_for_model(
             model_ref,
             if num_ctx_override >= 1024 {
@@ -985,7 +1256,8 @@ impl LlamaCppManager {
                 None
             },
         );
-        let mut projector = self.projector_for(&model_path, vision);
+        let want_vision = vision != VisionDemand::Off;
+        let mut projector = self.projector_for(&model_path, want_vision);
         let eff_ctx = prof.default_num_ctx;
         let base_moe = recommended_n_cpu_moe(model_ref, total_bytes, n_cpu_moe_override);
         let mut eff_moe = effective_n_cpu_moe_for_launch(
@@ -1007,6 +1279,13 @@ impl LlamaCppManager {
             reserve_mib,
             planned_moe,
         );
+        let reserve_key = (
+            model_path.clone(),
+            eff_ctx,
+            projector.is_some(),
+            reserve_mib,
+        );
+        let mut effective_reserve_mib = reserve_mib;
         let auto_moe = prof.is_moe && planned_moe > 0 && n_cpu_moe_override == 0;
         let max_offload = match prof.family {
             crate::local_models::ModelFamily::Gemma4 => 30,
@@ -1023,35 +1302,69 @@ impl LlamaCppManager {
             {
                 eff_moe = *tuned;
             }
+        } else if let Some(tuned_res) = self
+            .loads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tuned_reserve
+            .get(&reserve_key)
+        {
+            effective_reserve_mib = (*tuned_res).max(reserve_mib);
         }
         if let Some(ref mut existing) = *guard {
             let still_alive = matches!(existing.child.try_wait(), Ok(None));
+            let projector_failed_already = projector.is_some()
+                && existing.projector.is_none()
+                && existing.failed_projector == projector;
+            let projector_compatible = !want_vision
+                || existing.projector == projector
+                || projector_failed_already;
             let moe_compatible = existing.planned_moe == planned_moe
-                || (!vision
+                || (!want_vision
                     && existing.projector.is_some()
                     && n_cpu_moe_override == 0
                     && existing.planned_moe >= planned_moe
-                    && existing.planned_moe <= planned_moe.saturating_add(3));
+                    && existing.planned_moe <= planned_moe.saturating_add(3))
+                || (projector_failed_already && n_cpu_moe_override == 0);
             if still_alive
                 && existing.automatic_moe == auto_moe
                 && existing.requested_reserve_mib == reserve_mib
                 && existing.model_path == model_path
-                && (!vision || existing.projector == projector)
+                && projector_compatible
                 && existing.mtp_drafter == mtp_drafter
                 && existing.num_ctx == eff_ctx
                 && moe_compatible
             {
                 let base_url = format!("http://127.0.0.1:{}", existing.port);
                 if self.ping_health(&base_url).await {
-                    // Don't tear down a healthy 25 GB model on every low-memory request.
+                    // When a compatible server is already resident and >= 4 GiB VRAM is free,
+                    // keep ONNX engines loaded to avoid unnecessary reloads. Evict ONNX only
+                    // under memory pressure (or when GPU telemetry is unavailable).
+                    if should_release_onnx_for_reused_server(crate::gpu::free_mib())
+                        && self.release_onnx_locked(lease)
+                    {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    // Don't tear down a healthy 25 GB model on transient sub-second VRAM dips.
                     if crate::gpu::pressure(crate::gpu::free_mib())
                         == crate::gpu::Pressure::Critical
                     {
-                        tokio::time::sleep(Duration::from_millis(400)).await;
-                        if crate::gpu::pressure(crate::gpu::free_mib())
-                            == crate::gpu::Pressure::Critical
-                        {
-                            return Err(crate::gpu::LOW_MEMORY.into());
+                        let mut persisted_free = None;
+                        for _ in 0..3 {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            match crate::gpu::free_mib() {
+                                Some(free_mib @ 0..=1023) => persisted_free = Some(free_mib),
+                                _ => {
+                                    persisted_free = None;
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(free_mib) = persisted_free {
+                            return Err(LaunchError::Memory(MemoryLimit::Vram {
+                                free_mib,
+                                wait_secs: 5,
+                            }));
                         }
                     }
                     self.touch_activity();
@@ -1064,29 +1377,42 @@ impl LlamaCppManager {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
 
-        {
-            let loads = self.loads.lock().unwrap_or_else(|e| e.into_inner());
-            if loads
-                .pressure_backoff
-                .as_ref()
-                .is_some_and(|(model, target, when)| {
-                    model == &model_path
-                        && *target == reserve_mib
-                        && when.elapsed() < Duration::from_secs(60)
-                })
-            {
-                return Err(
-                    "Повторная загрузка отложена на минуту после нехватки видеопамяти".into(),
-                );
-            }
+        // Перед запуском/перезапуском llama-server освобождаем ONNX-движки,
+        // чтобы новая модель получила максимум чистой VRAM.
+        if self.release_onnx_locked(lease) {
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
+
+        let pressure_retry = {
+            let loads = self.loads.lock().unwrap_or_else(|e| e.into_inner());
+            match &loads.pressure_backoff {
+                Some((model, target, backoff_vision, when, free_mib))
+                    if model == &model_path
+                        && *target == reserve_mib
+                        && *backoff_vision == projector.is_some() =>
+                {
+                    let wait_secs = cooldown_remaining(when.elapsed());
+                    if wait_secs > 0 {
+                        return Err(LaunchError::Memory(MemoryLimit::Vram {
+                            free_mib: *free_mib,
+                            wait_secs,
+                        }));
+                    }
+                    true
+                }
+                _ => false,
+            }
+        };
         // A model switch may release most of VRAM. Recheck after teardown.
         for attempt in 0..=12 {
-            if crate::gpu::pressure(crate::gpu::free_mib()) != crate::gpu::Pressure::Critical {
+            let Some(free_mib @ 0..=1023) = crate::gpu::free_mib() else {
                 break;
-            }
+            };
             if attempt == 12 {
-                return Err(crate::gpu::LOW_MEMORY.into());
+                return Err(LaunchError::Memory(MemoryLimit::Vram {
+                    free_mib,
+                    wait_secs: 10,
+                }));
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
@@ -1112,21 +1438,42 @@ impl LlamaCppManager {
             .map(|n| (n.get() / 2).clamp(4, 8))
             .unwrap_or(6);
 
+        let cache_mib = moe_cache_mib(reserve_mib, auto_moe, pressure_retry);
+        if auto_moe && pressure_retry && reserve_mib < 4096 {
+            tracing::warn!(
+                reserve_mib,
+                "После нехватки видеопамяти отключён GPU-кэш экспертов MoE"
+            );
+        }
         let mut caps = LlamaSpawnCapabilities {
-            reserve_mib,
+            reserve_mib: effective_reserve_mib,
             use_fit_flags: true,
             use_reasoning_flag: true,
-            use_moe_cache: prof.is_moe && eff_moe > 0,
+            moe_cache_mib: (prof.is_moe && eff_moe > 0).then_some(cache_mib),
             use_kv_quant: true,
             use_cache_ram_cap: true,
+            use_ctx_checkpoints: true,
+            use_batch_flags: true,
+            has_projector: projector.is_some(),
+            image_max_tokens: projector.is_some().then_some(560),
+            no_mmproj_offload: false,
             use_log_file: log_path.is_some(),
         };
         let mut tried_extra_moe_offload = false;
+        let mut tried_cpu_mmproj = false;
+        let mut failed_projector: Option<PathBuf> = None;
         let mut adjusted = false;
-        for attempt in 0..6 {
+        let mut dense_adjustments = 0u32;
+        for attempt in 0..8 {
+            caps.reserve_mib = effective_reserve_mib;
+            caps.has_projector = projector.is_some();
+            if projector.is_none() {
+                caps.image_max_tokens = None;
+                caps.no_mmproj_offload = false;
+            }
             let memory = crate::gpu::sample();
-            if available_ram(&memory).is_some_and(|m| m < 1536) {
-                return Err("Недостаточно свободной ОЗУ для запуска модели (менее 1,5 ГиБ)".into());
+            if let Some(free_mib @ 0..=1535) = available_ram(&memory) {
+                return Err(LaunchError::Memory(MemoryLimit::Ram { free_mib }));
             }
             let port = pick_free_local_port()?;
             let mut cmd = Command::new(&bin_path);
@@ -1203,12 +1550,15 @@ impl LlamaCppManager {
                 _job: child_job,
                 model_path: model_path.clone(),
                 projector: projector.clone(),
+                projector_on_cpu: projector.is_some() && caps.no_mmproj_offload,
+                failed_projector: failed_projector.clone(),
                 mtp_drafter: mtp_drafter.clone(),
                 rel_model_name: rel_name.clone(),
                 port,
                 num_ctx: eff_ctx,
                 n_cpu_moe: eff_moe,
                 requested_reserve_mib: reserve_mib,
+                effective_reserve_mib,
                 used_fit: caps.use_fit_flags && !(prof.is_moe && eff_moe > 0),
                 planned_moe,
                 automatic_moe: auto_moe,
@@ -1219,7 +1569,7 @@ impl LlamaCppManager {
                 let stats = &mut history.stats;
                 stats.starts += 1;
                 stats.last_pid = started_process.child.id();
-                stats.target_mib = reserve_mib;
+                stats.target_mib = effective_reserve_mib;
                 stats.cpu_moe = eff_moe;
                 stats.free_after_mib = None;
                 stats.last_ms = 0;
@@ -1252,7 +1602,33 @@ impl LlamaCppManager {
                         || low_log.contains("invalid argument")
                         || low_log.contains("unrecognized")
                         || low_log.contains("error while handling argument");
-                    if attempt < 5 && is_arg_err {
+                    if attempt < 7 && is_arg_err {
+                        if caps.use_ctx_checkpoints
+                            && (low_log.contains("ctx-checkpoints")
+                                || low_log.contains("swa-checkpoints")
+                                || low_log.contains("ctxcp"))
+                        {
+                            caps.use_ctx_checkpoints = false;
+                            retry_with_adjusted_caps = true;
+                            break;
+                        }
+                        if caps.image_max_tokens.is_some() && low_log.contains("image-max-tokens") {
+                            caps.image_max_tokens = None;
+                            retry_with_adjusted_caps = true;
+                            break;
+                        }
+                        if caps.no_mmproj_offload && low_log.contains("mmproj-offload") {
+                            caps.no_mmproj_offload = false;
+                            retry_with_adjusted_caps = true;
+                            break;
+                        }
+                        if caps.use_batch_flags
+                            && (low_log.contains("ubatch") || low_log.contains("batch-size"))
+                        {
+                            caps.use_batch_flags = false;
+                            retry_with_adjusted_caps = true;
+                            break;
+                        }
                         if caps.use_kv_quant
                             && (low_log.contains("ctk")
                                 || low_log.contains("ctv")
@@ -1274,8 +1650,8 @@ impl LlamaCppManager {
                             retry_with_adjusted_caps = true;
                             break;
                         }
-                        if caps.use_moe_cache && low_log.contains("moe-cache-mib") {
-                            caps.use_moe_cache = false;
+                        if caps.moe_cache_mib.is_some() && low_log.contains("moe-cache-mib") {
+                            caps.moe_cache_mib = None;
                             retry_with_adjusted_caps = true;
                             break;
                         }
@@ -1294,14 +1670,14 @@ impl LlamaCppManager {
                             break;
                         }
                     }
-                    if attempt < 5 && mtp_drafter.take().is_some() {
+                    if attempt < 7 && mtp_drafter.take().is_some() {
                         tracing::warn!(
                             "Не удалось запустить llama-server с ускорителем MTP (draft-mtp), повторный запуск без -md"
                         );
                         retry_with_adjusted_caps = true;
                         break;
                     }
-                    if attempt < 5
+                    if attempt < 7
                         && projector.is_some()
                         && prof.is_moe
                         && n_cpu_moe_override == 0
@@ -1317,7 +1693,25 @@ impl LlamaCppManager {
                         retry_with_adjusted_caps = true;
                         break;
                     }
-                    if attempt < 5 && projector.take().is_some() {
+                    if attempt < 7
+                        && projector.is_some()
+                        && !caps.no_mmproj_offload
+                        && !tried_cpu_mmproj
+                        && available_ram(&memory).is_none_or(|r| r >= 4096)
+                    {
+                        tried_cpu_mmproj = true;
+                        caps.no_mmproj_offload = true;
+                        eff_moe = base_moe;
+                        tracing::warn!(
+                            "Не удалось загрузить mmproj в VRAM, повторный запуск с --no-mmproj-offload (проектор в ОЗУ)"
+                        );
+                        retry_with_adjusted_caps = true;
+                        break;
+                    }
+                    if attempt < 7 && projector.is_some() {
+                        failed_projector = projector.take();
+                        caps.no_mmproj_offload = false;
+                        caps.image_max_tokens = None;
                         eff_moe = base_moe;
                         tracing::warn!(
                             "Не удалось загрузить mmproj, повторный запуск в текстовом режиме"
@@ -1336,7 +1730,8 @@ impl LlamaCppManager {
                         .join(" | ");
                     return Err(format!(
                         "llama-server завершился при запуске ({exit_st}): {tail_snippet}"
-                    ));
+                    )
+                    .into());
                 }
                 if self.ping_health(&base_url).await {
                     ready = true;
@@ -1349,7 +1744,9 @@ impl LlamaCppManager {
                 continue;
             }
             if !ready {
-                return Err("Таймаут ожидания готовности llama-server (120 сек)".to_string());
+                return Err("Таймаут ожидания готовности llama-server (120 сек)"
+                    .to_string()
+                    .into());
             }
 
             let measured = crate::gpu::sample();
@@ -1361,12 +1758,30 @@ impl LlamaCppManager {
                         fs::read_to_string(p).is_ok_and(|s| s.contains("failed to fit params"))
                     });
             started_process.used_fit &= !rejected;
-            let increase = if auto_moe && !adjusted && attempt < 5 && projector.is_some() == key.2 {
+            let increase = if auto_moe && !adjusted && attempt < 7 && projector.is_some() == key.2 {
                 extra_layers(reserve_mib, measured.free_mib, available_ram(&measured))
                     .min(max_offload.saturating_sub(eff_moe))
             } else {
                 0
             };
+            let next_dense_reserve = if !auto_moe
+                && started_process.used_fit
+                && dense_adjustments < 2
+                && attempt < 7
+                && projector.is_some() == key.2
+            {
+                next_dense_reserve_mib(effective_reserve_mib, reserve_mib, measured.free_mib)
+            } else {
+                None
+            };
+            let offload_mmproj_to_cpu = matches!(measured.free_mib, Some(0..=1023))
+                && increase == 0
+                && next_dense_reserve.is_none()
+                && projector.is_some()
+                && !caps.no_mmproj_offload
+                && !tried_cpu_mmproj
+                && attempt < 7
+                && available_ram(&measured).is_none_or(|r| r >= 4096);
             {
                 let mut history = self.loads.lock().unwrap_or_else(|e| e.into_inner());
                 let stats = &mut history.stats;
@@ -1374,13 +1789,24 @@ impl LlamaCppManager {
                 stats.last_ms = started.elapsed().as_millis() as u64;
                 stats.free_after_mib = measured.free_mib;
                 stats.fit_rejected = rejected;
-                if increase > 0 {
+                if increase > 0 || next_dense_reserve.is_some() || offload_mmproj_to_cpu {
                     stats.adjustments += 1;
                 } else if auto_moe
                     && projector.is_some() == key.2
+                    && !caps.no_mmproj_offload
                     && measured.free_mib.is_some_and(|m| m >= 1024)
                 {
                     history.tuned.insert(key.clone(), eff_moe);
+                } else if !auto_moe
+                    && started_process.used_fit
+                    && projector.is_some() == key.2
+                    && !caps.no_mmproj_offload
+                    && effective_reserve_mib > reserve_mib
+                    && measured.free_mib.is_some_and(|m| m >= 1024)
+                {
+                    history
+                        .tuned_reserve
+                        .insert(reserve_key.clone(), effective_reserve_mib);
                 }
             }
             if increase > 0 {
@@ -1391,12 +1817,46 @@ impl LlamaCppManager {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 continue;
             }
-            if crate::gpu::pressure(measured.free_mib) == crate::gpu::Pressure::Critical {
+            if let Some(bumped_reserve) = next_dense_reserve {
+                dense_adjustments += 1;
+                effective_reserve_mib = bumped_reserve;
+                tracing::warn!(
+                    effective_reserve_mib,
+                    requested_reserve_mib = reserve_mib,
+                    free_mib = ?measured.free_mib,
+                    "Коррекция запаса VRAM (-fitt) для плотной модели"
+                );
+                drop(started_process);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+            if offload_mmproj_to_cpu {
+                tried_cpu_mmproj = true;
+                caps.no_mmproj_offload = true;
+                eff_moe = base_moe;
+                tracing::warn!(
+                    free_mib = ?measured.free_mib,
+                    "Мало свободной VRAM с GPU-проектором mmproj — переношу проектор в ОЗУ (--no-mmproj-offload)"
+                );
+                drop(started_process);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+            if let Some(free_mib @ 0..=1023) = measured.free_mib {
                 self.loads
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .pressure_backoff = Some((model_path.clone(), reserve_mib, Instant::now()));
-                return Err(crate::gpu::LOW_MEMORY.into());
+                    .pressure_backoff = Some((
+                    model_path.clone(),
+                    reserve_mib,
+                    projector.is_some(),
+                    Instant::now(),
+                    free_mib,
+                ));
+                return Err(LaunchError::Memory(MemoryLimit::Vram {
+                    free_mib,
+                    wait_secs: 60,
+                }));
             }
             *guard = Some(started_process);
             self.touch_activity();
@@ -1404,7 +1864,7 @@ impl LlamaCppManager {
             return Ok(base_url);
         }
 
-        Err("Не удалось запустить llama-server".to_string())
+        Err("Не удалось запустить llama-server".to_string().into())
     }
 
     async fn ping_health(&self, base_url: &str) -> bool {
@@ -1455,6 +1915,13 @@ fn detect_model_variant_tag(leaf_lower: &str) -> Option<&'static str> {
     }
 }
 
+/// Возвращает `true`, если перед запросом к уже запущенному и здоровому `llama-server`
+/// нужно выгрузить простаивающие ONNX-движки. При комфортном запасе VRAM (`>= 4 GiB`,
+/// `Pressure::Normal`) ONNX остаётся резидентным рядом с лёгкой моделью.
+pub(crate) fn should_release_onnx_for_reused_server(free_mib: Option<u64>) -> bool {
+    crate::gpu::pressure(free_mib) != crate::gpu::Pressure::Normal
+}
+
 /// Добавляет +1 слой CPU-оффлоада для MoE-модели при подключении `mmproj`,
 /// чтобы на 16 ГБ VRAM оставался запас под проектор зрения и буфер картинки.
 pub(crate) fn effective_n_cpu_moe_for_launch(
@@ -1475,9 +1942,14 @@ pub(crate) struct LlamaSpawnCapabilities {
     pub reserve_mib: u32,
     pub use_fit_flags: bool,
     pub use_reasoning_flag: bool,
-    pub use_moe_cache: bool,
+    pub moe_cache_mib: Option<u32>,
     pub use_kv_quant: bool,
     pub use_cache_ram_cap: bool,
+    pub use_ctx_checkpoints: bool,
+    pub use_batch_flags: bool,
+    pub has_projector: bool,
+    pub image_max_tokens: Option<u32>,
+    pub no_mmproj_offload: bool,
     pub use_log_file: bool,
 }
 
@@ -1566,6 +2038,29 @@ pub(crate) fn build_llama_server_args(
         args.extend(["--cache-ram", "1024"].into_iter().map(OsString::from));
     }
 
+    if caps.use_ctx_checkpoints {
+        // Ограничиваем число чекпоинтов SWA-контекста (по умолчанию 32):
+        // на Gemma 4 это предотвращает раздувание RAM на 10–25 ГБ и экономит ~2 ГБ VRAM.
+        args.extend(["--ctx-checkpoints", "1"].into_iter().map(OsString::from));
+    }
+
+    if caps.use_batch_flags {
+        // -ub 512 в текстовом режиме не раздувает SWA-буфер Gemma 4;
+        // при активном проекторе mmproj держим -ub 1024, чтобы 560 vision-токенов не обрезались микробатчем.
+        let ubatch = if caps.has_projector { "1024" } else { "512" };
+        args.extend(["-b", "2048", "-ub", ubatch].into_iter().map(OsString::from));
+    }
+
+    if caps.has_projector {
+        if let Some(max_tok) = caps.image_max_tokens {
+            args.push(OsString::from("--image-max-tokens"));
+            args.push(OsString::from(max_tok.to_string()));
+        }
+        if caps.no_mmproj_offload {
+            args.push(OsString::from("--no-mmproj-offload"));
+        }
+    }
+
     if caps.use_reasoning_flag {
         args.push(OsString::from("--reasoning"));
         args.push(OsString::from("off"));
@@ -1590,11 +2085,8 @@ pub(crate) fn build_llama_server_args(
     if is_moe && eff_moe > 0 {
         args.push(OsString::from("--n-cpu-moe"));
         args.push(OsString::from(eff_moe.to_string()));
-        if caps.use_moe_cache {
+        if let Some(cache_mib) = caps.moe_cache_mib {
             args.push(OsString::from("--moe-cache-mib"));
-            // This cache also lives on the GPU. Do not let it consume the
-            // extra headroom requested on top of the original 2 GiB preset.
-            let cache_mib = 4096u32.saturating_sub(caps.reserve_mib).min(2048);
             args.push(OsString::from(cache_mib.to_string()));
         }
     }
@@ -1670,6 +2162,80 @@ mod tests {
         assert!(!stop.await);
         assert!(mgr.device_status().owner.is_none());
         assert!(mgr.device_status().queued.is_empty());
+    }
+
+    #[test]
+    fn critical_vram_retry_reduces_expert_cache_only_for_automatic_profiles() {
+        assert_eq!(moe_cache_mib(2048, true, false), 2048);
+        assert_eq!(moe_cache_mib(3072, true, false), 1024);
+        assert_eq!(moe_cache_mib(4096, true, false), 0);
+        assert_eq!(moe_cache_mib(2048, true, true), 0);
+        assert_eq!(moe_cache_mib(2048, false, true), 2048);
+    }
+
+    #[tokio::test]
+    async fn cooldown_keeps_draft_and_does_not_trip_failure_breaker() {
+        use crate::{RustTranslator, TranslateBatchRequest, TranslateRunControl};
+        use miko_core::TextBlock;
+        let dir = std::env::temp_dir().join(format!(
+            "miko_cooldown_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let client = RustTranslator::with_base_dir(None, Some(dir.clone()));
+        let manager = client.llamacpp();
+        let bin = manager.tools_dir().unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        let stub = bin.join(if cfg!(windows) {
+            "llama-server.exe"
+        } else {
+            "llama-server"
+        });
+        File::create(&stub).unwrap();
+        let model = "memory-check.gguf";
+        let gguf = dir.join("models/gguf").join(model);
+        fs::create_dir_all(gguf.parent().unwrap()).unwrap();
+        File::create(&gguf)
+            .unwrap()
+            .set_len(32 * 1024 * 1024)
+            .unwrap();
+        let path = manager.resolve_gguf_path(model).unwrap().0;
+        manager.loads.lock().unwrap().pressure_backoff =
+            Some((path, manager.reserve_mib(), false, Instant::now(), 726));
+        let id = format!("llamacpp::{model}");
+        for _ in 0..5 {
+            let req = TranslateBatchRequest {
+                blocks: vec![TextBlock {
+                    id: 1,
+                    original_text: "次の列車は何時ですか".into(),
+                    bbox: [0, 0, 150, 160],
+                    ..Default::default()
+                }],
+                target_lang: "en".into(),
+                model: id.clone(),
+                fast_dict_enabled: false,
+                ..Default::default()
+            };
+            let result = client
+                .translate_blocks_with_control(
+                    req,
+                    None,
+                    None,
+                    Some(TranslateRunControl::default()),
+                )
+                .await
+                .unwrap();
+            let (name, limit) = result
+                .memory_retry
+                .expect("memory backoff must reach chapter");
+            assert_eq!(name, id);
+            assert!(matches!(limit, MemoryLimit::Vram { free_mib: 726, .. }));
+            assert_eq!(result.untranslated_count, 1);
+            assert_eq!(result.api_calls, 1);
+            assert_eq!(manager.load_stats().starts, 0);
+            assert!(manager.device_status().owner.is_none());
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1891,9 +2457,14 @@ mod tests {
                 reserve_mib: 2048,
                 use_fit_flags: true,
                 use_reasoning_flag: true,
-                use_moe_cache: false,
+                moe_cache_mib: None,
                 use_kv_quant: true,
                 use_cache_ram_cap: true,
+                use_ctx_checkpoints: true,
+                use_batch_flags: true,
+                has_projector: false,
+                image_max_tokens: None,
+                no_mmproj_offload: false,
                 use_log_file: true,
             },
         )
@@ -1908,6 +2479,10 @@ mod tests {
         assert!(dense_args.windows(2).any(|w| w == ["-ctk", "q8_0"]));
         assert!(dense_args.windows(2).any(|w| w == ["-ctv", "q8_0"]));
         assert!(dense_args.windows(2).any(|w| w == ["--cache-ram", "1024"]));
+        assert!(dense_args.windows(2).any(|w| w == ["--ctx-checkpoints", "1"]));
+        assert!(dense_args.windows(2).any(|w| w == ["-b", "2048"]));
+        assert!(dense_args.windows(2).any(|w| w == ["-ub", "512"]));
+        assert!(!dense_args.iter().any(|s| s == "--image-max-tokens" || s == "--no-mmproj-offload"));
         assert!(dense_args.windows(2).any(|w| w == ["--log-file", r"C:\logs\llama_server.log"]));
         assert!(dense_args.windows(2).any(|w| w == ["-np", "1"]));
         assert!(dense_args.windows(2).any(|w| w == ["--reasoning", "off"]));
@@ -1927,9 +2502,14 @@ mod tests {
                 reserve_mib: 4096,
                 use_fit_flags: true,
                 use_reasoning_flag: true,
-                use_moe_cache: true,
+                moe_cache_mib: Some(moe_cache_mib(4096, true, false)),
                 use_kv_quant: true,
                 use_cache_ram_cap: true,
+                use_ctx_checkpoints: true,
+                use_batch_flags: true,
+                has_projector: true,
+                image_max_tokens: Some(560),
+                no_mmproj_offload: true,
                 use_log_file: false,
             },
         )
@@ -1945,6 +2525,9 @@ mod tests {
         assert_eq!(extra_layers(2048, None, Some(3200)), 0);
         assert!(moe_args.windows(2).any(|w| w == ["--n-cpu-moe", "16"]));
         assert!(moe_args.windows(2).any(|w| w == ["--moe-cache-mib", "0"]));
+        assert!(moe_args.windows(2).any(|w| w == ["-ub", "1024"]));
+        assert!(moe_args.windows(2).any(|w| w == ["--image-max-tokens", "560"]));
+        assert!(moe_args.iter().any(|w| w == "--no-mmproj-offload"));
 
         // Fallback mode without --fit must NOT pass -ngl 99 for a 25.2 GB dense model
         let fallback_dense: Vec<String> = build_llama_server_args(
@@ -1960,9 +2543,14 @@ mod tests {
                 reserve_mib: 2048,
                 use_fit_flags: false,
                 use_reasoning_flag: false,
-                use_moe_cache: false,
+                moe_cache_mib: None,
                 use_kv_quant: false,
                 use_cache_ram_cap: false,
+                use_ctx_checkpoints: false,
+                use_batch_flags: false,
+                has_projector: false,
+                image_max_tokens: None,
+                no_mmproj_offload: false,
                 use_log_file: false,
             },
         )
@@ -1974,6 +2562,8 @@ mod tests {
             .iter()
             .any(|s| s == "--chat-template-kwargs"));
         assert!(!fallback_dense.iter().any(|s| s == "-ctk"));
+        assert!(!fallback_dense.iter().any(|s| s == "--ctx-checkpoints"));
+        assert!(!fallback_dense.iter().any(|s| s == "-ub"));
     }
 
     #[cfg(windows)]
@@ -1990,4 +2580,73 @@ mod tests {
         let job = win_job::create_kill_on_close_job();
         assert!(job.is_some(), "CreateJobObjectW + SetInformationJobObject must succeed");
     }
+}
+
+#[test]
+fn cooldown_uses_remaining_time_instead_of_resetting() {
+    assert_eq!(cooldown_remaining(Duration::from_secs(0)), 60);
+    assert_eq!(cooldown_remaining(Duration::from_millis(59001)), 1);
+    assert_eq!(cooldown_remaining(Duration::from_secs(68)), 0);
+}
+
+#[test]
+fn dense_reserve_auto_tuning_bumps_below_1024_and_respects_cap() {
+    assert_eq!(next_dense_reserve_mib(2048, 2048, Some(1024)), None);
+    assert_eq!(next_dense_reserve_mib(2048, 2048, Some(1400)), None);
+    assert_eq!(next_dense_reserve_mib(2048, 2048, None), None);
+    // 1017 MiB free -> deficit 263 -> +512 step -> 2560
+    assert_eq!(next_dense_reserve_mib(2048, 2048, Some(1017)), Some(2560));
+    // 646 MiB free -> deficit 634 -> +1024 step -> 3072
+    assert_eq!(next_dense_reserve_mib(2048, 2048, Some(646)), Some(3072));
+    // Respects +2048 cap over requested reserve and 6144 global cap
+    assert_eq!(next_dense_reserve_mib(4096, 2048, Some(500)), None);
+    assert_eq!(next_dense_reserve_mib(5632, 4096, Some(500)), Some(6144));
+    assert_eq!(next_dense_reserve_mib(6144, 4096, Some(500)), None);
+}
+
+#[test]
+fn reused_server_keeps_onnx_when_vram_is_normal_and_evicts_under_pressure() {
+    assert!(!should_release_onnx_for_reused_server(Some(4096)));
+    assert!(!should_release_onnx_for_reused_server(Some(6500)));
+    assert!(should_release_onnx_for_reused_server(Some(4095)));
+    assert!(should_release_onnx_for_reused_server(Some(2000)));
+    assert!(should_release_onnx_for_reused_server(Some(800)));
+    assert!(should_release_onnx_for_reused_server(None));
+}
+
+#[test]
+fn inference_telemetry_tracks_prefix_cache_and_token_speeds_safely() {
+    let mgr = LlamaCppManager::new(None);
+    let baseline = mgr.inference_stats();
+    let empty = mgr.inference_stats().delta_since(&baseline);
+    assert_eq!(empty.requests, 0);
+    assert_eq!(empty.cache_hit_pct, 0.0);
+    assert_eq!(empty.decode_tok_s, 0.0);
+
+    mgr.record_inference_response(&serde_json::json!({
+        "timings": {
+            "cache_n": 900,
+            "prompt_n": 300,
+            "prompt_ms": 250.0,
+            "predicted_n": 200,
+            "predicted_ms": 4000.0
+        }
+    }));
+    // Fallback на OpenAI `usage`, если `timings` отсутствует
+    mgr.record_inference_response(&serde_json::json!({
+        "usage": {
+            "prompt_tokens": 800,
+            "completion_tokens": 100,
+            "prompt_tokens_details": { "cached_tokens": 600 }
+        }
+    }));
+
+    let summary = mgr.inference_stats().delta_since(&baseline);
+    assert_eq!(summary.requests, 2);
+    assert_eq!(summary.cache_tokens, 1500);
+    assert_eq!(summary.prompt_tokens, 500);
+    assert_eq!(summary.cache_hit_pct, 75.0);
+    assert_eq!(summary.prompt_tok_s, 2000.0);
+    assert_eq!(summary.predicted_tokens, 300);
+    assert_eq!(summary.decode_tok_s, 75.0);
 }

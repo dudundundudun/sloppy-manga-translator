@@ -11,6 +11,74 @@
 
 ## Последние изменения
 
+### 2026-12-18 · v7.4.3 (uncommitted) — Шаг 4 оптимизации: телеметрия скорости и Prefix-кэша `llama-server` в отчёте главы и QA-инспекторе
+
+- **Сбор метрик `timings` / `usage` (`crates/miko-translator/src/{llamacpp,client,lib}.rs`):**
+  - В `LlamaCppManager` добавлены `LlamaInferenceStats`, `LlamaInferenceSummary` и `record_inference_response`: из каждого ответа `/v1/chat/completions` фиксируются `cache_n`, `prompt_n`, `prompt_ms`, `predicted_n`, `predicted_ms` (с fallback на `usage.prompt_tokens_details.cached_tokens`) и вычисляются дельты за главу (`cache_hit_pct`, `prompt_tok_s`, `decode_tok_s`).
+- **Лог, отчёт главы и UI (`crates/miko-server/src/folder_job.rs`, `web_studio.html`, `PROJECT_CONTEXT.md`):**
+  - В `quality_run` (`.translation_state.json`) и `/folder_report` добавлен объект `llm_perf`; в лог главы и `TRANSLATION_REPORT.txt` пишется строка `[ИИ-скорость] запросов · генерация ток/с · ввод ток/с · кэш промпта %`.
+  - В `qualitySummary` (`web_studio.html`) добавлено отображение скорости локальной ИИ и процента попаданий Prefix-кэша в QA-инспекторе главы.
+  - Актуализирован `PROJECT_CONTEXT.md` по итогам всех 4 шагов оптимизации.
+- **Проверка:** `cargo clippy --workspace --all-targets -- -D warnings` (0 предупреждений), `cargo test --workspace` (230 passed, 0 failed, 4 ignored; добавлен тест `inference_telemetry_tracks_prefix_cache_and_token_speeds_safely`), `node crates/miko-server/tests/reliability-ui.cjs` (OK).
+
+### 2026-12-18 · v7.4.3 (uncommitted) — Шаг 3 оптимизации: экономная CUDA-арена ONNX, сжатие арены и единый постоянный поток `miko-onnx-worker`
+
+- **Выделенный CUDA-поток и настройка арены (`crates/miko-ort/src/lib.rs`):**
+  - В `create_session_detailed` для CUDA EP включена стратегия `ArenaExtendStrategy::SameAsRequested` (вместо удвоения степенями двойки `kNextPowerOfTwo` на динамических разрешениях манги); для резервного DirectML отключён `with_memory_pattern(false)`.
+  - Добавлены `run_on_onnx_thread` (единый постоянный OS-поток `miko-onnx-worker` с реентрантностью и восстановлением после паник, исключающий накопление per-thread cuDNN-хендлов из пула `tokio::task::spawn_blocking`), `drop_on_onnx_thread` и `cuda_shrink_run_options` (`memory.enable_memory_arena_shrinkage = "gpu:0"`).
+  - `verify_onnx_model` переведена на `run_on_onnx_thread` со сжатием CUDA-арены на завершающем прогоне.
+- **Сжатие арены в очистке и унификация вызовов в сервере (`crates/miko-cleaner/src/{engine,lama,segmenter}.rs`, `crates/miko-server/src/{resources,folder_job,studio,compat,chapter_book,lib,bootstrap}.rs`):**
+  - В `CleanOptions` добавлен `shrink_cuda_arena: bool` (по умолчанию `false`, не влияет на ключ кэша): сжатие включается только на финальной странице фазы/пачки и при одиночных правках в редакторе, избегая накладных расходов `cudaFree` на промежуточных страницах.
+  - В `AppState` добавлены `with_ocr_engine` и `with_cleaner_engine` (сначала `admit_onnx`, затем исполнение строго на `miko-onnx-worker`, освобождение блокировки сразу после очистки до CPU-рендера). Все точки вызова и выгрузки ONNX (`resources.rs`, `folder_job.rs`, `studio.rs`, `compat.rs`, `chapter_book.rs`, `lib.rs`, `bootstrap.rs`) переведены на единый поток.
+- **Проверка:** `cargo clippy --workspace --all-targets -- -D warnings` (0 предупреждений), `cargo test --workspace` (229 passed, 0 failed, 4 ignored; добавлен тест `onnx_worker_thread_is_persistent_reentrant_and_recovers_from_panic`), `node crates/miko-server/tests/reliability-ui.cjs` (OK).
+
+### 2026-12-18 · v7.4.3 (uncommitted) — Шаг 2 оптимизации локальных LLM: фазовый конвейер главы без VRAM «пинг-понга» и умная выгрузка моделей
+
+- **Фазовый конвейер главы (`crates/miko-server/src/folder_job.rs`):**
+  - Выделены `RenderBatchJob`, `RenderBatchAcc`, `render_and_publish_batch`, `should_defer_batch_render`, `remaining_pages_need_llm` и `sync_deferred_manifest_context`.
+  - При работе с локальной LLM (или гибридом с локальной вычиткой / 18+ сплитом) в многопачечной главе после prepass рендер и ONNX-очистка промежуточных пачек откладываются до завершения перевода всех пачек (Фаза 1 OCR → Фаза 2 перевод и вычитка всех пачек подряд с чекпоинтами `checkpoint_drafts` и синхронизацией `rolling_context` → Фаза 3 единый проход очистки и вёрстки). Полностью устраняет цикл выгрузки/повторной загрузки GGUF между пачками.
+  - При досрочной остановке (пауза «После пачки», пауза по памяти или отмена) уже полностью переведённые пачки из очереди Фазы 3 всё равно очищаются и сохраняются в финальные страницы; для чисто облачного режима, быстрой перерисовки без LLM и одиночной пачки сохранён немедленный попачечный рендер.
+  - В `will_use_local_llm` после prepass включён сценарий гибридной локальной вычитки (`review_requested`), чтобы OCR выгружался и локальная LLM прогревалась заранее.
+- **Умное управление памятью (`crates/miko-translator/src/llamacpp.rs`, `crates/miko-server/src/folder_job.rs`):**
+  - В `launch_model` добавлена `should_release_onnx_for_reused_server`: если совместимый `llama-server` уже запущен и здоров и свободно `>= 4 GiB` VRAM (`Pressure::Normal`), простаивающие ONNX-движки больше не выгружаются без причины; при нехватке памяти (`< 4 GiB`), отсутствии датчика или новом запуске/перезапуске `llama-server` ONNX освобождается под блокировкой устройства, как прежде.
+  - В конце главы автоматическая принудительная выгрузка `llama-server` оставлена только при критическом дефиците VRAM (`< 1 GiB`), чтобы при нормальном остатке (`1–2+ GiB`) модель оставалась горячей для редактора и следующей главы (10-минутный idle-watchdog и выгрузка по потребности в `admit_onnx` сохранены).
+- **Проверка:** `cargo clippy --workspace --all-targets -- -D warnings` (0 предупреждений), `cargo test --workspace` (228 passed, 0 failed, 4 ignored; добавлены тесты `reused_server_keeps_onnx_when_vram_is_normal_and_evicts_under_pressure`, `phased_batch_render_defers_only_when_more_local_llm_batches_remain`, `deferred_batch_manifest_sync_feeds_rolling_context_to_next_batch`), `node crates/miko-server/tests/reliability-ui.cjs` (OK).
+
+### 2026-12-18 · v7.4.3 (uncommitted) — Шаг 1 оптимизации локальных LLM: флаги Gemma 4, Prefix Caching, единая VLM-сессия без рестартов и фиксация нижних кнопок
+
+- **Оптимизация флагов `llama-server` и исключение рестарта ради `mmproj` (`crates/miko-translator/src/{llamacpp,client,readings,lib}.rs`, `crates/miko-server/src/{folder_job,studio,llm_hub}.rs`):**
+  - В `build_llama_server_args` добавлены `--ctx-checkpoints 1` (защита от 10–25 ГБ раздувания RAM / ~2 ГБ VRAM на Gemma 4), `-b 2048 -ub 512` (текст) / `-ub 1024` (VLM), `--image-max-tokens 560` для `mmproj` и автоматический откат флагов при старой версии бинарника.
+  - Добавлен промежуточный авто-откат `--no-mmproj-offload` (удержание проектора в ОЗУ при свободной RAM ≥ 4 ГБ) при ошибке или критической нехватке VRAM `< 1024 МиБ` вместо немедленного сброса визуальной вычитки или 60-секундного простоя. В `LlamaCppStatus` добавлено поле `projector_on_cpu`.
+  - Введён `VisionDemand` (`Off` / `Prefer` / `Required`) и `TranslateBatchRequest::prefer_vision_session`: при включённой визуальной вычитке фоновый прогрев (`prewarm_local_target_with_vision`), прогрев из UI (`/llamacpp/warmup`), перевод пачки и одиночный перевод сразу поднимают `llama-server` с `mmproj`, устраняя полную перезагрузку модели при переходе от перевода к вычитке (с защитой `failed_projector` от зацикливания при сбое проектора).
+- **Prefix Caching промптов (`crates/miko-translator/src/{prompts,proofread,client,lib}.rs`):**
+  - В `call_llamacpp_chat` добавлено явное `"cache_prompt": true`.
+  - В `build_translation_prompts_with_config` статическая шапка (`system`: правила, `CHAPTER BRIEF`, заметки серии, контракт вывода) полностью отделена от динамического контекста чанка (`build_dynamic_prompt_context`: совпавший глоссарий, канон 18+, QA-подсказки, `DIALOGUE CONTINUITY HINTS`, `RECENT CONTEXT`, `UPCOMING LINES`), перенесённого в `user`.
+  - В `proofread.rs` убрана мутация середины `system` через `.replace(...)` — правила вычитки дописываются строго в хвост `system`, сохраняя переводческий `system` как точный побайтовый префикс и кэшируя всю системную шапку вычитки между страницами.
+- **UI левой панели (`web_studio.html`):**
+  - Развёрнутая карточка мониторинга ограничена по высоте (`max-height: 46vh; overflow-y: auto`), `.pages-scroll` разрешено сжиматься до `68px`, а блок `.cta-stack` с кнопками «Остановить» / «Перевести папку» закреплён (`position: sticky; bottom: 0`), чтобы кнопки не уходили за край экрана.
+- **Проверка:** `cargo clippy --workspace --all-targets -- -D warnings` (0 предупреждений), `cargo test --workspace` (225 passed, 0 failed, 4 ignored; добавлены тесты `system_prompt_prefix_is_invariant_across_different_chunks_and_contexts` и `proofread_system_prompt_preserves_translation_system_as_exact_prefix`), `node crates/miko-server/tests/reliability-ui.cjs` (OK).
+
+### 2026-12-17 · v7.4.3 (uncommitted) — Авто-подстройка `-fitt` для плотных LLM, защита от `cummed`, чистка `fast_dict` и OCR-шума
+
+- **Автопроверка, канон 18+, вычитка и быстрый словарь (`crates/miko-translator/assets/{canon_en_adult,fast_dict}.json`, `crates/miko-translator/src/{qa_lint,proofread,fast_dict}.rs`):**
+  - В `climax_iku` (`canon_en_adult.json`) добавлена форма `イった`, запрет `(?i)\bcummed\b` и автозамены (`has/have/had/'ve/'d cummed` → `$1 come`, `cummed` → `came`); в `qa_lint.rs` добавлена глобальная санитизация `cummed` → `came`/`come` (с сохранением регистра, включая ALL CAPS) и удаление паразитного ведущего OCR-слэша (`/ぁッ` → `/Ah!` → `Ah!`).
+  - В промпт `proofread.rs` добавлены явные запреты на порчу `came` в `cummed`, ломание естественных переносов между соседними пузырями и путаницу субъектов/местоимений (`仕込んだ`, `my` vs `our`, `keep going` vs `keep giving me`).
+  - Из `fast_dict.json` убраны контекстно-зависимые `いいよ`, `いいわよ`, `いいぞ` (ранее перехватывавшиеся как `Sure, go ahead` посреди сцен) и `ううん`/`うぅん` (`Nope`), чтобы их переводила LLM с учётом сцены.
+- **Память плотных GGUF и стабильность вычитки (`crates/miko-translator/src/llamacpp.rs`):**
+  - Добавлена авто-подстройка `-fitt` (`next_dense_reserve_mib`, шаг 512 МиБ до +2048 МиБ / 6144 МиБ) и кэш `tuned_reserve` для плотных моделей с `-fit on` (например, Gemma 4 31B Q6_K), если после старта осталось `< 1024 МиБ` VRAM — убирает холостые 60-секундные циклы перезапусков с тем же `-fitt`.
+  - Таймер `pressure_backoff` теперь разделён по признаку `projector.is_some()`, поэтому сбой визуальной вычитки с `mmproj` больше не блокирует мгновенный откат на более лёгкий текстовый режим.
+  - Для уже работающего здорового `llama-server` проверка просадки VRAM `< 1024 МиБ` сглажена (3 замера по 500 мс вместо одного на 400 мс).
+- **OCR-фильтры (`crates/miko-ocr/src/{filter,pipeline}.rs`):**
+  - `sanitize_nar_stutter` очищает паразитные краевые `/`, `\`, `|` от наклонных стенок бабблов рядом с японским текстом (`/ぁッ` → `ぁッ`).
+  - Добавлен геометрический фильтр `is_oversized_unanchored_single_char_noise`: отсеивает 1-символьные галлюцинации вроде `〜へ` на огромных (`>= 24 000 px²`) низкоуверенных (`< 0.55`) рамках без полигона баббла.
+- **Проверка:** `cargo clippy --workspace --all-targets -- -D warnings` (0 предупреждений), `cargo test --workspace` (223 passed, 0 failed, 4 ignored), `node crates/miko-server/tests/reliability-ui.cjs` (OK).
+
+### 2026-12-17 · v7.4.3 — Продолжение перевода при нехватке памяти
+
+- Перед локальным запросом `miko-server` освобождает движки OCR и очистки под блокировкой устройства. `miko-translator` передаёт причину и оставшееся время ожидания отдельно от ошибок сервера. После критического остатка VRAM автоматический профиль MoE повторяет загрузку без GPU-кэша экспертов.
+- Задание сохраняет готовые реплики перед ожиданием и до двух раз повторяет только недостающие локально. При исчерпании попыток можно продолжить с сохранённого места. В `web_studio.html` добавлены обратный отсчёт и причина паузы.
+- В изолированной копии прошли 216 тестов Rust, 4 пропущены по умолчанию, Clippy и проверки интерфейса Node. На тестовой главе с имитацией нехватки памяти проверены успешный повтор, остановка и продолжение.
+
 ### 2026-12-17 · v7.4.3 — Проверка главы и загрузка MoE
 
 - `miko-ocr` читает фуригану, повторно проверяет потерянные области и устраняет вложенные дубли. `miko-cleaner` обрабатывает белую обводку. `miko-renderer` сохраняет короткие растянутые слова целиком.
@@ -23,7 +91,17 @@
 - `miko-core` сохраняет в SQLite параметры последнего задания. При следующем запуске можно продолжить по манифесту, повторить с начала или убрать напоминание.
 - В изолированной копии прошли 203 теста Rust, 4 пропущены по умолчанию. Clippy без предупреждений. Проверены Node UI, датчики RTX 5070 Ti и диалог восстановления в Ego Lite.
 
-### 2026-12-17 · v7.4.3 — Фильтрация скрытых отказов облака (`[Translation unavailable]`) с автопереводом локально и оптимизация фонового предперевода
+### 2026-12-17 · v7.4.3 — Маскирование OCR по полигону сдвоенных бабблов, защита вёрстки от «призрачных» блоков и замена рамок при «Обвести»
+
+- **OCR по полигону перекрывающихся/сдвоенных бабблов (`crates/miko-ocr/src/{tight_ink,pipeline,lib}.rs`):**
+  - Добавлены `crop_bubble_for_ocr` и `compute_tight_ink_bbox_masked`: если прямоугольник баббла пересекается с соседним бабблом и у него есть полигон `YOLO26s-seg`, пиксели снаружи полигона заливаются медианным фоном внутри баббла (работает и на белых, и на инвертированных чёрных бабблах), с безопасным откатом к обычному кропу, если внутри полигона не нашлось чернил. Убирает подхватывание перегородки `(` и чужих иероглифов соседа (вроде `(夫大丈夫…` → `(Husband…` на сдвоенных облачках `28.webp #4/#5`).
+- **Исключение скрытых блоков из расчёта полости (`crates/miko-renderer/src/{engine,transform,lib}.rs`):**
+  - Логика подавления блоков (удалённые, пустые, родительские обёртки-матрёшки поверх 2+ бабблов, узкие осколки) вынесена в `compute_suppressed_blocks()` до расчёта масок. `build_cavity_mask()` и `transform::expand()` больше не учитывают подавленные блоки и контейнерные обёртки (`coverage ≥ 72%`), поэтому скрытый дубликат больше не распиливает середину сдвоенных бабблов и не сжимает текст к внешним стенкам.
+- **Замена перекрытых рамок кнопкой «Обвести» (`crates/miko-server/src/folder_job.rs`, `web_studio.html`):**
+  - В `translate_manual_region` выделена `apply_manual_region_block()`: если пользователь обвёл область поверх существующих активных блоков (`coverage ≥ 70%` или `IoU ≥ 0.55`), они мягко помечаются удалёнными (`skip_reason = "replaced_by_manual_region"`), а не остаются конфликтующими дубликатами под новой рамкой; в JSON-ответ добавлено поле `replaced_block_ids` и информативное сообщение в UI.
+- **Проверка:** добавлены 3 регрессионных теста (`test_polygon_masked_ocr_crop_excludes_sibling_bubble_bleed_for_light_and_dark_bubbles`, `test_suppressed_matryoshka_parent_does_not_slice_child_double_bubbles`, `test_apply_manual_region_block_replaces_enclosed_active_blocks_and_preserves_neighbors`). Прошли `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (201/201, 4 opt-in), `node crates/miko-server/tests/reliability-ui.cjs` и релизная сборка `target/release/miko-studio-rs.exe --self-check`.
+
+### 2026-12-17 · v7.4.3 (f2a9699) — Фильтрация скрытых отказов облака (`[Translation unavailable]`) с автопереводом локально и оптимизация фонового предперевода
 
 - **Детекция заглушек отказа и детальный парсер JSON (`crates/miko-translator/src/{prompts,lib}.rs`):**
   - В `is_refusal_response()` добавлены скрытые отказы-заглушки облачных моделей (`[Translation unavailable]`, `translation omitted/removed/filtered/blocked`, `content unavailable/removed/filtered`, `safety filter`, русские аналоги, а также короткие целиком обёрнутые мета-заглушки `[Censored]`/`(Redacted)`/`[Not translated]` без ложных срабатываний на обычные реплики вроде `I am [redacted].` или `I refuse.`). Проверено по всей реальной базе кэша (`41 437` строк): 100% точность (6 из 6 заглушек, 0 ложных срабатываний).

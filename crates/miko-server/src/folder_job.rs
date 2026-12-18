@@ -4,11 +4,10 @@ use crate::AppState;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
-use miko_cleaner::RustCleanerEngine;
 use miko_core::models::normalize_clean_bbox;
 use miko_core::security::reject_unc_path;
 use miko_core::TextBlock;
-use miko_ocr::{OcrOptions, RustOcrEngine};
+use miko_ocr::OcrOptions;
 use miko_renderer::RenderOptions;
 use miko_translator::{
     builtin_canon_en, builtin_fandom_db, extract_series_hint_from_path, is_explicit_nsfw_line,
@@ -172,6 +171,7 @@ struct ReviewState {
     corrected: usize,
     errors: usize,
     visual: std::collections::HashSet<usize>,
+    saved_pending: std::collections::HashSet<usize>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -271,6 +271,16 @@ async fn review_batch(
                                 progress.visual.insert(page.global_idx);
                                 return Ok(count);
                             }
+                            Err(miko_translator::TranslatorError::Memory(limit)) => {
+                                // Free the vision projector before requesting text alone.
+                                visual = false;
+                                state.translator.llamacpp().try_unload_idle();
+                                push_folder_state(state, |j| {
+                                    j.logs.push(format!(
+                                        "[Вычитка] {limit}. Продолжаю по тексту без изображения."
+                                    ))
+                                });
+                            }
                             Err(
                                 miko_translator::TranslatorError::VisionUnavailable
                                 | miko_translator::TranslatorError::ApiStatus { .. },
@@ -297,6 +307,12 @@ async fn review_batch(
                             reviewed += 1;
                             changed += count;
                             progress.pending.retain(|i| *i < first || *i >= end);
+                        }
+                        Some(Err(miko_translator::TranslatorError::Memory(limit))) => {
+                            failed+=1;
+                            push_folder_state(state,|j|j.logs.push(format!(
+                                "[Вычитка] {limit}. Сохранены переводы без оставшейся вычитки пачки ({} реплик).",progress.pending.len())));
+                            break 'pages;
                         }
                         Some(Err(_)) => { failed += 1; }
                         None => break 'pages,
@@ -420,6 +436,496 @@ struct RenderedPage {
     encode_us: u128,
 }
 
+struct RenderBatchJob {
+    b_num: usize,
+    prepared_pages: Vec<PrePage>,
+    active_model: String,
+    detected_lang: String,
+    batch_llm_ms: u128,
+    nsfw_local_used: bool,
+    cloud_only: bool,
+    cur_cfg: miko_core::AppConfig,
+    template: TranslateBatchRequest,
+    had_new_translations: bool,
+    visual_pages: std::collections::HashSet<usize>,
+}
+
+struct RenderBatchAcc<'a> {
+    manifest: &'a mut Value,
+    timings: &'a mut BatchTimings,
+    processed: &'a mut usize,
+    skipped: usize,
+    failed_files: &'a mut Vec<String>,
+    incomplete_files: &'a mut Vec<String>,
+    missing_blocks: &'a mut usize,
+    stopped_early: &'a mut bool,
+}
+
+/// Определяет, нужно ли отложить очистку (ONNX) и вёрстку текущей пачки до конца фазы перевода,
+/// чтобы локальная LLM не выгружалась и не перезагружалась между пачками одной главы.
+pub(crate) fn should_defer_batch_render(
+    use_two_phase: bool,
+    has_more_batches: bool,
+    remaining_need_llm: bool,
+    local_llm_involved: bool,
+    mock_mode: bool,
+    stop_or_pause: bool,
+) -> bool {
+    use_two_phase
+        && has_more_batches
+        && remaining_need_llm
+        && local_llm_involved
+        && !mock_mode
+        && !stop_or_pause
+}
+
+fn remaining_pages_need_llm(
+    pages: &[PrePage],
+    manifest: &Value,
+    target_lang: &str,
+    force_retranslate: bool,
+    review_enabled: bool,
+) -> bool {
+    if force_retranslate {
+        return pages.iter().any(|p| {
+            p.blocks
+                .iter()
+                .any(|b| !b.is_deleted && !b.original_text.trim().is_empty())
+        });
+    }
+    pages.iter().any(|p| {
+        if p.blocks.iter().any(|b| needs_translation(b, target_lang)) {
+            return true;
+        }
+        review_enabled
+            && p.from_saved_manifest
+            && manifest["pages"][&p.fname]["pending_review_ids"]
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty())
+    })
+}
+
+/// Обновляет в in-memory манифесте блоки и `source_stamp` отложенной пачки,
+/// чтобы следующая пачка в фазовом режиме получила актуальный `rolling_context` (16 реплик).
+fn sync_deferred_manifest_context(manifest: &mut Value, pages: &[PrePage]) {
+    for p in pages {
+        manifest["pages"][&p.fname]["blocks"] = json!(p.blocks);
+        manifest["pages"][&p.fname]["source_stamp"] = p.source_stamp.clone();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_and_publish_batch(
+    state: &Arc<AppState>,
+    opts: &BatchFolderOptions,
+    overrides: Option<&TranslateFolderPayload>,
+    run_id: &str,
+    total: usize,
+    batches_total: usize,
+    t_batch: Instant,
+    step_started_ms: &Arc<AtomicU64>,
+    job: RenderBatchJob,
+    shrink_last_page: bool,
+    acc: &mut RenderBatchAcc<'_>,
+) -> bool {
+    let b_num = job.b_num;
+    let active_model = job.active_model;
+    let detected_lang = job.detected_lang;
+    let nsfw_local_used = job.nsfw_local_used;
+    let cloud_only = job.cloud_only;
+    let cur_cfg = job.cur_cfg;
+    let template = job.template;
+    let had_new_translations = job.had_new_translations;
+    let visual_pages = job.visual_pages;
+
+    let pages_in_batch = job.prepared_pages.len().max(1) as u128;
+    let avg_llm_ms_per_page = job.batch_llm_ms / pages_in_batch;
+
+    let mut pages = job.prepared_pages.into_iter().peekable();
+    while pages.peek().is_some() {
+        let mut staged = Vec::new();
+        let mut rendered = Vec::new();
+        let group_start = Instant::now();
+        for _ in 0..8 {
+            let Some(mut p) = pages.next() else {
+                break;
+            };
+            let is_final_page = shrink_last_page && pages.peek().is_none();
+            if state.folder_stop_flag.load(AtomicOrd::SeqCst)
+                && p.blocks
+                    .iter()
+                    .any(|b| needs_translation(b, &opts.target_lang))
+            {
+                *acc.stopped_early = true;
+                break;
+            }
+            let idx = p.global_idx;
+            let fname = p.fname.clone();
+            let mut blocks = std::mem::take(&mut p.blocks);
+            let tr_cnt = blocks.len();
+
+            step_started_ms.store(t_batch.elapsed().as_millis() as u64, AtomicOrd::SeqCst);
+            let el_cl = t_batch.elapsed().as_secs();
+            push_folder_state(state, |j| {
+                j.elapsed_sec = el_cl;
+                j.current_file = fname.clone();
+                j.phase = "render".to_string();
+                j.active_model = active_model.clone();
+                j.message = format!(
+                    "Пачка {b_num}/{batches_total} · 🎨 Вёрстка ({}/{total}): {fname}",
+                    idx + 1
+                );
+                push_live_event_obj(
+                    &mut j.live,
+                    run_id,
+                    "render",
+                    &format!("🎨 Вёрстка стр. {}/{total}: {fname}", idx + 1),
+                    &active_model,
+                    0,
+                    tr_cnt,
+                    tr_cnt,
+                    cloud_only,
+                    None,
+                );
+                if let Some(obj) = j.live.as_object_mut() {
+                    obj.insert("batch_index".into(), json!(b_num));
+                    obj.insert("batches_total".into(), json!(batches_total));
+                    if nsfw_local_used {
+                        obj.insert("nsfw_mode".into(), json!(true));
+                    }
+                }
+            });
+
+            let render_cfg = {
+                let mut cfg = state
+                    .config
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(run) = overrides {
+                    run.apply(&mut cfg);
+                }
+                cfg.translation_snapshot()
+            };
+            let mut clean_options =
+                crate::translation::clean_options(&render_cfg.pipeline_mode, true);
+            clean_options.shrink_cuda_arena = is_final_page;
+            let st_cr = state.clone();
+            let src_p_clone = p.img_path.clone();
+            let dest_p_clone = p.dest_path.clone();
+            let up = opts.uppercase;
+            let min_fs = opts.min_font_size;
+            let max_fs = opts.max_font_size;
+            let scale_pct = render_cfg.font_scale_pct;
+            let overflow_mode = render_cfg.overflow_mode.clone();
+            let def_font_path = render_cfg.resolve_default_font_path(&state.base_dir);
+            let mtime = file_stamp_ns(&p.img_path);
+
+            let clean_render_task =
+                tokio::task::spawn_blocking(move || -> Result<RenderedPage, String> {
+                    let t_p = Instant::now();
+                    if blocks.is_empty() {
+                        let bytes = std::fs::read(&src_p_clone).map_err(|e| e.to_string())?;
+                        image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+                        return Ok(RenderedPage {
+                            blocks,
+                            bytes,
+                            page_ms: t_p.elapsed().as_millis(),
+                            clean_us: 0,
+                            cache_hit: false,
+                            render_us: 0,
+                            encode_us: 0,
+                        });
+                    }
+                    let rgb = image::open(&src_p_clone)
+                        .map_err(|e| format!("Ошибка чтения {src_p_clone:?}: {e}"))?
+                        .into_rgb8();
+                    let src_str = src_p_clone.to_string_lossy().to_string();
+                    let blocks_for_clean = blocks.clone();
+                    let clean_start = Instant::now();
+                    let clean_res = st_cr.with_cleaner_engine("Глава · очистка", move |eng| {
+                        eng.clean_image(
+                            &rgb,
+                            &blocks_for_clean,
+                            &clean_options,
+                            Some(&src_str),
+                            mtime,
+                        )
+                        .map_err(|e| e.to_string())
+                    })?;
+                    let clean_us = clean_start.elapsed().as_micros();
+                    let render_start = Instant::now();
+                    let render_res = st_cr
+                        .renderer
+                        .render_page(
+                            &clean_res.cleaned,
+                            &mut blocks,
+                            &RenderOptions {
+                                min_font_size: min_fs,
+                                max_font_size: max_fs,
+                                font_scale_pct: scale_pct,
+                                uppercase: up,
+                                overflow_mode,
+                                default_font_path: def_font_path,
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+
+                    let render_us = render_start.elapsed().as_micros();
+                    let encode_start = Instant::now();
+                    let bytes = store::encode(&dest_p_clone, &render_res.rendered)?;
+                    Ok(RenderedPage {
+                        blocks,
+                        bytes,
+                        page_ms: t_p.elapsed().as_millis(),
+                        clean_us,
+                        cache_hit: clean_res.timings.cache_hit,
+                        render_us,
+                        encode_us: encode_start.elapsed().as_micros(),
+                    })
+                })
+                .await;
+
+            let (blocks_after, page_ms, bytes) = match clean_render_task {
+                Ok(Ok(output)) => {
+                    acc.timings.clean_us += output.clean_us;
+                    acc.timings.clean_cache_hits += usize::from(output.cache_hit);
+                    acc.timings.render_us += output.render_us;
+                    acc.timings.encode_us += output.encode_us;
+                    (output.blocks, output.page_ms, output.bytes)
+                }
+                Ok(Err(err)) => {
+                    acc.failed_files.push(fname.clone());
+                    let err_msg =
+                        format!("[ОШИБКА РЕНДЕРА] {fname}: {err} — страница пропущена");
+                    tracing::error!("{}", err_msg);
+                    let el_err = t_batch.elapsed().as_secs();
+                    push_folder_state(state, |j| {
+                        j.elapsed_sec = el_err;
+                        j.current_file = fname.clone();
+                        j.phase = "page_error".to_string();
+                        j.message = err_msg.clone();
+                        j.logs.push(err_msg.clone());
+                        push_live_event_obj(
+                            &mut j.live,
+                            run_id,
+                            "render",
+                            &err_msg,
+                            &active_model,
+                            0,
+                            tr_cnt,
+                            0,
+                            cloud_only,
+                            Some(&err_msg),
+                        );
+                    });
+                    continue;
+                }
+                Err(join_err) => {
+                    acc.failed_files.push(fname.clone());
+                    let err_msg = format!(
+                        "[ПАНИКА КЛИНЕРА/РЕНДЕРА] {fname}: {join_err} — страница пропущена"
+                    );
+                    tracing::error!("{}", err_msg);
+                    let el_err = t_batch.elapsed().as_secs();
+                    push_folder_state(state, |j| {
+                        j.elapsed_sec = el_err;
+                        j.current_file = fname.clone();
+                        j.phase = "page_error".to_string();
+                        j.message = err_msg.clone();
+                        j.logs.push(err_msg.clone());
+                        push_live_event_obj(
+                            &mut j.live,
+                            run_id,
+                            "render",
+                            &err_msg,
+                            &active_model,
+                            0,
+                            tr_cnt,
+                            0,
+                            cloud_only,
+                            Some(&err_msg),
+                        );
+                    });
+                    continue;
+                }
+            };
+
+            let mut page = store::page_data(&blocks_after);
+            let old = &acc.manifest["pages"][&fname];
+            if !had_new_translations && !visual_pages.contains(&idx) && old["applied"].is_object() {
+                page["applied"] = old["applied"].clone();
+            } else {
+                page["applied"] = crate::translation::details(
+                    &template,
+                    &cur_cfg,
+                    &active_model,
+                    visual_pages.contains(&idx),
+                );
+            }
+            page["model"] = json!(active_model);
+            page["ocr"] = if p.from_saved_manifest {
+                old["ocr"].clone()
+            } else {
+                json!(opts.ocr)
+            };
+            page["target_lang"] = json!(opts.target_lang);
+            page["detected_lang"] = json!(detected_lang);
+            page["uppercase"] = json!(opts.uppercase);
+            page["min_font_size"] = json!(opts.min_font_size);
+            page["max_font_size"] = json!(opts.max_font_size);
+            page["font_scale_pct"] = json!(scale_pct);
+            page["default_font"] = json!(render_cfg.default_font);
+            page["overflow_mode"] = json!(render_cfg.overflow_mode);
+            let start = Instant::now();
+            match store::stage_page(
+                &p.img_path,
+                &p.dest_path,
+                p.revision,
+                &p.source_stamp,
+                page,
+                &bytes,
+            ) {
+                Ok(item) => {
+                    p.blocks = blocks_after;
+                    staged.push(item);
+                    rendered.push((p, page_ms));
+                }
+                Err(err) => {
+                    acc.failed_files.push(fname.clone());
+                    push_folder_state(state, |j| {
+                        j.logs.push(format!("[Ошибка записи] {fname}: {err}"))
+                    });
+                }
+            }
+            acc.timings.stage_us += start.elapsed().as_micros();
+            if group_start.elapsed() >= std::time::Duration::from_secs(2) {
+                break;
+            }
+        }
+        if !staged.is_empty() {
+            push_folder_state(state, |j| {
+                j.phase = "saving".into();
+                j.live["stage"] = json!("saving");
+                j.live["activity"] = json!("saving");
+                j.live["stage_label"] = json!("Сохраняем страницы");
+                j.message = format!("Сохранение страниц · {}", staged.len());
+            });
+        }
+        let publish_start = Instant::now();
+        let results = store::publish_group(&opts.output_dir, staged)
+            .unwrap_or_else(|e| vec![Err(e); rendered.len()]);
+        acc.timings.publish_us += publish_start.elapsed().as_micros();
+        for ((p, page_ms), result) in rendered.into_iter().zip(results) {
+            let fname = p.fname;
+            let idx = p.global_idx;
+            let blocks_after = p.blocks;
+            let version = match result {
+                Ok(v) => v,
+                Err(err) => {
+                    acc.failed_files.push(fname.clone());
+                    push_folder_state(state, |j| {
+                        j.logs.push(format!("[Ошибка записи] {fname}: {err}"))
+                    });
+                    continue;
+                }
+            };
+            acc.manifest["pages"][&fname]["blocks"] = json!(blocks_after);
+            acc.manifest["pages"][&fname]["source_stamp"] = p.source_stamp.clone();
+            store::mirror(
+                state,
+                &p.img_path,
+                &opts.target_lang,
+                &p.source_stamp,
+                &blocks_after,
+            );
+            *acc.processed += 1;
+            step_started_ms.store(t_batch.elapsed().as_millis() as u64, AtomicOrd::SeqCst);
+            let el_done = t_batch.elapsed().as_secs();
+            let total_step_s = p.t_page.elapsed().as_secs_f32();
+            let untranslated_cnt = blocks_after
+                .iter()
+                .filter(|b| needs_translation(b, &opts.target_lang))
+                .count();
+            if untranslated_cnt > 0 {
+                acc.incomplete_files.push(fname.clone());
+                *acc.missing_blocks += untranslated_cnt;
+            }
+            let mut ev_msg = if avg_llm_ms_per_page > 0 {
+                format!(
+                    "[OK] #{}/{total} {fname}: {} бл. · ИИ ~{:.1}с · вёрстка {page_ms}мс",
+                    idx + 1,
+                    blocks_after.len(),
+                    avg_llm_ms_per_page as f32 / 1000.0,
+                )
+            } else if p.from_saved_manifest {
+                format!(
+                    "[OK] #{}/{total} {fname}: {} бл. · быстрая перерисовка {page_ms}мс",
+                    idx + 1,
+                    blocks_after.len(),
+                )
+            } else {
+                format!(
+                    "[OK] #{}/{total} {fname}: {} бл. · вёрстка {page_ms}мс (всего {:.1}с)",
+                    idx + 1,
+                    blocks_after.len(),
+                    total_step_s
+                )
+            };
+            if untranslated_cnt > 0 {
+                ev_msg = ev_msg.replacen("[OK]", "[Пропуски]", 1);
+                ev_msg.push_str(&format!(
+                    " · ⚠️ недопереведено {untranslated_cnt} бл. (оригинал сохранён)"
+                ));
+            }
+            let pause_after = state.folder_pause_after_page.load(AtomicOrd::SeqCst);
+            let done_now = *acc.processed + acc.skipped - acc.incomplete_files.len();
+            push_folder_state(state, |j| {
+                j.done = done_now;
+                j.elapsed_sec = el_done;
+                j.current_file = fname.clone();
+                j.phase = "saved".to_string();
+                j.published.push(miko_core::models::PublishedPage {
+                    filename: fname.clone(),
+                    revision: store::revision(&version),
+                    missing_blocks: untranslated_cnt,
+                });
+                if j.published.len() > 32 {
+                    j.published.remove(0);
+                }
+                j.message = ev_msg.clone();
+                j.logs.push(ev_msg.clone());
+                push_live_event_obj(
+                    &mut j.live,
+                    run_id,
+                    "saved",
+                    &ev_msg,
+                    &active_model,
+                    0,
+                    blocks_after.len(),
+                    blocks_after.len(),
+                    cloud_only,
+                    Some(&ev_msg),
+                );
+                if let Some(obj) = j.live.as_object_mut() {
+                    obj.insert("batch_index".into(), json!(b_num));
+                    obj.insert("batches_total".into(), json!(batches_total));
+                    if pause_after {
+                        obj.insert("pause_after_batch".into(), json!(true));
+                    }
+                    if nsfw_local_used {
+                        obj.insert("nsfw_mode".into(), json!(true));
+                    }
+                }
+            });
+        }
+        if *acc.stopped_early {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BatchFolderReport {
     pub timings: BatchTimings,
@@ -432,6 +938,183 @@ pub struct BatchFolderReport {
     pub missing_blocks: usize,
     pub total_ms: u128,
     pub output_dir: String,
+}
+
+/// Persist accepted turns, including prefetch hits, before a wait or render.
+/// The caller stops on any intermediate conflict: slice offsets still belong
+/// to the original batch, so filtering individual pages here would be unsafe.
+#[allow(clippy::too_many_arguments)]
+fn checkpoint_drafts(
+    state: &AppState,
+    opts: &BatchFolderOptions,
+    manifest: &Value,
+    cur_cfg: &miko_core::AppConfig,
+    template: &TranslateBatchRequest,
+    active_model: &str,
+    detected_lang: &str,
+    prepared_pages: &mut [PrePage],
+    page_slices: &[(usize, usize)],
+    combined_blocks: &[TextBlock],
+    progress: &mut ReviewState,
+    timings: &mut BatchTimings,
+    intermediate: bool,
+) -> Result<Vec<String>, String> {
+    // Save translated blocks before starting any potentially expensive render.
+    let mut drafts = Vec::new();
+    for (p, &(start, len)) in prepared_pages.iter_mut().zip(page_slices) {
+        let next = &combined_blocks[start..start + len];
+        let pending: Vec<i64> = progress
+            .pending
+            .range(start..start + len)
+            .map(|&i| combined_blocks[i].id)
+            .collect();
+        if (!intermediate
+            && (manifest["pages"][&p.fname]["pending_review_ids"].is_array()
+                || progress.saved_pending.contains(&p.global_idx)))
+            || next.iter().zip(&p.blocks).any(|(a, b)| {
+                a.translated_text != b.translated_text
+                    || a.romaji_text != b.romaji_text
+                    || a.translation_local != b.translation_local
+            })
+        {
+            if intermediate && !pending.is_empty() {
+                progress.saved_pending.insert(p.global_idx);
+            }
+            let mut page = store::page_data(next);
+            page["pending_review_ids"] = json!(pending);
+            page["applied"] = crate::translation::details(
+                template,
+                cur_cfg,
+                active_model,
+                progress.visual.contains(&p.global_idx),
+            );
+            page["source_stamp"] = p.source_stamp.clone();
+            page["model"] = json!(active_model);
+            page["ocr"] = if p.from_saved_manifest {
+                manifest["pages"][&p.fname]["ocr"].clone()
+            } else {
+                json!(opts.ocr)
+            };
+            page["target_lang"] = json!(opts.target_lang);
+            page["uppercase"] = json!(opts.uppercase);
+            page["min_font_size"] = json!(opts.min_font_size);
+            page["max_font_size"] = json!(opts.max_font_size);
+            page["font_scale_pct"] = json!(cur_cfg.font_scale_pct);
+            page["default_font"] = json!(cur_cfg.default_font);
+            page["overflow_mode"] = json!(cur_cfg.overflow_mode);
+            page["detected_lang"] = json!(detected_lang);
+            drafts.push((p.fname.clone(), p.revision, page));
+            p.revision += 1;
+        }
+        p.blocks = next.to_vec();
+    }
+    if !drafts.is_empty() {
+        let start = Instant::now();
+        let conflicts = store::checkpoint(&opts.output_dir, drafts)?;
+        timings.checkpoint_us += start.elapsed().as_micros();
+        for name in &conflicts {
+            push_folder_state(state, |j| {
+                j.logs
+                    .push(format!("Конфликт версий {name}. Сохранена ручная правка."))
+            });
+        }
+        return Ok(conflicts);
+    }
+    Ok(Vec::new())
+}
+
+const MAX_MEMORY_RETRIES: usize = 2;
+
+/// Retry only the failed local turns. Keep chapter cache scope aligned even
+/// when different pages reuse a block ID or repeat the same source phrase.
+fn local_retry_request(
+    template: &TranslateBatchRequest,
+    model: &str,
+    blocks: &[TextBlock],
+    original_indices: &[usize],
+    scopes: &[String],
+) -> (Vec<usize>, TranslateBatchRequest) {
+    debug_assert!(model.starts_with("llamacpp::"));
+    let mut req = template.clone();
+    req.model = model.to_owned();
+    req.cloud_api_key.clear();
+    req.cloud_url.clear();
+    req.blocks.clear();
+    req.turn_scopes.clear();
+    req.force_local_indices.clear();
+    let mut indices = Vec::new();
+    for (pos, &i) in original_indices.iter().enumerate() {
+        let block = &blocks[i];
+        if needs_translation(block, &req.target_lang) {
+            indices.push(i);
+            req.blocks.push(block.clone());
+            req.turn_scopes.push(scopes[pos].clone());
+        }
+    }
+    (indices, req)
+}
+
+async fn wait_for_memory(
+    state: &AppState,
+    limit: miko_translator::llamacpp::MemoryLimit,
+    attempt: usize,
+    remaining: usize,
+    range: &str,
+    ctrl: &TranslateRunControl,
+) -> bool {
+    let seconds = limit.wait_secs();
+    let abort = state.folder_abort_step.notified();
+    tokio::pin!(abort);
+    abort.as_mut().enable();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    let mut first = true;
+    loop {
+        if ctrl.is_cancelled() {
+            return false;
+        }
+        let left = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .as_millis()
+            .div_ceil(1000);
+        let paused = state.folder_pause_flag.load(AtomicOrd::SeqCst);
+        let message = if paused {
+            "Пауза перед повтором перевода".to_string()
+        } else if left > 0 {
+            format!("{limit}. Повтор {attempt}/{MAX_MEMORY_RETRIES} через {left} с · {range} · осталось {remaining} реплик")
+        } else {
+            format!("Повтор {attempt}/{MAX_MEMORY_RETRIES} · {range} · осталось {remaining} реплик")
+        };
+        push_folder_state(state, |j| {
+            if j.status != "running" {
+                return;
+            }
+            j.phase = if paused {
+                "paused"
+            } else if left > 0 {
+                "memory_wait"
+            } else {
+                "llm"
+            }
+            .into();
+            j.message = message.clone();
+            j.live["stage"] = json!(j.phase);
+            j.live["activity"] = json!(j.phase);
+            j.live["stage_label"] = json!(message);
+            j.live["memory_wait_secs"] = json!(left);
+            if first {
+                j.logs.push(format!("[Память] {limit}. Готовые реплики сохранены. Повтор {attempt}/{MAX_MEMORY_RETRIES} через {seconds} с · {range}"));
+            }
+        });
+        first = false;
+        if !paused && left == 0 {
+            return !ctrl.is_cancelled();
+        }
+        tokio::select! {
+            _=ctrl.wait_cancelled()=>return false,
+            _=&mut abort=>return false,
+            _=tokio::time::sleep(std::time::Duration::from_secs(1))=>{}
+        }
+    }
 }
 
 /// Полный пакетный проход по главе: `OCR -> Translator -> Cleaner -> Renderer -> .translation_state.json + SQLite`.
@@ -477,6 +1160,7 @@ async fn process_batches(
 ) -> Result<BatchFolderReport, String> {
     let t_batch = Instant::now();
     state.begin_memory_report();
+    let llm_stats_start = state.translator.llamacpp().inference_stats();
     let (mut checked, mut corrected, mut review_errors) = (0, 0, 0);
     let mut hybrid_reviewer: Option<(String, Option<String>)> = None;
     std::fs::create_dir_all(&opts.output_dir).map_err(|e| e.to_string())?;
@@ -627,6 +1311,8 @@ async fn process_batches(
     let mut incomplete_files = Vec::new();
     let mut missing_blocks = 0usize;
     let mut stopped_early = false;
+    let mut memory_pause: Option<String> = None;
+    let mut memory_retries = 0usize;
     // Preserve provenance per occurrence, even when the same text repeats.
     let mut chapter_brief_str =
         serde_json::from_value::<ChapterAnalysis>(manifest["chapter_analysis"].clone())
@@ -868,20 +1554,11 @@ async fn process_batches(
                         normalize_clean_bbox(&mut blk);
                         return Ok(vec![blk]);
                     }
-                    let _device =
-                        st_ocr.admit_onnx("Глава · OCR", crate::resources::Engine::Ocr)?;
-                    let mut g = st_ocr.ocr_engine.lock().unwrap_or_else(|e| e.into_inner());
-                    if g.is_none() {
-                        let eng = RustOcrEngine::load(&st_ocr.base_dir, true)
-                            .map_err(|e| e.to_string())?;
-                        *g = Some(eng);
-                    }
-                    let res = g
-                        .as_mut()
-                        .expect("ocr init")
-                        .process_rgb_image(&rgb, &ocr_opts_clone)
-                        .map_err(|e| e.to_string())?;
-                    Ok(res.blocks)
+                    st_ocr.with_ocr_engine("Глава · OCR", move |eng| {
+                        eng.process_rgb_image(&rgb, &ocr_opts_clone)
+                            .map(|res| res.blocks)
+                            .map_err(|e| e.to_string())
+                    })
                 })
                 .await;
 
@@ -924,6 +1601,7 @@ async fn process_batches(
     // Фаза 1: OCR всех страниц главы -> `manifest["ocr_prepass"]` (без удержания RgbImage в ОЗУ!)
     // Фаза 2: `ChapterAnalysis` -> `NameLock` + плотность 18+ + повторы
     let mut prepass_pages_all: Vec<PrePage> = Vec::new();
+    let mut chapter_uses_local_llm = false;
     if use_two_phase {
         let mut dirty_prepass = 0usize;
         'prepass_loop: for (idx, img_path) in opts.images.iter().enumerate() {
@@ -1182,36 +1860,39 @@ async fn process_batches(
             let will_use_local_llm = is_local_selected
                 || (!cloud_only_now
                     && ((use_phrase_split && analysis.nsfw_explicit_lines > 0)
-                        || preflight_force_local));
+                        || preflight_force_local
+                        || review_requested(&cur_cfg, &opts.target_lang)));
+            chapter_uses_local_llm = will_use_local_llm;
             if will_use_local_llm && opts.mock_text.is_none() {
                 let _device = state
                     .translator
                     .llamacpp()
                     .acquire_device("Глава · освобождение ONNX")
                     .await;
-                if let Ok(mut g) = state.ocr_engine.lock() {
-                    if g.take().is_some() {
+                let dropped_ocr = state.ocr_engine.lock().ok().and_then(|mut g| g.take());
+                if dropped_ocr.is_some() {
+                    tracing::info!(
+                        "Освободили VRAM от OCR-движка после prepass перед локальной LLM"
+                    );
+                }
+                let dropped_cleaner = if is_local_selected {
+                    let c = state.cleaner_engine.lock().ok().and_then(|mut g| g.take());
+                    if c.is_some() {
                         tracing::info!(
-                            "Освободили VRAM от OCR-движка после prepass перед локальной LLM"
+                            "Освободили VRAM от cleaner-движка перед запуском локальной LLM"
                         );
                     }
-                }
-                if is_local_selected {
-                    if let Ok(mut g) = state.cleaner_engine.lock() {
-                        if g.take().is_some() {
-                            tracing::info!(
-                                "Освободили VRAM от cleaner-движка перед запуском локальной LLM"
-                            );
-                        }
-                    }
+                    c
+                } else {
+                    None
+                };
+                if dropped_ocr.is_some() || dropped_cleaner.is_some() {
+                    miko_ort::drop_on_onnx_thread((dropped_ocr, dropped_cleaner));
                 }
             }
 
             if opts.mock_text.is_none()
-                && (is_local_selected
-                    || (!cloud_only_now
-                        && ((use_phrase_split && analysis.nsfw_explicit_lines > 0)
-                            || preflight_force_local)))
+                && will_use_local_llm
                 && state.translator.llamacpp().is_installed()
                 && !state.folder_stop_flag.load(AtomicOrd::SeqCst)
             {
@@ -1221,13 +1902,21 @@ async fn process_batches(
                 let fb_m_warm = cur_cfg.local_fallback_model_multilang.clone();
                 let n_ctx_warm = cur_cfg.local_num_ctx;
                 let n_moe_warm = cur_cfg.llamacpp_n_cpu_moe;
+                let want_vision_warm =
+                    cur_cfg.use_image_context && review_requested(&cur_cfg, &opts.target_lang);
                 tokio::spawn(async move {
                     if st_warm.folder_stop_flag.load(AtomicOrd::SeqCst) {
                         return;
                     }
                     if let Some(warmed_m) = st_warm
                         .translator
-                        .prewarm_local_target(&req_m_warm, &fb_m_warm, n_ctx_warm, n_moe_warm)
+                        .prewarm_local_target_with_vision(
+                            &req_m_warm,
+                            &fb_m_warm,
+                            n_ctx_warm,
+                            n_moe_warm,
+                            want_vision_warm,
+                        )
                         .await
                     {
                         let short_w = miko_translator::strip_model_prefix(&warmed_m).1;
@@ -1267,6 +1956,8 @@ async fn process_batches(
         }
         out
     };
+
+    let mut deferred_render_batches: Vec<RenderBatchJob> = Vec::new();
 
     'batch_loop: for batch_idx in 0..num_batches_iter {
         let mut prefetched = HashMap::new();
@@ -1597,6 +2288,11 @@ async fn process_batches(
         template.lookahead_lines = batch_lookahead;
         template.force_local_nsfw_bypass = preflight_force_local;
         template.use_cache = !opts.force_retranslate;
+        template.prefer_vision_session = review_enabled
+            && cur_cfg.use_image_context
+            && reviewer
+                .as_deref()
+                .is_some_and(|m| m.starts_with("llamacpp::"));
         crate::translation::set_history(&mut template, &rolling_context);
         if !combined_blocks.is_empty()
             && (!to_translate_indices.is_empty()
@@ -1961,15 +2657,15 @@ async fn process_batches(
                 }
                 let request = TranslateBatchRequest {
                     blocks: req_blocks,
-                    turn_scopes: scopes,
+                    turn_scopes: scopes.clone(),
                     force_local_indices,
                     ..template.clone()
                 };
                 let tr_fut = state.translator.translate_blocks_with_control(
                     request,
                     Some(&state.db),
-                    Some(progress_cb),
-                    Some(batch_ctrl),
+                    Some(progress_cb.clone()),
+                    Some(batch_ctrl.clone()),
                 );
                 let tr_outcome = tokio::select! {
                     res = tr_fut => Some(res),
@@ -1985,6 +2681,26 @@ async fn process_batches(
                         pending_prefetch = Some(pf);
                     }
                 }
+                if !matches!(tr_outcome, Some(Ok(_))) && prefetch_hits > 0 {
+                    if review_enabled {
+                        progress.pending.extend(prefetched_indices.iter().copied());
+                    }
+                    checkpoint_drafts(
+                        &state,
+                        &opts,
+                        &manifest,
+                        &cur_cfg,
+                        &template,
+                        &active_model,
+                        &detected_lang,
+                        &mut prepared_pages,
+                        &page_slices,
+                        &combined_blocks,
+                        &mut progress,
+                        &mut timings,
+                        true,
+                    )?;
+                }
                 match tr_outcome {
                     Some(Ok(tr_res)) => {
                         push_folder_state(&state, |j| {
@@ -1994,18 +2710,128 @@ async fn process_batches(
                         batch_llm_ms = tr_res.elapsed_ms;
                         timings.translation_ms += tr_res.elapsed_ms;
                         nsfw_local_used = tr_res.censored_fallback;
-                        let was_cancelled = tr_res.cancelled;
-                        let tr_done_cnt = tr_res
-                            .blocks
-                            .iter()
-                            .filter(|b| !b.translated_text.trim().is_empty())
-                            .count();
+                        let mut was_cancelled = tr_res.cancelled;
+
                         for (&orig_i, tr_blk) in to_translate_indices.iter().zip(tr_res.blocks) {
                             combined_blocks[orig_i] = tr_blk;
                         }
                         active_model = tr_res.active_model;
                         detected_lang = tr_res.detected_lang;
+                        let mut retry = tr_res.memory_retry;
+                        let mut attempts = 0;
+                        let mut missed = tr_res.untranslated_count;
+                        let mut calls = tr_res.api_calls;
+                        while let Some((model, limit)) = retry.take() {
+                            let (pending, req) = local_retry_request(
+                                &template,
+                                &model,
+                                &combined_blocks,
+                                &to_translate_indices,
+                                &scopes,
+                            );
+                            if pending.is_empty() {
+                                break;
+                            }
+                            if review_enabled {
+                                progress.pending.extend(
+                                    to_translate_indices
+                                        .iter()
+                                        .chain(&prefetched_indices)
+                                        .copied()
+                                        .filter(|&i| {
+                                            review_candidate(
+                                                &combined_blocks[i],
+                                                cur_cfg.ultra_proofread_mode == "full",
+                                            )
+                                        }),
+                                );
+                            }
+                            let conflicts = checkpoint_drafts(
+                                &state,
+                                &opts,
+                                &manifest,
+                                &cur_cfg,
+                                &template,
+                                &active_model,
+                                &detected_lang,
+                                &mut prepared_pages,
+                                &page_slices,
+                                &combined_blocks,
+                                &mut progress,
+                                &mut timings,
+                                true,
+                            )?;
+                            if !conflicts.is_empty() {
+                                failed_files.extend(conflicts);
+                                stopped_early = true;
+                                break 'batch_loop;
+                            }
+                            if attempts >= MAX_MEMORY_RETRIES
+                                || was_cancelled
+                                || batch_ctrl.is_cancelled()
+                            {
+                                memory_pause = Some(format!(
+                                    "{limit} · {range_lbl} · осталось {} реплик",
+                                    pending.len()
+                                ));
+                                missing_blocks += pending.len();
+                                stopped_early = true;
+                                break 'batch_loop;
+                            }
+                            attempts += 1;
+                            if !wait_for_memory(
+                                &state,
+                                limit,
+                                attempts,
+                                pending.len(),
+                                &range_lbl,
+                                &batch_ctrl,
+                            )
+                            .await
+                            {
+                                stopped_early = true;
+                                break 'batch_loop;
+                            }
+                            memory_retries += 1;
+                            step_started_ms
+                                .store(t_batch.elapsed().as_millis() as u64, AtomicOrd::SeqCst);
+                            let retry_fut = state.translator.translate_blocks_with_control(
+                                req,
+                                Some(&state.db),
+                                Some(progress_cb.clone()),
+                                Some(batch_ctrl.clone()),
+                            );
+                            let retried = tokio::select! {
+                                value=retry_fut=>value,
+                                _=state.folder_abort_step.notified()=>{stopped_early=true;break 'batch_loop;}
+                            };
+                            match retried {
+                                Ok(result) => {
+                                    calls += result.api_calls;
+                                    batch_llm_ms += result.elapsed_ms;
+                                    timings.translation_ms += result.elapsed_ms;
+                                    missed = result.untranslated_count;
+                                    for (&idx, block) in pending.iter().zip(result.blocks) {
+                                        combined_blocks[idx] = block;
+                                    }
+                                    was_cancelled |= result.cancelled;
+                                    retry = result.memory_retry;
+                                    if retry.is_none() && !result.cancelled {
+                                        push_folder_state(&state, |j| {
+                                            j.logs.push(format!("[Повтор] {range_lbl} · допереведено {} из {} реплик",pending.len().saturating_sub(missed),pending.len()))
+                                        });
+                                    }
+                                }
+                                Err(err) => {
+                                    memory_pause=Some(format!("Повтор после нехватки памяти не удался · {range_lbl} · {err}"));
+                                    missing_blocks += pending.len();
+                                    stopped_early = true;
+                                    break 'batch_loop;
+                                }
+                            }
+                        }
                         if was_cancelled {
+                            let tr_done_cnt = b_cnt.saturating_sub(missed);
                             let pause_log = format!(
                                 "[ПАУЗА] Пачка {b_num}/{batches_total}: переведено {tr_done_cnt}/{b_cnt} фраз (сохранено в кэш)"
                             );
@@ -2018,8 +2844,8 @@ async fn process_batches(
                             } else {
                                 ""
                             };
-                            let miss_tag = if tr_res.untranslated_count > 0 {
-                                format!(" · ⚠️ пропущено фраз: {}", tr_res.untranslated_count)
+                            let miss_tag = if missed > 0 {
+                                format!(" · ⚠️ пропущено фраз: {missed}")
                             } else {
                                 String::new()
                             };
@@ -2042,7 +2868,7 @@ async fn process_batches(
                             let llm_log = format!(
                             "[ИИ] Пачка {b_num}/{batches_total}: модель={active_model}, фраз={b_cnt}, кэш={}, запросов={}, время={:.1}с{fast_tag}{nsfw_tag}{qa_tag}{miss_tag}",
                             tr_res.cache_hits + prefetch_hits,
-                            tr_res.api_calls,
+                            calls,
                             batch_llm_ms as f32 / 1000.0,
                         );
                             let fb_warn_to_log = if !logged_fallback_warn {
@@ -2157,63 +2983,23 @@ async fn process_batches(
                     batch_llm_ms += review_ms;
                 }
             }
-            // Save translated blocks before starting any potentially expensive render.
-            let mut drafts = Vec::new();
-            for (p, &(start, len)) in prepared_pages.iter_mut().zip(&page_slices) {
-                let next = &combined_blocks[start..start + len];
-                let pending: Vec<i64> = progress
-                    .pending
-                    .range(start..start + len)
-                    .map(|&i| combined_blocks[i].id)
-                    .collect();
-                if manifest["pages"][&p.fname]["pending_review_ids"].is_array()
-                    || next.iter().zip(&p.blocks).any(|(a, b)| {
-                        a.translated_text != b.translated_text
-                            || a.romaji_text != b.romaji_text
-                            || a.translation_local != b.translation_local
-                    })
-                {
-                    let mut page = store::page_data(next);
-                    page["pending_review_ids"] = json!(pending);
-                    page["applied"] = crate::translation::details(
-                        &template,
-                        &cur_cfg,
-                        &active_model,
-                        progress.visual.contains(&p.global_idx),
-                    );
-                    page["source_stamp"] = p.source_stamp.clone();
-                    page["model"] = json!(active_model);
-                    page["ocr"] = if p.from_saved_manifest {
-                        manifest["pages"][&p.fname]["ocr"].clone()
-                    } else {
-                        json!(opts.ocr)
-                    };
-                    page["target_lang"] = json!(opts.target_lang);
-                    page["uppercase"] = json!(opts.uppercase);
-                    page["min_font_size"] = json!(opts.min_font_size);
-                    page["max_font_size"] = json!(opts.max_font_size);
-                    page["font_scale_pct"] = json!(cur_cfg.font_scale_pct);
-                    page["default_font"] = json!(cur_cfg.default_font);
-                    page["overflow_mode"] = json!(cur_cfg.overflow_mode);
-                    page["detected_lang"] = json!(detected_lang);
-                    drafts.push((p.fname.clone(), p.revision, page));
-                    p.revision += 1;
-                }
-                p.blocks = next.to_vec();
-            }
-            if !drafts.is_empty() {
-                let start = Instant::now();
-                let conflicts = store::checkpoint(&opts.output_dir, drafts)?;
-                timings.checkpoint_us += start.elapsed().as_micros();
-                for name in &conflicts {
-                    push_folder_state(&state, |j| {
-                        j.logs
-                            .push(format!("Конфликт версий {name}. Сохранена ручная правка."))
-                    });
-                }
-                prepared_pages.retain(|p| !conflicts.contains(&p.fname));
-                failed_files.extend(conflicts);
-            }
+            let conflicts = checkpoint_drafts(
+                &state,
+                &opts,
+                &manifest,
+                &cur_cfg,
+                &template,
+                &active_model,
+                &detected_lang,
+                &mut prepared_pages,
+                &page_slices,
+                &combined_blocks,
+                &mut progress,
+                &mut timings,
+                false,
+            )?;
+            prepared_pages.retain(|p| !conflicts.contains(&p.fname));
+            failed_files.extend(conflicts);
         }
 
         if !progress.pending.is_empty() {
@@ -2245,392 +3031,137 @@ async fn process_batches(
             });
         }
 
-        // --- ЭТАП 3 ПАЧКИ: Очистка + Рендер + Запись каждой страницы пачки ---
-        let pages_in_batch = prepared_pages.len().max(1) as u128;
-        let avg_llm_ms_per_page = batch_llm_ms / pages_in_batch;
+        // --- ЭТАП 3 ПАЧКИ: Фазовый отложенный рендер (для локальной LLM) или немедленный рендер ---
         let stop_requested_before_render = state.folder_stop_flag.load(AtomicOrd::SeqCst);
+        let has_more_batches = batch_idx + 1 < num_batches_iter;
+        let pause_after_this =
+            state.folder_pause_after_page.load(AtomicOrd::SeqCst) && has_more_batches;
+        let local_llm_involved = chapter_uses_local_llm
+            || nsfw_local_used
+            || review_enabled
+            || matches!(
+                strip_model_prefix(&active_model).0,
+                Some("llamacpp" | "ollama")
+            );
+        let remaining_need_llm = if use_two_phase && has_more_batches {
+            let next_start = batch_ranges[batch_idx + 1].0;
+            remaining_pages_need_llm(
+                &prepass_pages_all[next_start..],
+                &manifest,
+                &opts.target_lang,
+                opts.force_retranslate,
+                review_enabled,
+            )
+        } else {
+            false
+        };
+        let defer_this_batch = should_defer_batch_render(
+            use_two_phase,
+            has_more_batches,
+            remaining_need_llm,
+            local_llm_involved,
+            opts.mock_text.is_some(),
+            stop_requested_before_render || pause_after_this,
+        );
 
-        let mut pages = prepared_pages.into_iter().peekable();
-        while pages.peek().is_some() {
-            let mut staged = Vec::new();
-            let mut rendered = Vec::new();
-            let group_start = Instant::now();
-            for mut p in pages.by_ref().take(8) {
-                if state.folder_stop_flag.load(AtomicOrd::SeqCst)
-                    && p.blocks
-                        .iter()
-                        .any(|b| needs_translation(b, &opts.target_lang))
-                {
-                    stopped_early = true;
-                    break;
-                }
-                let idx = p.global_idx;
-                let fname = p.fname.clone();
-                let mut blocks = std::mem::take(&mut p.blocks);
-                let tr_cnt = blocks.len();
+        let deferred_pages_cnt = prepared_pages.len();
+        let render_job = RenderBatchJob {
+            b_num,
+            prepared_pages,
+            active_model: active_model.clone(),
+            detected_lang: detected_lang.clone(),
+            batch_llm_ms,
+            nsfw_local_used,
+            cloud_only,
+            cur_cfg: cur_cfg.clone(),
+            template,
+            had_new_translations: !to_translate_indices.is_empty() || prefetch_hits > 0,
+            visual_pages: progress.visual,
+        };
 
-                step_started_ms.store(t_batch.elapsed().as_millis() as u64, AtomicOrd::SeqCst);
-                let el_cl = t_batch.elapsed().as_secs();
-                push_folder_state(&state, |j| {
-                    j.elapsed_sec = el_cl;
-                    j.current_file = fname.clone();
-                    j.phase = "render".to_string();
-                    j.active_model = active_model.clone();
-                    j.message = format!(
-                        "Пачка {b_num}/{batches_total} · 🎨 Вёрстка ({}/{total}): {fname}",
-                        idx + 1
-                    );
-                    push_live_event_obj(
-                        &mut j.live,
-                        &run_id,
-                        "render",
-                        &format!("🎨 Вёрстка стр. {}/{total}: {fname}", idx + 1),
-                        &active_model,
-                        0,
-                        tr_cnt,
-                        tr_cnt,
-                        cloud_only,
-                        None,
-                    );
-                    if let Some(obj) = j.live.as_object_mut() {
-                        obj.insert("batch_index".into(), json!(b_num));
-                        obj.insert("batches_total".into(), json!(batches_total));
-                        if nsfw_local_used {
-                            obj.insert("nsfw_mode".into(), json!(true));
-                        }
-                    }
-                });
-
-                let render_cfg = job_config();
-                let clean_options =
-                    crate::translation::clean_options(&render_cfg.pipeline_mode, true);
-                let st_cr = state.clone();
-                let src_p_clone = p.img_path.clone();
-                let dest_p_clone = p.dest_path.clone();
-                let up = opts.uppercase;
-                let min_fs = opts.min_font_size;
-                let max_fs = opts.max_font_size;
-                let scale_pct = render_cfg.font_scale_pct;
-                let overflow_mode = render_cfg.overflow_mode.clone();
-                let def_font_path = render_cfg.resolve_default_font_path(&state.base_dir);
-                let mtime = file_stamp_ns(&p.img_path);
-
-                let clean_render_task =
-                    tokio::task::spawn_blocking(move || -> Result<RenderedPage, String> {
-                        let t_p = Instant::now();
-                        if blocks.is_empty() {
-                            let bytes = std::fs::read(&src_p_clone).map_err(|e| e.to_string())?;
-                            image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
-                            return Ok(RenderedPage {
-                                blocks,
-                                bytes,
-                                page_ms: t_p.elapsed().as_millis(),
-                                clean_us: 0,
-                                cache_hit: false,
-                                render_us: 0,
-                                encode_us: 0,
-                            });
-                        }
-                        let rgb = image::open(&src_p_clone)
-                            .map_err(|e| format!("Ошибка чтения {src_p_clone:?}: {e}"))?
-                            .into_rgb8();
-                        let _device = st_cr
-                            .admit_onnx("Глава · очистка", crate::resources::Engine::Cleaner)?;
-                        let mut cguard = st_cr
-                            .cleaner_engine
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        if cguard.is_none() {
-                            *cguard = Some(RustCleanerEngine::load(&st_cr.base_dir, true));
-                        }
-                        let src_str = src_p_clone.to_string_lossy().to_string();
-                        let clean_start = Instant::now();
-                        let clean_res = cguard
-                            .as_mut()
-                            .expect("cleaner init")
-                            .clean_image(&rgb, &blocks, &clean_options, Some(&src_str), mtime)
-                            .map_err(|e| e.to_string())?;
-
-                        let clean_us = clean_start.elapsed().as_micros();
-                        drop(cguard);
-                        drop(_device);
-                        drop(rgb);
-                        let render_start = Instant::now();
-                        let render_res = st_cr
-                            .renderer
-                            .render_page(
-                                &clean_res.cleaned,
-                                &mut blocks,
-                                &RenderOptions {
-                                    min_font_size: min_fs,
-                                    max_font_size: max_fs,
-                                    font_scale_pct: scale_pct,
-                                    uppercase: up,
-                                    overflow_mode,
-                                    default_font_path: def_font_path,
-                                },
-                            )
-                            .map_err(|e| e.to_string())?;
-
-                        let render_us = render_start.elapsed().as_micros();
-                        let encode_start = Instant::now();
-                        let bytes = store::encode(&dest_p_clone, &render_res.rendered)?;
-                        Ok(RenderedPage {
-                            blocks,
-                            bytes,
-                            page_ms: t_p.elapsed().as_millis(),
-                            clean_us,
-                            cache_hit: clean_res.timings.cache_hit,
-                            render_us,
-                            encode_us: encode_start.elapsed().as_micros(),
-                        })
-                    })
-                    .await;
-
-                let (blocks_after, page_ms, bytes) = match clean_render_task {
-                    Ok(Ok(output)) => {
-                        timings.clean_us += output.clean_us;
-                        timings.clean_cache_hits += usize::from(output.cache_hit);
-                        timings.render_us += output.render_us;
-                        timings.encode_us += output.encode_us;
-                        (output.blocks, output.page_ms, output.bytes)
-                    }
-                    Ok(Err(err)) => {
-                        failed_files.push(fname.clone());
-                        let err_msg =
-                            format!("[ОШИБКА РЕНДЕРА] {fname}: {err} — страница пропущена");
-                        tracing::error!("{}", err_msg);
-                        let el_err = t_batch.elapsed().as_secs();
-                        push_folder_state(&state, |j| {
-                            j.elapsed_sec = el_err;
-                            j.current_file = fname.clone();
-                            j.phase = "page_error".to_string();
-                            j.message = err_msg.clone();
-                            j.logs.push(err_msg.clone());
-                            push_live_event_obj(
-                                &mut j.live,
-                                &run_id,
-                                "render",
-                                &err_msg,
-                                &active_model,
-                                0,
-                                tr_cnt,
-                                0,
-                                cloud_only,
-                                Some(&err_msg),
-                            );
-                        });
-                        continue;
-                    }
-                    Err(join_err) => {
-                        failed_files.push(fname.clone());
-                        let err_msg = format!(
-                            "[ПАНИКА КЛИНЕРА/РЕНДЕРА] {fname}: {join_err} — страница пропущена"
-                        );
-                        tracing::error!("{}", err_msg);
-                        let el_err = t_batch.elapsed().as_secs();
-                        push_folder_state(&state, |j| {
-                            j.elapsed_sec = el_err;
-                            j.current_file = fname.clone();
-                            j.phase = "page_error".to_string();
-                            j.message = err_msg.clone();
-                            j.logs.push(err_msg.clone());
-                            push_live_event_obj(
-                                &mut j.live,
-                                &run_id,
-                                "render",
-                                &err_msg,
-                                &active_model,
-                                0,
-                                tr_cnt,
-                                0,
-                                cloud_only,
-                                Some(&err_msg),
-                            );
-                        });
-                        continue;
-                    }
-                };
-
-                let mut page = store::page_data(&blocks_after);
-                let old = &manifest["pages"][&fname];
-                if to_translate_indices.is_empty()
-                    && prefetch_hits == 0
-                    && !progress.visual.contains(&idx)
-                    && old["applied"].is_object()
-                {
-                    page["applied"] = old["applied"].clone();
-                } else {
-                    page["applied"] = crate::translation::details(
-                        &template,
-                        &cur_cfg,
-                        &active_model,
-                        progress.visual.contains(&idx),
-                    );
-                }
-                page["model"] = json!(active_model);
-                page["ocr"] = if p.from_saved_manifest {
-                    old["ocr"].clone()
-                } else {
-                    json!(opts.ocr)
-                };
-                page["target_lang"] = json!(opts.target_lang);
-                page["detected_lang"] = json!(detected_lang);
-                page["uppercase"] = json!(opts.uppercase);
-                page["min_font_size"] = json!(opts.min_font_size);
-                page["max_font_size"] = json!(opts.max_font_size);
-                page["font_scale_pct"] = json!(scale_pct);
-                page["default_font"] = json!(render_cfg.default_font);
-                page["overflow_mode"] = json!(render_cfg.overflow_mode);
-                let start = Instant::now();
-                match store::stage_page(
-                    &p.img_path,
-                    &p.dest_path,
-                    p.revision,
-                    &p.source_stamp,
-                    page,
-                    &bytes,
-                ) {
-                    Ok(item) => {
-                        p.blocks = blocks_after;
-                        staged.push(item);
-                        rendered.push((p, page_ms));
-                    }
-                    Err(err) => {
-                        failed_files.push(fname.clone());
-                        push_folder_state(&state, |j| {
-                            j.logs.push(format!("[Ошибка записи] {fname}: {err}"))
-                        });
-                    }
-                }
-                timings.stage_us += start.elapsed().as_micros();
-                if group_start.elapsed() >= std::time::Duration::from_secs(2) {
-                    break;
-                }
-            }
-            if !staged.is_empty() {
-                push_folder_state(&state, |j| {
-                    j.phase = "saving".into();
-                    j.live["stage"] = json!("saving");
-                    j.live["activity"] = json!("saving");
-                    j.live["stage_label"] = json!("Сохраняем страницы");
-                    j.message = format!("Сохранение страниц · {}", staged.len());
-                });
-            }
-            let publish_start = Instant::now();
-            let results = store::publish_group(&opts.output_dir, staged)
-                .unwrap_or_else(|e| vec![Err(e); rendered.len()]);
-            timings.publish_us += publish_start.elapsed().as_micros();
-            for ((p, page_ms), result) in rendered.into_iter().zip(results) {
-                let fname = p.fname;
-                let idx = p.global_idx;
-                let blocks_after = p.blocks;
-                let version = match result {
-                    Ok(v) => v,
-                    Err(err) => {
-                        failed_files.push(fname.clone());
-                        push_folder_state(&state, |j| {
-                            j.logs.push(format!("[Ошибка записи] {fname}: {err}"))
-                        });
-                        continue;
-                    }
-                };
-                manifest["pages"][&fname]["blocks"] = json!(blocks_after);
-                manifest["pages"][&fname]["source_stamp"] = p.source_stamp.clone();
-                store::mirror(
-                    &state,
-                    &p.img_path,
-                    &opts.target_lang,
-                    &p.source_stamp,
-                    &blocks_after,
+        if defer_this_batch {
+            sync_deferred_manifest_context(&mut manifest, &render_job.prepared_pages);
+            deferred_render_batches.push(render_job);
+            let el_def = t_batch.elapsed().as_secs();
+            let def_msg = format!(
+                "📦 Пачка {b_num}/{batches_total} переведена ({deferred_pages_cnt} стр., черновик сохранён) · очистка и вёрстка пойдут после перевода всей главы"
+            );
+            push_folder_state(&state, |j| {
+                j.elapsed_sec = el_def;
+                j.phase = "llm".to_string();
+                j.message = def_msg.clone();
+                j.logs.push(def_msg.clone());
+                push_live_event_obj(
+                    &mut j.live,
+                    &run_id,
+                    "llm",
+                    &def_msg,
+                    &active_model,
+                    0,
+                    0,
+                    0,
+                    cloud_only,
+                    Some(&def_msg),
                 );
-                processed += 1;
-                step_started_ms.store(t_batch.elapsed().as_millis() as u64, AtomicOrd::SeqCst);
-                let el_done = t_batch.elapsed().as_secs();
-                let total_step_s = p.t_page.elapsed().as_secs_f32();
-                let untranslated_cnt = blocks_after
-                    .iter()
-                    .filter(|b| needs_translation(b, &opts.target_lang))
-                    .count();
-                if untranslated_cnt > 0 {
-                    incomplete_files.push(fname.clone());
-                    missing_blocks += untranslated_cnt;
+                if let Some(obj) = j.live.as_object_mut() {
+                    obj.insert("batch_index".into(), json!(b_num));
+                    obj.insert("batches_total".into(), json!(batches_total));
                 }
-                let mut ev_msg = if avg_llm_ms_per_page > 0 {
-                    format!(
-                        "[OK] #{}/{total} {fname}: {} бл. · ИИ ~{:.1}с · вёрстка {page_ms}мс",
-                        idx + 1,
-                        blocks_after.len(),
-                        avg_llm_ms_per_page as f32 / 1000.0,
-                    )
-                } else if p.from_saved_manifest {
-                    format!(
-                        "[OK] #{}/{total} {fname}: {} бл. · быстрая перерисовка {page_ms}мс",
-                        idx + 1,
-                        blocks_after.len(),
-                    )
-                } else {
-                    format!(
-                        "[OK] #{}/{total} {fname}: {} бл. · вёрстка {page_ms}мс (всего {:.1}с)",
-                        idx + 1,
-                        blocks_after.len(),
-                        total_step_s
-                    )
-                };
-                if untranslated_cnt > 0 {
-                    ev_msg = ev_msg.replacen("[OK]", "[Пропуски]", 1);
-                    ev_msg.push_str(&format!(
-                        " · ⚠️ недопереведено {untranslated_cnt} бл. (оригинал сохранён)"
-                    ));
-                }
-                let pause_after = state.folder_pause_after_page.load(AtomicOrd::SeqCst);
-                push_folder_state(&state, |j| {
-                    j.done = processed + skipped - incomplete_files.len();
-                    j.elapsed_sec = el_done;
-                    j.current_file = fname.clone();
-                    j.phase = "saved".to_string();
-                    j.published.push(miko_core::models::PublishedPage {
-                        filename: fname.clone(),
-                        revision: store::revision(&version),
-                        missing_blocks: untranslated_cnt,
-                    });
-                    if j.published.len() > 32 {
-                        j.published.remove(0);
-                    }
-                    j.message = ev_msg.clone();
-                    j.logs.push(ev_msg.clone());
-                    push_live_event_obj(
-                        &mut j.live,
-                        &run_id,
-                        "saved",
-                        &ev_msg,
-                        &active_model,
-                        0,
-                        blocks_after.len(),
-                        blocks_after.len(),
-                        cloud_only,
-                        Some(&ev_msg),
-                    );
-                    if let Some(obj) = j.live.as_object_mut() {
-                        obj.insert("batch_index".into(), json!(b_num));
-                        obj.insert("batches_total".into(), json!(batches_total));
-                        if pause_after {
-                            obj.insert("pause_after_batch".into(), json!(true));
-                        }
-                        if nsfw_local_used {
-                            obj.insert("nsfw_mode".into(), json!(true));
-                        }
-                    }
-                });
-            }
-            if stopped_early {
+            });
+            continue 'batch_loop;
+        }
+
+        deferred_render_batches.push(render_job);
+        let phased_drain = deferred_render_batches.len() > 1;
+        if phased_drain {
+            let pages_queued: usize = deferred_render_batches
+                .iter()
+                .map(|b| b.prepared_pages.len())
+                .sum();
+            let phase3_msg = format!(
+                "🎨 Фаза 3: очистка и вёрстка всех переведённых страниц ({pages_queued} стр. за один проход)"
+            );
+            push_folder_state(&state, |j| {
+                j.phase = "render".to_string();
+                j.message = phase3_msg.clone();
+                j.logs.push(phase3_msg.clone());
+            });
+        }
+        let jobs_to_render = std::mem::take(&mut deferred_render_batches);
+        let jobs_count = jobs_to_render.len();
+        for (job_pos, job) in jobs_to_render.into_iter().enumerate() {
+            let shrink_last = job_pos + 1 == jobs_count;
+            let mut acc = RenderBatchAcc {
+                manifest: &mut manifest,
+                timings: &mut timings,
+                processed: &mut processed,
+                skipped,
+                failed_files: &mut failed_files,
+                incomplete_files: &mut incomplete_files,
+                missing_blocks: &mut missing_blocks,
+                stopped_early: &mut stopped_early,
+            };
+            if render_and_publish_batch(
+                &state,
+                &opts,
+                overrides.as_ref(),
+                &run_id,
+                total,
+                batches_total,
+                t_batch,
+                &step_started_ms,
+                job,
+                shrink_last,
+                &mut acc,
+            )
+            .await
+            {
                 break 'batch_loop;
             }
         }
         if stop_requested_before_render
             || state.folder_stop_flag.load(AtomicOrd::SeqCst)
-            || (state.folder_pause_after_page.load(AtomicOrd::SeqCst)
-                && batch_idx + 1 < batches_total)
+            || pause_after_this
         {
             stopped_early = true;
             break 'batch_loop;
@@ -2640,6 +3171,55 @@ async fn process_batches(
     if let Some(pf) = pending_prefetch.take() {
         pf.abort_untriggered.store(true, AtomicOrd::SeqCst);
         pf.abort_notify.notify_waiters();
+    }
+
+    // Если цикл перевода завершился досрочно (пауза по памяти, стоп или ошибка на поздней пачке),
+    // всё равно очищаем и сохраняем все ранее полностью переведённые пачки из очереди Фазы 3.
+    if !deferred_render_batches.is_empty() {
+        let pages_queued: usize = deferred_render_batches
+            .iter()
+            .map(|b| b.prepared_pages.len())
+            .sum();
+        let phase3_msg = format!(
+            "🎨 Фаза 3: дорисовываю уже переведённые страницы ({pages_queued} стр.)"
+        );
+        push_folder_state(&state, |j| {
+            j.phase = "render".to_string();
+            j.message = phase3_msg.clone();
+            j.logs.push(phase3_msg.clone());
+        });
+        let tail_jobs = std::mem::take(&mut deferred_render_batches);
+        let tail_count = tail_jobs.len();
+        for (job_pos, job) in tail_jobs.into_iter().enumerate() {
+            let shrink_last = job_pos + 1 == tail_count;
+            let mut acc = RenderBatchAcc {
+                manifest: &mut manifest,
+                timings: &mut timings,
+                processed: &mut processed,
+                skipped,
+                failed_files: &mut failed_files,
+                incomplete_files: &mut incomplete_files,
+                missing_blocks: &mut missing_blocks,
+                stopped_early: &mut stopped_early,
+            };
+            if render_and_publish_batch(
+                &state,
+                &opts,
+                overrides.as_ref(),
+                &run_id,
+                total,
+                batches_total,
+                t_batch,
+                &step_started_ms,
+                job,
+                shrink_last,
+                &mut acc,
+            )
+            .await
+            {
+                break;
+            }
+        }
     }
 
     ticker_alive.store(false, AtomicOrd::SeqCst);
@@ -2656,17 +3236,36 @@ async fn process_batches(
         "partial"
     }
     .to_owned();
-    // Do not retain the GGUF for the normal 10-minute idle period under pressure.
-    if opts.mock_text.is_none() && matches!(miko_translator::gpu::free_mib(), Some(0..=2047)) {
+    // Выгружаем локальную модель в конце главы только при критическом дефиците VRAM (< 1 GiB),
+    // чтобы не сбрасывать горячую модель перед редактором или следующей главой (обычный простой
+    // 10 мин и выгрузка по потребности в `admit_onnx` остаются активными).
+    if opts.mock_text.is_none() && matches!(miko_translator::gpu::free_mib(), Some(0..=1023)) {
         let manager = state.translator.llamacpp();
         if manager.try_unload_idle() {
-            state.note_pressure("После обработки главы выгружена локальная модель");
+            state.note_pressure("После обработки главы выгружена локальная модель (критически мало VRAM)");
         }
     }
     let total_ms = t_batch.elapsed().as_millis();
     let total_el = t_batch.elapsed().as_secs();
     let memory = state.finish_memory_report();
-    let report = json!({"memory":memory,"checked":checked,"corrected":corrected,"review_errors":review_errors,
+    let llm_perf = state
+        .translator
+        .llamacpp()
+        .inference_stats()
+        .delta_since(&llm_stats_start);
+    let llm_perf_log = (llm_perf.requests > 0).then(|| {
+        let total_in = llm_perf.cache_tokens.saturating_add(llm_perf.prompt_tokens);
+        format!(
+            "[ИИ-скорость] запросов: {} · генерация: {:.1} ток/с ({} ток.) · ввод: {:.1} ток/с · кэш промпта: {:.1}% ({}/{total_in} ток.)",
+            llm_perf.requests,
+            llm_perf.decode_tok_s,
+            llm_perf.predicted_tokens,
+            llm_perf.prompt_tok_s,
+            llm_perf.cache_hit_pct,
+            llm_perf.cache_tokens,
+        )
+    });
+    let report = json!({"memory":memory,"llm_perf":llm_perf,"memory_pause":memory_pause,"memory_retries":memory_retries,"checked":checked,"corrected":corrected,"review_errors":review_errors,
         "review_ms":timings.review_ms,"elapsed_ms":total_ms,"status":final_status,"timestamp":unix_ts_now()});
     let report_saved = store::metadata(&opts.output_dir, &json!({"quality_run":report})).is_ok();
     let mut final_logs_snapshot: Vec<String> = Vec::new();
@@ -2683,8 +3282,14 @@ async fn process_batches(
         j.message.push_str(&format!(
             " · вычитано {checked}, правок {corrected}, ошибок вычитки {review_errors}"
         ));
+        if let Some(reason) = &memory_pause {
+            j.message=format!("Пауза · {reason}. Готовые реплики сохранены. Освободите память и нажмите «Продолжить перевод».");
+        }
         if !report_saved {
             j.logs.push("Не удалось сохранить сводку запуска".into());
+        }
+        if let Some(ref perf_line) = llm_perf_log {
+            j.logs.push(perf_line.clone());
         }
         j.logs.push(format!("[Память] {memory}"));
         let msg_clone = j.message.clone();
@@ -2703,6 +3308,8 @@ async fn process_batches(
             init_cloud_only,
             Some(&msg_clone),
         );
+        j.live["memory_paused"] = json!(memory_pause.is_some());
+        j.live["memory_retries"] = json!(memory_retries);
     });
 
     let report_body = format!(
@@ -3075,6 +3682,13 @@ pub async fn translate_folder(
                 j.message = err.clone();
                 j.logs.push(format!("[ERR] {err}"));
             });
+        }
+        if st_bg
+            .folder_job
+            .read()
+            .is_ok_and(|job| job.live["memory_paused"] == true)
+        {
+            return;
         }
         if let Err(e) = st_bg.db.finish_folder(&run_id) {
             tracing::warn!("Не удалена запись восстановления: {e}");
@@ -3460,29 +4074,20 @@ pub async fn page_blocks(
         let rgb = image::open(&src_clone)
             .map_err(|e| format!("Ошибка чтения изображения: {e}"))?
             .into_rgb8();
-        let _device = st_ocr.admit_onnx("Глава · OCR", crate::resources::Engine::Ocr)?;
-        let mut g = st_ocr.ocr_engine.lock().unwrap_or_else(|e| e.into_inner());
-        if g.is_none() {
-            let eng = RustOcrEngine::load(&st_ocr.base_dir, true).map_err(|e| e.to_string())?;
-            *g = Some(eng);
-        }
-        let res = g
-            .as_mut()
-            .expect("ocr init")
-            .process_rgb_image(
-                &rgb,
-                &OcrOptions {
-                    rtl: ocr.rtl,
-                    detect_free_text: det_free,
-                    text_filter_mode: tf_mode,
-                    min_text_length: min_tlen,
-                    skip_sfx,
-                    skip_sighs,
-                    ..Default::default()
-                },
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(res.blocks)
+        let ocr_opts = OcrOptions {
+            rtl: ocr.rtl,
+            detect_free_text: det_free,
+            text_filter_mode: tf_mode,
+            min_text_length: min_tlen,
+            skip_sfx,
+            skip_sighs,
+            ..Default::default()
+        };
+        st_ocr.with_ocr_engine("Глава · OCR", move |eng| {
+            eng.process_rgb_image(&rgb, &ocr_opts)
+                .map(|res| res.blocks)
+                .map_err(|e| e.to_string())
+        })
     })
     .await;
 
@@ -3565,6 +4170,88 @@ pub struct TranslateManualRegionPayload {
     pub image_format: Option<String>,
     #[serde(default)]
     pub blocks: Vec<TextBlock>,
+}
+
+fn box_coverage_of_existing(existing: [i32; 4], manual: [i32; 4]) -> f32 {
+    let ix1 = existing[0].max(manual[0]);
+    let iy1 = existing[1].max(manual[1]);
+    let ix2 = existing[2].min(manual[2]);
+    let iy2 = existing[3].min(manual[3]);
+    let inter = ((ix2 - ix1).max(0) as f32) * ((iy2 - iy1).max(0) as f32);
+    if inter <= 0.0 {
+        return 0.0;
+    }
+    let area_e = ((existing[2] - existing[0]).max(1) as f32)
+        * ((existing[3] - existing[1]).max(1) as f32);
+    inter / area_e
+}
+
+/// Применяет обведённую пользователем область (`➕ Обвести`), мягко заменяя перекрытые
+/// активные блоки (`coverage >= 70%` или `IoU >= 0.55`), чтобы не оставлять конфликтующие дубликаты.
+fn apply_manual_region_block(
+    blocks: &mut Vec<TextBlock>,
+    clamped_bbox: [i32; 4],
+    orig_text: &str,
+    romaji_val: String,
+    translated_text: &str,
+    translation_local: bool,
+    is_closed_bubble: bool,
+) -> (i64, Vec<i64>) {
+    let existing_match_idx = blocks.iter().position(|b| {
+        miko_ocr::box_iou(b.bbox, clamped_bbox) >= 0.60
+            && (b.is_deleted || b.translated_text.trim().is_empty())
+    });
+
+    let mut replaced_ids = Vec::new();
+    for (idx, b) in blocks.iter_mut().enumerate() {
+        if existing_match_idx == Some(idx) || b.is_deleted {
+            continue;
+        }
+        let cov = box_coverage_of_existing(b.bbox, clamped_bbox);
+        let iou = miko_ocr::box_iou(b.bbox, clamped_bbox);
+        if cov >= 0.70 || iou >= 0.55 {
+            b.is_deleted = true;
+            b.skip_reason = Some("replaced_by_manual_region".to_string());
+            replaced_ids.push(b.id);
+        }
+    }
+
+    let target_block_id = if let Some(idx) = existing_match_idx {
+        let blk = &mut blocks[idx];
+        blk.bbox = clamped_bbox;
+        blk.clean_bbox = Some(clamped_bbox);
+        blk.text_bbox = None;
+        blk.bubble_polygon = None;
+        blk.original_text = orig_text.to_string();
+        blk.romaji_text = romaji_val;
+        blk.translated_text = translated_text.to_string();
+        blk.translation_local = translation_local;
+        blk.is_deleted = false;
+        blk.skip_reason = None;
+        blk.is_free_text = !is_closed_bubble;
+        blk.confidence = blk.confidence.max(1.0);
+        normalize_clean_bbox(blk);
+        blk.id
+    } else {
+        let new_id = blocks.iter().map(|b| b.id).max().unwrap_or(0) + 1;
+        let mut blk = TextBlock {
+            id: new_id,
+            bbox: clamped_bbox,
+            clean_bbox: Some(clamped_bbox),
+            original_text: orig_text.to_string(),
+            romaji_text: romaji_val,
+            translated_text: translated_text.to_string(),
+            translation_local,
+            is_free_text: !is_closed_bubble,
+            confidence: 1.0,
+            ..Default::default()
+        };
+        normalize_clean_bbox(&mut blk);
+        blocks.push(blk);
+        new_id
+    };
+
+    (target_block_id, replaced_ids)
 }
 
 pub async fn translate_manual_region(
@@ -3664,17 +4351,10 @@ pub async fn translate_manual_region(
             if !supplied_clone.is_empty() {
                 return Ok((supplied_clone, clamped, is_closed_bubble));
             }
-            let _device = st_ocr.admit_onnx("Глава · OCR", crate::resources::Engine::Ocr)?;
-            let mut g = st_ocr.ocr_engine.lock().unwrap_or_else(|e| e.into_inner());
-            if g.is_none() {
-                let eng = RustOcrEngine::load(&st_ocr.base_dir, true).map_err(|e| e.to_string())?;
-                *g = Some(eng);
-            }
-            let txt = g
-                .as_mut()
-                .expect("ocr init")
-                .recognize_manual_region(&rgb, clamped, ocr.rtl)
-                .map_err(|e| e.to_string())?;
+            let txt = st_ocr.with_ocr_engine("Глава · OCR", move |eng| {
+                eng.recognize_manual_region(&rgb, clamped, ocr.rtl)
+                    .map_err(|e| e.to_string())
+            })?;
             Ok((txt, clamped, is_closed_bubble))
         })
         .await;
@@ -3766,44 +4446,15 @@ pub async fn translate_manual_region(
     }
 
     let romaji_val = kana_to_romaji(&orig_text);
-    let existing_match_idx = blocks.iter().position(|b| {
-        miko_ocr::box_iou(b.bbox, clamped_bbox) >= 0.60
-            && (b.is_deleted || b.translated_text.trim().is_empty())
-    });
-
-    let target_block_id = if let Some(idx) = existing_match_idx {
-        let blk = &mut blocks[idx];
-        blk.bbox = clamped_bbox;
-        blk.clean_bbox = Some(clamped_bbox);
-        blk.text_bbox = None;
-        blk.original_text = orig_text.clone();
-        blk.romaji_text = romaji_val;
-        blk.translated_text = translated_text.clone();
-        blk.translation_local = translation_local;
-        blk.is_deleted = false;
-        blk.skip_reason = None;
-        blk.is_free_text = !is_closed_bubble;
-        blk.confidence = blk.confidence.max(1.0);
-        normalize_clean_bbox(blk);
-        blk.id
-    } else {
-        let new_id = blocks.iter().map(|b| b.id).max().unwrap_or(0) + 1;
-        let mut blk = TextBlock {
-            id: new_id,
-            bbox: clamped_bbox,
-            clean_bbox: Some(clamped_bbox),
-            original_text: orig_text.clone(),
-            romaji_text: romaji_val,
-            translated_text: translated_text.clone(),
-            translation_local,
-            is_free_text: !is_closed_bubble,
-            confidence: 1.0,
-            ..Default::default()
-        };
-        normalize_clean_bbox(&mut blk);
-        blocks.push(blk);
-        new_id
-    };
+    let (target_block_id, replaced_block_ids) = apply_manual_region_block(
+        &mut blocks,
+        clamped_bbox,
+        &orig_text,
+        romaji_val,
+        &translated_text,
+        translation_local,
+        is_closed_bubble,
+    );
 
     let st_clone = state.clone();
     let applied = crate::translation::details(&req, &cfg, &active_model, use_vlm);
@@ -3823,25 +4474,13 @@ pub async fn translate_manual_region(
             .into_rgb8();
         let src_str = src_p.to_string_lossy().to_string();
         let mtime = file_stamp_ns(&src_p);
-        let _device = st_clone.admit_onnx("Глава · очистка", crate::resources::Engine::Cleaner)?;
-        let mut cguard = st_clone
-            .cleaner_engine
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if cguard.is_none() {
-            *cguard = Some(RustCleanerEngine::load(&st_clone.base_dir, true));
-        }
-        let clean_res = cguard
-            .as_mut()
-            .expect("cleaner init")
-            .clean_image(
-                &rgb,
-                &blocks,
-                &crate::translation::clean_options(&cfg.pipeline_mode, true),
-                Some(&src_str),
-                mtime,
-            )
-            .map_err(|e| e.to_string())?;
+        let mut clean_opts = crate::translation::clean_options(&cfg.pipeline_mode, true);
+        clean_opts.shrink_cuda_arena = true;
+        let blocks_for_clean = blocks.clone();
+        let clean_res = st_clone.with_cleaner_engine("Глава · очистка", move |eng| {
+            eng.clean_image(&rgb, &blocks_for_clean, &clean_opts, Some(&src_str), mtime)
+                .map_err(|e| e.to_string())
+        })?;
         let default_font_path = cfg.resolve_default_font_path(&st_clone.base_dir);
         let render_res = st_clone
             .renderer
@@ -3892,6 +4531,7 @@ pub async fn translate_manual_region(
                 "version":version,
                 "block": updated_or_new_blk,
                 "new_block": updated_or_new_blk,
+                "replaced_block_ids": replaced_block_ids,
                 "blocks": blocks_done,
                 "saved_output_path": dp.to_string_lossy(),
                 "translated_image": b64_opt,
@@ -3976,6 +4616,7 @@ pub async fn folder_report(
         "total_pages":pages_summary.len(),
         "total_blocks": total_blocks,
         "free_text_blocks": free_blocks,
+        "quality_run": manifest["quality_run"],
         "pages": pages_summary,
     }))
     .into_response()
@@ -4538,6 +5179,182 @@ mod tests {
     use super::*;
 
     #[test]
+    fn memory_retry_preserves_alignment_and_never_routes_back_to_cloud() {
+        let block = |id, src: &str, dst: &str| TextBlock {
+            id,
+            original_text: src.into(),
+            translated_text: dst.into(),
+            ..Default::default()
+        };
+        let blocks = [
+            block(1, "前", "Manual"),
+            block(2, "駅はどこですか", "Station?"),
+            block(1, "駅はどこですか", ""),
+            block(2, "待って", "Prefetched"),
+            block(3, "切符", ""),
+        ];
+        let req = TranslateBatchRequest {
+            target_lang: "en".into(),
+            model: "cloud::example".into(),
+            cloud_url: "https://example.invalid".into(),
+            cloud_api_key: "fake".into(),
+            ..Default::default()
+        };
+        let (indices, retry) = local_retry_request(
+            &req,
+            "llamacpp::dummy.gguf",
+            &blocks,
+            &[1, 2, 4],
+            &["a2".into(), "b1".into(), "b3".into()],
+        );
+        assert_eq!(indices, [2, 4]);
+        assert_eq!(retry.turn_scopes, ["b1", "b3"]);
+        assert_eq!(retry.blocks.len(), 2);
+        assert_eq!(retry.model, "llamacpp::dummy.gguf");
+        assert!(retry.cloud_url.is_empty() && retry.cloud_api_key.is_empty());
+        assert_eq!(blocks[1].translated_text, "Station?");
+    }
+
+    #[tokio::test]
+    async fn memory_countdown_reports_reason_and_is_interruptible() {
+        let state = AppState::init_in_memory(std::env::temp_dir()).unwrap();
+        {
+            let mut j = state.folder_job.write().unwrap();
+            j.status = "running".into();
+            j.live = json!({"batch_index":2,"batches_total":4});
+        }
+        let ctrl = TranslateRunControl::new(
+            state.folder_stop_flag.clone(),
+            state.folder_stop_notify.clone(),
+        );
+        let wait = wait_for_memory(
+            &state,
+            miko_translator::llamacpp::MemoryLimit::Vram {
+                free_mib: 726,
+                wait_secs: 60,
+            },
+            1,
+            18,
+            "26–50",
+            &ctrl,
+        );
+        tokio::pin!(wait);
+        tokio::select! {
+            _=&mut wait=>panic!("unexpected early retry"),
+            _=tokio::time::sleep(std::time::Duration::from_millis(20))=>{}
+        }
+        {
+            let j = state.folder_job.read().unwrap();
+            assert_eq!(j.phase, "memory_wait");
+            assert_eq!(j.live["batch_index"], 2);
+            assert!(j.live["memory_wait_secs"]
+                .as_u64()
+                .is_some_and(|s| s > 0 && s <= 60));
+            assert!(j.message.contains("726"));
+            assert!(j.failed_files.is_empty());
+        }
+        assert!(state.translator.llamacpp().device_status().owner.is_none());
+        state.folder_stop_flag.store(true, AtomicOrd::SeqCst);
+        state.folder_stop_notify.notify_waiters();
+        assert!(
+            !tokio::time::timeout(std::time::Duration::from_secs(1), wait)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn intermediate_save_keeps_cloud_turns_and_respects_editor_revisions() {
+        let root = std::env::temp_dir().join(format!(
+            "miko-retry-{}-{}",
+            std::process::id(),
+            unix_ts_now()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let state = AppState::init_in_memory(root.clone()).unwrap();
+        let opts = BatchFolderOptions {
+            ocr: Default::default(),
+            source_dir: root.clone(),
+            output_dir: root.clone(),
+            images: vec![],
+            target_lang: "en".into(),
+            model_override: None,
+            detect_free_text: false,
+            text_filter_mode: "dialogue_only".into(),
+            skip_existing: true,
+            force_retranslate: false,
+            uppercase: false,
+            min_font_size: 12,
+            max_font_size: 28,
+            mock_text: None,
+        };
+        let name = "26.png";
+        let block = |id| TextBlock {
+            id,
+            original_text: "次の列車".into(),
+            ..Default::default()
+        };
+        let mut blocks = vec![block(1), block(2)];
+        let mut pages = vec![PrePage {
+            revision: 0,
+            source_stamp: Value::Null,
+            global_idx: 25,
+            fname: name.into(),
+            img_path: root.join(name),
+            dest_path: root.join(name),
+            blocks: blocks.clone(),
+            t_page: Instant::now(),
+            from_saved_manifest: false,
+        }];
+        let mut progress = ReviewState::default();
+        progress.pending.insert(0);
+        let save = |pages: &mut [PrePage], blocks: &[TextBlock], progress: &mut ReviewState| {
+            checkpoint_drafts(
+                &state,
+                &opts,
+                &json!({}),
+                &miko_core::AppConfig::default_with_base(&root),
+                &Default::default(),
+                "demo",
+                "ja",
+                pages,
+                &[(0, 2)],
+                blocks,
+                progress,
+                &mut BatchTimings::default(),
+                true,
+            )
+            .unwrap()
+        };
+        blocks[0].translated_text = "Next train".into();
+        assert!(save(&mut pages, &blocks, &mut progress).is_empty());
+        let m = load_manifest(&root);
+        let draft = &m["pages"][name];
+        assert_eq!(draft["needs_render"], true);
+        assert_eq!(draft["blocks"][0]["translated_text"], "Next train");
+        assert_eq!(draft["blocks"][1]["translated_text"], "");
+        assert_eq!(draft["pending_review_ids"], json!([1]));
+        assert_eq!(pages[0].revision, 1);
+        assert!(save(&mut pages, &blocks, &mut progress).is_empty());
+        assert_eq!(pages[0].revision, 1);
+        let mut manual = draft.clone();
+        manual["blocks"][0]["translated_text"] = json!("User edit");
+        assert!(
+            store::checkpoint(&root, vec![(name.to_string(), 1, manual)])
+                .unwrap()
+                .is_empty()
+        );
+        blocks[1].translated_text = "Recovered".into();
+        assert_eq!(save(&mut pages, &blocks, &mut progress), [name]);
+        assert_eq!(
+            load_manifest(&root)["pages"][name]["blocks"][0]["translated_text"],
+            "User edit"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn review_only_runs_on_local_translations_in_quality_mode() {
         let mut cfg = miko_core::AppConfig {
             pipeline_mode: "ultra".into(),
@@ -4705,5 +5522,121 @@ mod tests {
         assert_eq!(build_page_batch_ranges(15, 15), vec![(0, 15)]);
         assert_eq!(build_page_batch_ranges(3, 15), vec![(0, 3)]);
         assert_eq!(build_page_batch_ranges(0, 15), Vec::<(usize, usize)>::new());
+    }
+
+    #[test]
+    fn test_apply_manual_region_block_replaces_enclosed_active_blocks_and_preserves_neighbors() {
+        let mut blocks = vec![
+            TextBlock {
+                id: 3,
+                bbox: [398, 151, 468, 275],
+                original_text: "なほっ…".into(),
+                translated_text: "Naho…".into(),
+                ..Default::default()
+            },
+            TextBlock {
+                id: 4,
+                bbox: [200, 56, 361, 356],
+                original_text: "俺はまだ正常だ大丈夫大丈夫王常王常".into(),
+                translated_text: "I'm still normal.".into(),
+                ..Default::default()
+            },
+            TextBlock {
+                id: 5,
+                bbox: [103, 161, 290, 509],
+                original_text: "(夫大丈夫正常正常正常…".into(),
+                translated_text: "(Husband… normal…".into(),
+                ..Default::default()
+            },
+        ];
+
+        // Обводим большой прямоугольник поверх сдвоенного баббла #4 + #5
+        let (new_id, replaced) = apply_manual_region_block(
+            &mut blocks,
+            [93, 55, 380, 546],
+            "俺はまだ正常だ大丈夫大丈夫正常正常正常…",
+            "orehamadaseijoudadaijoubudaijoubuseijouseijouseijou…".into(),
+            "I'm still normal. It's okay, okay. Normal, normal, normal…",
+            false,
+            true,
+        );
+        assert_eq!(new_id, 6);
+        assert_eq!(replaced, vec![4, 5]);
+        assert!(!blocks[0].is_deleted, "non-overlapping neighbor #3 must stay active");
+        assert!(blocks[1].is_deleted, "enclosed #4 must be soft-deleted");
+        assert!(blocks[2].is_deleted, "enclosed #5 must be soft-deleted");
+        assert_eq!(
+            blocks[1].skip_reason.as_deref(),
+            Some("replaced_by_manual_region")
+        );
+        assert_eq!(blocks.len(), 4);
+        assert!(!blocks[3].is_deleted);
+
+        // Маленькая ручная область внутри крупного блока #6 НЕ должна удалять крупный блок
+        let (nested_id, nested_replaced) = apply_manual_region_block(
+            &mut blocks,
+            [110, 80, 170, 140],
+            "あっ",
+            "a".into(),
+            "Ah",
+            false,
+            false,
+        );
+        assert_eq!(nested_id, 7);
+        assert!(nested_replaced.is_empty());
+        assert!(!blocks[3].is_deleted, "large block must not be deleted by tiny nested box");
+    }
+
+    #[test]
+    fn phased_batch_render_defers_only_when_more_local_llm_batches_remain() {
+        // 3 пачки локальной LLM: пачки 1 и 2 откладывают рендер, последняя пачка запускает Фазу 3
+        assert!(should_defer_batch_render(true, true, true, true, false, false));
+        assert!(!should_defer_batch_render(true, false, true, true, false, false));
+        // Чисто облачная глава без локальной модели рендерится сразу по пачкам
+        assert!(!should_defer_batch_render(true, true, true, false, false, false));
+        // Быстрая перерисовка готовой главы (дальше LLM не нужна) рендерится сразу
+        assert!(!should_defer_batch_render(true, true, false, true, false, false));
+        // Пауза «После пачки» или стоп сразу рендерят завершённую пачку
+        assert!(!should_defer_batch_render(true, true, true, true, false, true));
+        // Legacy без prepass и мок-тесты не откладывают
+        assert!(!should_defer_batch_render(false, true, true, true, false, false));
+        assert!(!should_defer_batch_render(true, true, true, true, true, false));
+    }
+
+    #[test]
+    fn deferred_batch_manifest_sync_feeds_rolling_context_to_next_batch() {
+        let tmp = std::env::temp_dir().join(format!(
+            "miko_deferred_ctx_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let p1_path = tmp.join("001.png");
+        std::fs::write(&p1_path, b"img1").unwrap();
+        let stamp1 = store::stamp(&p1_path);
+        let p1 = PrePage {
+            revision: 1,
+            source_stamp: stamp1,
+            global_idx: 0,
+            fname: "001.png".into(),
+            img_path: p1_path.clone(),
+            dest_path: tmp.join("out_001.png"),
+            blocks: vec![TextBlock {
+                id: 0,
+                original_text: "ミク、行こう！".into(),
+                translated_text: "Let's go, Miku!".into(),
+                translation_local: true,
+                ..Default::default()
+            }],
+            t_page: Instant::now(),
+            from_saved_manifest: false,
+        };
+        let mut manifest = json!({"pages": {}});
+        sync_deferred_manifest_context(&mut manifest, &[p1]);
+        let prev = crate::translation::previous(&manifest, &tmp, "002.png");
+        assert_eq!(
+            prev,
+            vec![("ミク、行こう！ => Let's go, Miku!".to_string(), true)]
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

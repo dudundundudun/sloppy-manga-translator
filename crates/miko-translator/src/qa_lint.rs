@@ -133,15 +133,19 @@ fn apply_case_preserving_regex(re: &Regex, text: &str, replacement_tpl: &str) ->
         let mut expanded = String::new();
         caps.expand(replacement_tpl, &mut expanded);
 
-        let matched_starts_upper = matched
-            .chars()
-            .find(|c| c.is_alphabetic())
-            .is_some_and(|c| c.is_uppercase());
+        let mut alpha_iter = matched.chars().filter(|c| c.is_alphabetic());
+        let first_alpha = alpha_iter.next();
+        let matched_all_upper =
+            first_alpha.is_some() && first_alpha.into_iter().chain(alpha_iter).all(char::is_uppercase);
+        let matched_starts_upper = first_alpha.is_some_and(char::is_uppercase);
         let repl_starts_lower = expanded
             .chars()
             .next()
             .is_some_and(|c| c.is_ascii_lowercase());
 
+        if matched_all_upper && matched.chars().filter(|c| c.is_alphabetic()).count() >= 2 {
+            return expanded.to_uppercase();
+        }
         if matched_starts_upper && repl_starts_lower {
             let mut chs = expanded.chars();
             if let Some(first) = chs.next() {
@@ -316,6 +320,68 @@ fn source_mentions_higher_school(src_jp: &str) -> bool {
     .any(|kw| src_jp.contains(kw))
 }
 
+fn perfect_cummed_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(has|have|had|'ve|’ve|'d|’d)\s+cummed\b")
+            .expect("valid perfect cummed regex")
+    })
+}
+
+fn bare_cummed_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\bcummed\b").expect("valid bare cummed regex"))
+}
+
+fn sanitize_english_nonwords_and_ocr_artifacts(
+    src_jp: &str,
+    cur_text: &mut String,
+    issues: &mut Vec<QaIssue>,
+) {
+    let before = cur_text.clone();
+    if perfect_cummed_regex().is_match(cur_text) {
+        *cur_text = apply_case_preserving_regex(perfect_cummed_regex(), cur_text, "$1 come");
+    }
+    if bare_cummed_regex().is_match(cur_text) {
+        *cur_text = apply_case_preserving_regex(bare_cummed_regex(), cur_text, "came");
+    }
+    if *cur_text != before {
+        issues.push(QaIssue {
+            kind: QaKind::StyleBan,
+            rule_id: "grammar_cummed".to_string(),
+            message: "Исправлена неграмотная форма 'cummed' → 'came'/'come'".to_string(),
+            fixed: true,
+            hint_for_retry: None,
+        });
+    }
+
+    // Убираем паразитный ведущий слэш (`/` или `|`) перед словом, если он пришёл из OCR-артефакта рамки баббла (`/ぁッ` -> `/Ah!`)
+    let src_trimmed = src_jp.trim();
+    let src_has_edge_slash_before_jp = src_trimmed
+        .strip_prefix(['/', '\\', '|'])
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|c| {
+            ('\u{3040}'..='\u{30FF}').contains(&c)
+                || ('\u{4E00}'..='\u{9FFF}').contains(&c)
+                || ('\u{3400}'..='\u{4DBF}').contains(&c)
+        });
+    if src_has_edge_slash_before_jp {
+        if let Some(stripped) = cur_text
+            .strip_prefix(['/', '\\', '|'])
+            .filter(|rest| rest.chars().next().is_some_and(|c| c.is_alphabetic()))
+        {
+            *cur_text = stripped.to_string();
+            issues.push(QaIssue {
+                kind: QaKind::StyleBan,
+                rule_id: "ocr_leading_slash".to_string(),
+                message: "Удалён паразитный ведущий слэш от рамки баббла".to_string(),
+                fixed: true,
+                hint_for_retry: None,
+            });
+        }
+    }
+}
+
 /// Проверяет переведённую английскую реплику против глоссария имён, базы 18+ канона и грамматических якорей.
 pub fn lint_pair(
     src_jp: &str,
@@ -478,7 +544,10 @@ pub fn lint_pair(
         }
     }
 
-    // 3. UntranslatedJp / Foreign script leak
+    // 3. Глобальная санитизация неграмотных форм (`cummed` -> `came`/`come`) и OCR-слэша (`/Ah!` -> `Ah!`)
+    sanitize_english_nonwords_and_ocr_artifacts(src_jp, &mut cur_text, &mut issues);
+
+    // 4. UntranslatedJp / Foreign script leak
     if has_foreign_script_leak(&cur_text, "en") {
         needs_retry = true;
         issues.push(QaIssue {
@@ -498,5 +567,36 @@ pub fn lint_pair(
         text: cur_text,
         issues,
         needs_retry,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builtin_canon_en;
+
+    #[test]
+    fn lint_pair_fixes_nonword_cummed_and_leading_ocr_slash() {
+        let canon = builtin_canon_en();
+
+        let r1 = lint_pair("イっちゃった", "I cummed", &[], canon);
+        assert_eq!(r1.text, "I came");
+        assert!(!r1.needs_retry);
+
+        let r2 = lint_pair("イっちゃった", "I've cummed!", &[], canon);
+        assert_eq!(r2.text, "I've come!");
+        assert!(!r2.needs_retry);
+
+        let r3 = lint_pair("出しちゃった", "I CUMMED!", &[], canon);
+        assert_eq!(r3.text, "I CAME!");
+        assert!(!r3.needs_retry);
+
+        let r4 = lint_pair("/ぁッ", "/Ah!", &[], canon);
+        assert_eq!(r4.text, "Ah!");
+        assert!(!r4.needs_retry);
+
+        // Normal ratios or non-OCR slashes must remain intact
+        let r5 = lint_pair("1/2の確率", "1/2 chance", &[], canon);
+        assert_eq!(r5.text, "1/2 chance");
     }
 }

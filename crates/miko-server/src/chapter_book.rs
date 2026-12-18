@@ -12,7 +12,6 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use miko_cleaner::RustCleanerEngine;
 use miko_core::{atomic::atomic_write, reject_unc_path, TextBlock};
 use miko_renderer::RenderOptions;
 use miko_translator::{strip_model_prefix, TranslateBatchRequest};
@@ -364,17 +363,15 @@ fn render(
         .cloned()
         .unwrap_or_else(|| st.config.read().unwrap_or_else(|e| e.into_inner()).clone());
     let clean = {
-        let _device = st.admit_onnx("Книга главы · очистка", crate::resources::Engine::Cleaner)?;
-        let mut lock = st.cleaner_engine.lock().unwrap_or_else(|e| e.into_inner());
-        lock.get_or_insert_with(|| RustCleanerEngine::load(&st.base_dir, true))
-            .clean_image(
-                &rgb,
-                &page.blocks,
-                &crate::translation::clean_options(&cfg.pipeline_mode, true),
-                Some(&source.to_string_lossy()),
-                file_stamp_ns(&source),
-            )
-            .map_err(|e| e.to_string())?
+        let blocks_for_clean = page.blocks.clone();
+        let mut clean_opts = crate::translation::clean_options(&cfg.pipeline_mode, true);
+        clean_opts.shrink_cuda_arena = true;
+        let src_str = source.to_string_lossy().to_string();
+        let mtime = file_stamp_ns(&source);
+        st.with_cleaner_engine("Книга главы · очистка", move |eng| {
+            eng.clean_image(&rgb, &blocks_for_clean, &clean_opts, Some(&src_str), mtime)
+                .map_err(|e| e.to_string())
+        })?
     };
     if let Some(cfg) = style_override {
         page.meta = json!({"default_font":cfg.default_font,"min_font_size":cfg.min_font_size,

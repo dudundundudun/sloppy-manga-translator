@@ -3,7 +3,7 @@ use crate::{bootstrap, folder_job, AppState};
 use axum::extract::{Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
-use miko_cleaner::{CleanOptions, RustCleanerEngine};
+use miko_cleaner::CleanOptions;
 use miko_core::security::reject_unc_path;
 use miko_core::TextBlock;
 use miko_renderer::RenderOptions;
@@ -605,30 +605,23 @@ pub async fn shorten_block_text(
             let ovf = payload.overflow_mode.unwrap_or(cfg.overflow_mode);
             match tokio::task::spawn_blocking(move || -> Result<_, String> {
                 let rgb = image::open(&src_p).map_err(|e| e.to_string())?.to_rgb8();
-                let _device =
-                    st_clone.admit_onnx("Редактор · очистка", crate::resources::Engine::Cleaner)?;
-                let mut cguard = st_clone
-                    .cleaner_engine
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if cguard.is_none() {
-                    *cguard = Some(RustCleanerEngine::load(&st_clone.base_dir, true));
-                }
                 let src_s = src_p.to_string_lossy().to_string();
-                let cl = cguard
-                    .as_mut()
-                    .expect("cleaner")
-                    .clean_image(
+                let mtime = folder_job::file_stamp_ns(&src_p);
+                let blks_for_clean = blks_clone.clone();
+                let cl = st_clone.with_cleaner_engine("Редактор · очистка", move |eng| {
+                    eng.clean_image(
                         &rgb,
-                        &blks_clone,
+                        &blks_for_clean,
                         &CleanOptions {
                             skip_untranslated: true,
+                            shrink_cuda_arena: true,
                             ..Default::default()
                         },
                         Some(&src_s),
-                        folder_job::file_stamp_ns(&src_p),
+                        mtime,
                     )
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| e.to_string())
+                })?;
                 let rr = st_clone
                     .renderer
                     .render_page(
@@ -1259,30 +1252,23 @@ pub async fn chapter_qa_autofix(
         let source_stamp = store::stamp(&src_p);
         match tokio::task::spawn_blocking(move || -> Result<(), String> {
             let rgb = image::open(&src_p).map_err(|e| e.to_string())?.to_rgb8();
-            let _device =
-                st_cr.admit_onnx("Редактор · очистка", crate::resources::Engine::Cleaner)?;
-            let mut cg = st_cr
-                .cleaner_engine
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if cg.is_none() {
-                *cg = Some(RustCleanerEngine::load(&st_cr.base_dir, true));
-            }
             let src_s = src_p.to_string_lossy().to_string();
-            let cl = cg
-                .as_mut()
-                .expect("cleaner")
-                .clean_image(
+            let mtime = folder_job::file_stamp_ns(&src_p);
+            let blks_for_clean = blocks.clone();
+            let cl = st_cr.with_cleaner_engine("Редактор · очистка", move |eng| {
+                eng.clean_image(
                     &rgb,
-                    &blocks,
+                    &blks_for_clean,
                     &CleanOptions {
                         skip_untranslated: true,
+                        shrink_cuda_arena: true,
                         ..Default::default()
                     },
                     Some(&src_s),
-                    folder_job::file_stamp_ns(&src_p),
+                    mtime,
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())
+            })?;
             let def_font = cfg_c.resolve_default_font_path(&st_cr.base_dir);
             let mut rr = st_cr
                 .renderer
