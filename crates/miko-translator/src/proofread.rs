@@ -257,6 +257,8 @@ fn build_proofread_prompts(
              (e.g. he/she, playboy vs party girl), who is speaking to whom, scene context, \
              and obvious OCR misreads of printed numerals, school years, or characters inside the listed bubbles \
              (for example, if the bubble clearly prints `C学Ⅱ年` while OCR says `CIII年`, fix the translation to match the printed text). \
+             On chapter/arc title cards (`編`, `話`, `おしまい`, `Arc`, `End`), re-read the printed kanji directly from the image and \
+             cross-check against locked character names so single-stroke OCR errors (like `洋子` vs `陽子`) never flip the sister's name. \
              Do not translate extra lettering outside the listed turns.",
         );
     }
@@ -662,6 +664,41 @@ mod tests {
         let changed = apply_edits(&req, &mut page, &keys, r#"{"0":"Phew?!"}"#).unwrap();
         assert_eq!(changed, 1);
         assert_eq!(page[0].translated_text, "Huh?!");
+    }
+
+    #[test]
+    fn proofread_rejects_yori_yoki_instead_of_and_ojisan_uncle_and_temporal_flip() {
+        let req = TranslateBatchRequest {
+            target_lang: "en".into(),
+            adult_canon_en: true,
+            qa_linter_mode: QaMode::FixAndRetry,
+            ..Default::default()
+        };
+        let mut page = [
+            TextBlock {
+                original_text: "俺ぁ家族の為に一生懸命働くより良きパパと…".into(),
+                translated_text: "I'll work hard for my family and be a better dad...".into(),
+                ..Default::default()
+            },
+            TextBlock {
+                original_text: "おじさんは2人きりになると".into(),
+                translated_text: "Once we were alone, the mister".into(),
+                ..Default::default()
+            },
+            TextBlock {
+                original_text: "現在から言えば35年後に撮られた写真です".into(),
+                translated_text: "It's a photo taken 35 years in the future.".into(),
+                ..Default::default()
+            },
+        ];
+        let keys = ["0".to_string(), "1".to_string(), "2".to_string()];
+        let raw = r#"{"0":"Instead of working hard for my family, I'm a better dad...","1":"Once we were alone, the uncle","2":"It's a photo taken 35 years ago."}"#;
+        let changed = apply_edits(&req, &mut page, &keys, raw).unwrap();
+        assert_eq!(changed, 0);
+        assert!(page[0].translated_text.contains("better dad"));
+        assert!(!page[0].translated_text.to_ascii_lowercase().contains("instead of"));
+        assert!(page[1].translated_text.contains("mister"));
+        assert!(page[2].translated_text.contains("in the future"));
     }
 
     #[test]

@@ -11,6 +11,22 @@
 
 ## Последние изменения
 
+### 2026-12-19 · v7.4.3 (pending commit) — Option B (`moe=19` без перезапуска), RAM-зависимые `--cache-ram 1536` / `--load-mode none`, телеметрия `[Память]` и жёсткие QA-фильтры (`より良き`, `おじさん`, `N年後`, титульные карточки)
+
+- **Производительность и наблюдаемость памяти (`crates/miko-translator/src/llamacpp.rs`, `crates/miko-server/src/folder_job.rs`):**
+  - `extra_layers`: порог минимального дефицита VRAM расширен с `128` до `256 МиБ`, чтобы `moe=19` с GPU-`mmproj` и `--moe-cache-mib 0` (`free_after=1910 МиБ` при `reserve_mib=2048`, дефицит `138 МиБ`) не перезапускался в `moe=20`; при `free_after <= 1792 МиБ` и критическом `< 1024 МиБ` защита остаётся строгой.
+  - `recommended_cache_budget(total_bytes, ram_total_mib, ram_free_mib)`: при `tight_ram` и свободном ОЗУ `>= 18 ГиБ` до загрузки поднимает `--cache-ram` до `1536 МиБ` (при `--ctx-checkpoints 3`), иначе сохраняет `1024 МиБ`.
+  - `should_use_load_mode_none`: включает `--load-mode none` только для MoE с CPU-оффлоадом при свободном ОЗУ `>= 20 ГиБ` до загрузки (поддержка подтверждена `llama-server.exe --help`), с безопасным откатом при ошибке флага (`load-mode` / `-lm`).
+  - В `LlamaCppManager` добавлен неблокирующий `runtime_memory_summary()` (`try_lock()`); `folder_job.rs` снимает `free_after_mib`, `cpu_moe`, `projector_on_cpu` до выгрузки при `< 1 GiB VRAM` и добавляет их в `memory` (`quality_run` и `[Память]`).
+  - Тест: обновлён `test_build_llama_server_args_uses_fit_auto_and_safe_fallback` (покрывает `extra_layers`, 3-аргументный `recommended_cache_budget`, границы `should_use_load_mode_none` и флаг `--load-mode none`).
+- **QA-линтер, 2-й шанс ретрая и визуальная сверка титульников (`crates/miko-translator/src/{client,qa_lint,proofread}.rs`):**
+  - `client.rs`: устранён обход `005.webp#2` (`grammar_yori_yoki` → `"Instead of..."`). Добавлен `commit_parsed_items_and_cache_with_skip`, чтобы в шаге 4 не перезаписывать кэш ключами из `qa_failed_keys`; приёмка QA-ретрая ужесточена (`new_unfixed < prev_unfixed`); добавлен однократный 2-й локальный QA-ретрай (`retry_failed_once`) с явной подсказкой `(REJECTED draft: "..." — rewrite completely without that error!)`. В шаге 1/2 кэш-черновик остаётся защищён проверкой `needs_retry` в `translate_blocks` (L1803).
+  - `qa_lint.rs`: добавлены `ojisan_non_relative_uncle` (ловит неродственный `おじさん`/`オジサン` → `uncle` с учётом контекста родства и глоссария) и `temporal_direction_flip` (ловит `〜年後` → `years ago` и `〜年前` → `years later/in the future`, пропуская смешанные фразы `10年前から20年後まで`).
+  - `proofread.rs`: внутри `if with_image` (не ломая побайтовый `system`-префикс KV-кэша) добавлена сверка печатных кандзи на карточках глав (`編`/`話`/`おしまい`/`Arc`/`End`) с `name_lock`, чтобы OCR-опечатки вроде `洋子`/`陽子` не путали имена.
+  - Тесты: `lint_pair_flags_non_relative_ojisan_uncle_and_temporal_direction_flips`, `proofread_rejects_yori_yoki_instead_of_and_ojisan_uncle_and_temporal_flip`.
+- **Сборка release:** Пересобран `target/release/miko-studio-rs.exe` (`2026-12-19 15:52:25 +03:00`, `25 081 856 B`).
+- **Проверка:** `cargo clippy --workspace --all-targets -- -D warnings` (0 предупреждений, `6.69s`), `cargo test --workspace` (243 passed, 0 failed, 4 ignored), `node crates/miko-server/tests/reliability-ui.cjs` (OK), `cargo build --release -p miko-server` (`40.11s`, OK), `--self-check` (`SELF_CHECK OK | version=7.4.3 | startup_ms=4 | ui_exists=true | fonts=7 | onnx_models=6 | db_glossary=0`).
+
 ### 2026-12-19 · v7.4.3 (pending commit) — GPU `mmproj` + `--moe-cache-mib 0` (возврат ~1000+ tok/s ввода при ~43–45 tok/s генерации) и полировка QA-линтера
 
 - **Профиль памяти для тяжёлых MoE-моделей (`crates/miko-translator/src/llamacpp.rs`):**

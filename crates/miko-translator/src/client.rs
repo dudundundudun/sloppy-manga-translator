@@ -746,6 +746,16 @@ fn commit_parsed_items_and_cache(
     chunk_orig_indices: &[usize],
     parsed_map: &HashMap<String, (String, String)>,
 ) {
+    commit_parsed_items_and_cache_with_skip(cfg, unique_items, chunk_orig_indices, parsed_map, None);
+}
+
+fn commit_parsed_items_and_cache_with_skip(
+    cfg: &ChunkRunConfig<'_>,
+    unique_items: &mut [UniqueBatchItem],
+    chunk_orig_indices: &[usize],
+    parsed_map: &HashMap<String, (String, String)>,
+    skip_cache_keys: Option<&HashSet<String>>,
+) {
     for (pos, &orig_idx) in chunk_orig_indices.iter().enumerate() {
         let k = pos.to_string();
         if let Some((tr, used_model)) = parsed_map.get(&k) {
@@ -756,7 +766,11 @@ fn commit_parsed_items_and_cache(
                 .as_ref()
                 .is_some_and(|(prev_tr, prev_m)| prev_tr == &final_tr && prev_m == used_model);
             u_item.translated = Some((final_tr.clone(), used_model.clone()));
-            if already_same || final_tr.trim().is_empty() || is_refusal_response(&final_tr) {
+            if already_same
+                || final_tr.trim().is_empty()
+                || is_refusal_response(&final_tr)
+                || skip_cache_keys.is_some_and(|s| s.contains(&k))
+            {
                 continue;
             }
             if let Some(store) = cfg.db {
@@ -3449,8 +3463,15 @@ impl RustTranslator {
             return;
         }
 
-        // Шаг 4 (Post-QA Linter для EN): детерминированные фиксы + микро-переперевод (<= 6 строк)
-        if cfg.t_lang == "en" && cfg.req.adult_canon_en && cfg.req.qa_linter_mode != QaMode::Off {
+        // Шаг 3b: не кэшируем черновики, которые ещё не прошли QA (например, `grammar_yori_yoki`),
+        // чтобы повторные прогоны не залипали на нарушении канона при исчерпанном лимите QA retry.
+        // Note: в шаге 1/2 до QA-проверки `commit_parsed_items_and_cache` сохраняет черновик на диск
+        // ради устойчивости к отмене; на следующем запуске `translate_blocks` (строка 1789) всё равно
+        // отправляет кэш-хит с `needs_retry` на живой переперевод.
+        let mut qa_failed_keys: HashSet<String> = HashSet::new();
+        let qa_active =
+            cfg.t_lang == "en" && cfg.req.adult_canon_en && cfg.req.qa_linter_mode != QaMode::Off;
+        if qa_active {
             struct QaRetryItem {
                 key: String,
                 src: String,
@@ -3473,6 +3494,9 @@ impl RustTranslator {
                 }
                 parsed_map.insert(k.clone(), (qa.text.clone(), used_m));
 
+                if qa.needs_retry {
+                    qa_failed_keys.insert(k.clone());
+                }
                 if qa.needs_retry
                     && cfg.req.qa_linter_mode == QaMode::FixAndRetry
                     && qa_retries.len() < 6
@@ -3654,6 +3678,10 @@ impl RustTranslator {
                     }
                 }
 
+                // Second-chance local QA retry for lines that still fail `needs_retry` (e.g., `grammar_yori_yoki`
+                // `"Instead of..."` or temporal flip). Notice the first retry can still echo `"Instead of"`, so
+                // pass an explicit `DO NOT` hint with the rejected draft phrase when retrying once more.
+                let mut retry_failed_once: Vec<QaRetryItem> = Vec::new();
                 for r in qa_retries {
                     *st.qa_retried += 1;
                     if let Some((new_raw, new_model)) = retried_map.remove(&r.key) {
@@ -3661,12 +3689,122 @@ impl RustTranslator {
                         let qa2 = lint_pair(&r.src, &new_ell, &cfg.req.glossary, cfg.canon_db);
                         let prev_unfixed = r.prev_qa.issues.iter().filter(|i| !i.fixed).count();
                         let new_unfixed = qa2.issues.iter().filter(|i| !i.fixed).count();
-                        if !qa2.needs_retry || new_unfixed <= prev_unfixed {
+                        if !qa2.needs_retry || new_unfixed < prev_unfixed {
                             if qa2.issues.iter().any(|i| i.fixed) {
                                 *st.qa_fixed += 1;
                             }
+                            if !qa2.needs_retry {
+                                qa_failed_keys.remove(&r.key);
+                            }
                             parsed_map.insert(r.key.clone(), (qa2.text, new_model));
                             for iss in qa2.issues {
+                                for &b_idx in &r.block_indices {
+                                    st.qa_issues.push((b_idx, iss.clone()));
+                                }
+                            }
+                            continue;
+                        }
+                        let mut updated_r = r;
+                        updated_r.prev_qa = qa2;
+                        retry_failed_once.push(updated_r);
+                        continue;
+                    }
+                    retry_failed_once.push(r);
+                }
+
+                // Wait: only perform a 2nd local pass if at least one failed line exists AND local target is ready.
+                let mut retry2_resolved: HashMap<String, (String, String)> = HashMap::new();
+                if !retry_failed_once.is_empty()
+                    && fallback_to_local
+                    && cfg.allow_local
+                    && !cfg.ctrl.is_cancelled()
+                {
+                    if let Some(target) = st.local_target_resolved.as_ref().and_then(Clone::clone) {
+                        if cfg.memory.get().is_none()
+                            && !self.is_local_target_breaker_open(&target)
+                            && !cfg.ctrl.is_cancelled()
+                        {
+                            let r2_keys: Vec<String> =
+                                retry_failed_once.iter().map(|r| r.key.clone()).collect();
+                            let r2_items: Vec<(String, String, Option<usize>)> = retry_failed_once
+                                .iter()
+                                .map(|r| (r.key.clone(), r.src.clone(), r.budget))
+                                .collect();
+                            let mut r2_hints: Vec<String> = Vec::new();
+                            for r in &retry_failed_once {
+                                let rejected = r.prev_qa.text.trim();
+                                for iss in &r.prev_qa.issues {
+                                    if let Some(ref h) = iss.hint_for_retry {
+                                        let formatted = if rejected.is_empty() {
+                                            format!("Key \"{}\": {}", r.key, h)
+                                        } else {
+                                            format!(
+                                                "Key \"{}\": {} (REJECTED draft: \"{}\" — rewrite completely without that error!)",
+                                                r.key, h, rejected
+                                            )
+                                        };
+                                        if !r2_hints.contains(&formatted) {
+                                            r2_hints.push(formatted);
+                                        }
+                                    }
+                                }
+                            }
+                            let mut r2_cfg = cfg.fb_prompt_cfg.clone();
+                            r2_cfg.qa_hints = r2_hints;
+                            let (q2_sys, q2_user) = build_translation_prompts_with_config(
+                                cfg.t_lang,
+                                &r2_items,
+                                &cfg.req.glossary,
+                                &qa_ctx,
+                                &r2_cfg,
+                            );
+                            if let Some(loc_res2) = cfg
+                                .ctrl
+                                .await_or_cancel(self.call_local_target(
+                                    &target,
+                                    &q2_sys,
+                                    &q2_user,
+                                    cfg.eff_ctx_u32,
+                                    cfg.eff_n_moe,
+                                    cfg.req.prefer_vision_session,
+                                ))
+                                .await
+                            {
+                                *st.api_calls += 1;
+                                if let Err(TranslatorError::Memory(limit)) = &loc_res2 {
+                                    let _ = cfg.memory.set((target.model_id(), *limit));
+                                }
+                                if let Ok(raw2) = loc_res2 {
+                                    let m2 = parse_flat_json_translations_for_lang(
+                                        &raw2,
+                                        &r2_keys,
+                                        cfg.t_lang,
+                                        false,
+                                    );
+                                    for (k, v) in m2 {
+                                        retry2_resolved.insert(k, (v, target.model_id()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for r in retry_failed_once {
+                    if let Some((new_raw, new_model)) = retry2_resolved.remove(&r.key) {
+                        let new_ell = restore_source_ellipses(&r.src, &new_raw);
+                        let qa3 = lint_pair(&r.src, &new_ell, &cfg.req.glossary, cfg.canon_db);
+                        let prev_unfixed = r.prev_qa.issues.iter().filter(|i| !i.fixed).count();
+                        let new_unfixed = qa3.issues.iter().filter(|i| !i.fixed).count();
+                        if !qa3.needs_retry || new_unfixed < prev_unfixed {
+                            if qa3.issues.iter().any(|i| i.fixed) {
+                                *st.qa_fixed += 1;
+                            }
+                            if !qa3.needs_retry {
+                                qa_failed_keys.remove(&r.key);
+                            }
+                            parsed_map.insert(r.key.clone(), (qa3.text, new_model));
+                            for iss in qa3.issues {
                                 for &b_idx in &r.block_indices {
                                     st.qa_issues.push((b_idx, iss.clone()));
                                 }
@@ -3708,11 +3846,12 @@ impl RustTranslator {
         }
 
         if !parsed_map.is_empty() {
-            commit_parsed_items_and_cache(
+            commit_parsed_items_and_cache_with_skip(
                 cfg,
                 unique_items,
                 chunk_orig_indices,
                 &parsed_map,
+                (!qa_failed_keys.is_empty()).then_some(&qa_failed_keys),
             );
         }
     }

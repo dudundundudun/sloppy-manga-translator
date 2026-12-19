@@ -3520,6 +3520,10 @@ async fn process_batches(
         "partial"
     }
     .to_owned();
+    // Снимаем итоговые параметры загрузки до возможной выгрузки при < 1 GiB VRAM,
+    // чтобы `projector_on_cpu` отражал состояние, в котором отработала глава.
+    let (free_after_mib, cpu_moe, projector_on_cpu) =
+        state.translator.llamacpp().runtime_memory_summary();
     // Выгружаем локальную модель в конце главы только при критическом дефиците VRAM (< 1 GiB),
     // чтобы не сбрасывать горячую модель перед редактором или следующей главой (обычный простой
     // 10 мин и выгрузка по потребности в `admit_onnx` остаются активными).
@@ -3531,7 +3535,12 @@ async fn process_batches(
     }
     let total_ms = t_batch.elapsed().as_millis();
     let total_el = t_batch.elapsed().as_secs();
-    let memory = state.finish_memory_report();
+    let mut memory = state.finish_memory_report();
+    if let Some(obj) = memory.as_object_mut() {
+        obj.insert("free_after_mib".into(), json!(free_after_mib));
+        obj.insert("cpu_moe".into(), json!(cpu_moe));
+        obj.insert("projector_on_cpu".into(), json!(projector_on_cpu));
+    }
     let llm_perf = state
         .translator
         .llamacpp()

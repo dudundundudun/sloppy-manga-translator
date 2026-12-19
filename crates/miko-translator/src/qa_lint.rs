@@ -346,6 +346,64 @@ fn phew_question_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?i)\bphew([?？!！]+)").expect("valid phew question regex"))
 }
 
+fn non_relative_ojisan_src_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?:おじさん|オジサン)").expect("valid ojisan src regex"))
+}
+
+fn uncle_en_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\buncle(?:'s|’s|s)?\b").expect("valid uncle regex"))
+}
+
+fn years_later_src_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?:\d+|数|十|百|千|何)[ヶか]?年後")
+            .expect("valid years later src regex")
+    })
+}
+
+fn years_ago_src_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?:\d+|数|十|百|千|何)[ヶか]?年前")
+            .expect("valid years ago src regex")
+    })
+}
+
+fn en_years_ago_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:\d+|a\s+few|several|many|some|ten|hundred|thousand)\s+years?\s+ago\b")
+            .expect("valid en years ago regex")
+    })
+}
+
+fn en_years_future_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:\d+|a\s+few|several|many|some|ten|hundred|thousand)\s+years?\s+(?:later|in\s+the\s+future|from\s+now)\b")
+            .expect("valid en years future regex")
+    })
+}
+
+fn is_blood_uncle_context(src_jp: &str, glossary: &[GlossaryEntry]) -> bool {
+    const KINSHIP_SRC_CUES: &[&str] = &[
+        "叔父", "伯父", "甥", "姪", "義理", "親戚", "家族", "父の弟", "父の兄", "母の弟", "母の兄",
+        "おじの", "おじは", "いとこ",
+    ];
+    if KINSHIP_SRC_CUES.iter().any(|kw| src_jp.contains(kw)) {
+        return true;
+    }
+    glossary.iter().any(|g| {
+        let note_l = g.note.to_ascii_lowercase();
+        let dst_l = g.dst.to_ascii_lowercase();
+        (g.src.contains("叔父") || g.src.contains("伯父") || g.src.contains("おじ"))
+            && (dst_l.contains("uncle") || note_l.contains("uncle"))
+    })
+}
+
 fn trailing_repeated_digit_run_after_dot(src_trimmed: &str) -> Option<&str> {
     let end = src_trimmed.len();
     let mut chars_rev = src_trimmed.char_indices().rev();
@@ -661,6 +719,55 @@ pub fn lint_pair(
         });
     }
 
+    // 5. Неродственный `おじさん` -> "uncle" (без маркеров кровного родства в реплике/глоссарии)
+    if non_relative_ojisan_src_regex().is_match(src_jp)
+        && uncle_en_regex().is_match(&cur_text)
+        && !is_blood_uncle_context(src_jp, glossary)
+    {
+        needs_retry = true;
+        issues.push(QaIssue {
+            kind: QaKind::StyleBan,
+            rule_id: "ojisan_non_relative_uncle".to_string(),
+            message: "Некровный `おじさん` переведён как 'uncle' — предпочтительнее 'mister'/'old man'/'sir'"
+                .to_string(),
+            fixed: false,
+            hint_for_retry: Some(
+                "おじさん here is a stranger/older man, NOT a blood relative — use 'mister', 'old man', 'guy', or 'sir', never 'uncle'."
+                    .to_string(),
+            ),
+        });
+    }
+
+    // 6. Инверсия направления времени (`N年後` -> "years ago" или `N年前` -> "years later/in the future")
+    let src_has_later = years_later_src_regex().is_match(src_jp);
+    let src_has_ago = years_ago_src_regex().is_match(src_jp);
+    if src_has_later && !src_has_ago && en_years_ago_regex().is_match(&cur_text) {
+        needs_retry = true;
+        issues.push(QaIssue {
+            kind: QaKind::GrammarAnchor,
+            rule_id: "temporal_direction_flip".to_string(),
+            message: "Перепутано направление времени: `〜年後` переведено как 'years ago'".to_string(),
+            fixed: false,
+            hint_for_retry: Some(
+                "The source says `〜年後` (years LATER / in the future / from now), NOT 'years ago'!"
+                    .to_string(),
+            ),
+        });
+    } else if src_has_ago && !src_has_later && en_years_future_regex().is_match(&cur_text) {
+        needs_retry = true;
+        issues.push(QaIssue {
+            kind: QaKind::GrammarAnchor,
+            rule_id: "temporal_direction_flip".to_string(),
+            message: "Перепутано направление времени: `〜年前` переведено как 'years later/in the future'"
+                .to_string(),
+            fixed: false,
+            hint_for_retry: Some(
+                "The source says `〜年前` (years AGO / before), NOT 'years later' or 'in the future'!"
+                    .to_string(),
+            ),
+        });
+    }
+
     QaResult {
         text: cur_text,
         issues,
@@ -792,5 +899,99 @@ mod tests {
             let r = lint_pair(src, en, &[], canon);
             assert_eq!(r.text, en, "must not mutate legitimate number in `{src}` => `{en}`");
         }
+    }
+
+    #[test]
+    fn lint_pair_flags_non_relative_ojisan_uncle_and_temporal_direction_flips() {
+        let canon = builtin_canon_en();
+
+        // Non-relative おじさん => uncle triggers retry with crisp hint
+        let oj1 = lint_pair(
+            "今日陽子は本物のタイムトラベラーのおじさんに会いました",
+            "Today, Yooko met a real time traveler uncle.",
+            &[],
+            canon,
+        );
+        assert!(oj1.needs_retry);
+        assert!(oj1
+            .issues
+            .iter()
+            .any(|i| i.rule_id == "ojisan_non_relative_uncle"));
+
+        // Non-uncle renderings pass cleanly
+        let oj_ok = lint_pair(
+            "今日陽子は本物のタイムトラベラーのおじさんに会いました",
+            "Today, Yooko met a real time traveler old man.",
+            &[],
+            canon,
+        );
+        assert!(!oj_ok.needs_retry);
+
+        // Blood-relative kinship cue or glossary lock suppresses the flag
+        let oj_kin = lint_pair("叔父のおじさんが来たよ", "Uncle came over.", &[], canon);
+        assert!(!oj_kin
+            .issues
+            .iter()
+            .any(|i| i.rule_id == "ojisan_non_relative_uncle"));
+
+        let uncle_glossary = [GlossaryEntry {
+            src: "叔父さん".into(),
+            dst: "Uncle".into(),
+            note: "blood uncle".into(),
+        }];
+        let oj_gl = lint_pair("おじさんが来たよ", "Uncle came over.", &uncle_glossary, canon);
+        assert!(!oj_gl
+            .issues
+            .iter()
+            .any(|i| i.rule_id == "ojisan_non_relative_uncle"));
+
+        // Temporal flip: N年後 => years ago
+        let tf1 = lint_pair(
+            "現在から言えば35年後に撮られた写真です",
+            "It's a photo taken 35 years ago from the present.",
+            &[],
+            canon,
+        );
+        assert!(tf1.needs_retry);
+        assert!(tf1
+            .issues
+            .iter()
+            .any(|i| i.rule_id == "temporal_direction_flip"));
+
+        // Temporal flip: N年前 => years later / in the future
+        let tf2 = lint_pair(
+            "44年前に起きた事です",
+            "It happened 44 years in the future.",
+            &[],
+            canon,
+        );
+        assert!(tf2.needs_retry);
+        assert!(tf2
+            .issues
+            .iter()
+            .any(|i| i.rule_id == "temporal_direction_flip"));
+
+        // Correct directions and mixed both-direction sentences stay clean
+        let tf_ok1 = lint_pair(
+            "現在から言えば35年後に撮られた写真です",
+            "It's a photo taken 35 years in the future from the present.",
+            &[],
+            canon,
+        );
+        assert!(!tf_ok1.needs_retry);
+        let tf_ok2 = lint_pair(
+            "ここは1976年、44年前ですね",
+            "This is 1976, so that's 44 years ago.",
+            &[],
+            canon,
+        );
+        assert!(!tf_ok2.needs_retry);
+        let tf_mixed = lint_pair(
+            "10年前から20年後まで",
+            "From 10 years ago to 20 years later.",
+            &[],
+            canon,
+        );
+        assert!(!tf_mixed.needs_retry);
     }
 }

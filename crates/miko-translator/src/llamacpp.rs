@@ -298,12 +298,15 @@ fn available_ram(s: &crate::gpu::Sample) -> Option<u64> {
 
 // Reserve headroom for Windows as well. Estimate conservatively and remeasure
 // after the single permitted adjustment; never walk through all layer counts.
+// A 256 MiB tolerance avoids restarting a healthy `moe=19` launch for a ~138 MiB
+// boot-margin dip (e.g. 1910 MiB free vs 2048 MiB target) while still bumping
+// whenever free VRAM falls to <= 1792 MiB at a 2048 MiB target.
 fn extra_layers(target: u32, free: Option<u64>, ram: Option<u64>) -> u32 {
     let (Some(free), Some(ram)) = (free, ram) else {
         return 0;
     };
     let deficit = u64::from(target).saturating_sub(free);
-    if deficit < 128 {
+    if deficit < 256 {
         return 0;
     }
     deficit
@@ -600,6 +603,18 @@ impl LlamaCppManager {
             .unwrap_or_else(|e| e.into_inner())
             .stats
             .clone()
+    }
+
+    /// Returns `(free_after_mib, cpu_moe, projector_on_cpu)` for concise memory summary logs.
+    pub fn runtime_memory_summary(&self) -> (Option<u64>, u32, bool) {
+        let stats = self.load_stats();
+        let projector_on_cpu = self
+            .running
+            .try_lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|p| p.projector_on_cpu))
+            .unwrap_or(false);
+        (stats.free_after_mib, stats.cpu_moe, projector_on_cpu)
     }
 
     pub fn inference_stats(&self) -> LlamaInferenceStats {
@@ -1552,8 +1567,16 @@ impl LlamaCppManager {
                 "Повторный запуск автоматического MoE-профиля после нехватки видеопамяти (--moe-cache-mib 0)"
             );
         }
-        let (default_cache_ram_mib, default_ctx_checkpoints) =
-            recommended_cache_budget(total_bytes, boot_mem.ram_total_mib);
+        let (default_cache_ram_mib, default_ctx_checkpoints) = recommended_cache_budget(
+            total_bytes,
+            boot_mem.ram_total_mib,
+            available_ram(&boot_mem),
+        );
+        let use_load_mode_none = should_use_load_mode_none(
+            prof.is_moe,
+            eff_moe,
+            available_ram(&boot_mem),
+        );
         let mut caps = LlamaSpawnCapabilities {
             reserve_mib: effective_reserve_mib,
             use_fit_flags: true,
@@ -1566,6 +1589,7 @@ impl LlamaCppManager {
             has_projector: projector.is_some(),
             image_max_tokens: projector.is_some().then_some(560),
             no_mmproj_offload: prefer_cpu_mmproj,
+            use_load_mode_none,
             use_log_file: log_path.is_some(),
         };
         let mut tried_extra_moe_offload = false;
@@ -1751,6 +1775,13 @@ impl LlamaCppManager {
                             && (low_log.contains("cache-ram") || low_log.contains("-cram"))
                         {
                             caps.cache_ram_mib = None;
+                            retry_with_adjusted_caps = true;
+                            break;
+                        }
+                        if caps.use_load_mode_none
+                            && (low_log.contains("load-mode") || low_log.contains("-lm"))
+                        {
+                            caps.use_load_mode_none = false;
                             retry_with_adjusted_caps = true;
                             break;
                         }
@@ -2079,15 +2110,37 @@ pub(crate) fn should_offload_mmproj_to_cpu(
     false
 }
 
-/// Подбирает объём `--cache-ram` и число `--ctx-checkpoints` по размеру модели и ОЗУ,
+/// Подбирает объём `--cache-ram` и число `--ctx-checkpoints` по размеру модели, общему и свободному ОЗУ,
 /// чтобы чекпоинты конца страницы не стирали кэш общей системной инструкции (`pos_max ~ 1941`).
-pub(crate) fn recommended_cache_budget(total_bytes: u64, ram_total_mib: Option<u64>) -> (u32, u32) {
+/// При здоровом свободном ОЗУ (`>= 18 ГиБ` до загрузки) поднимает `--cache-ram` до `1536 МиБ`,
+/// снижая вытеснение prompt-кэша на вычитке без давления на 32 ГБ хост.
+pub(crate) fn recommended_cache_budget(
+    total_bytes: u64,
+    ram_total_mib: Option<u64>,
+    ram_free_mib: Option<u64>,
+) -> (u32, u32) {
     let tight_ram = ram_total_mib.is_none_or(|t| t <= 36_864) && total_bytes > 21_500_000_000;
     if tight_ram {
-        (1024, 3)
+        let cache_ram = if ram_free_mib.is_some_and(|f| f >= 18_432) {
+            1536
+        } else {
+            1024
+        };
+        (cache_ram, 3)
     } else {
         (2048, 4)
     }
+}
+
+/// Включает `--load-mode none` только для MoE-моделей с CPU-оффлоадом при большом запасе свободного ОЗУ
+/// (`>= 20 ГиБ` до загрузки), чтобы убрать предупреждение `mmap`+CPU overrides и холодный page-in на 1-м запросе,
+/// не рискуя свопом при запущенном браузере / нехватке ОЗУ.
+pub(crate) fn should_use_load_mode_none(
+    is_moe: bool,
+    eff_moe: u32,
+    ram_free_mib: Option<u64>,
+) -> bool {
+    is_moe && eff_moe > 0 && ram_free_mib.is_some_and(|f| f >= 20_480)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2103,6 +2156,7 @@ pub(crate) struct LlamaSpawnCapabilities {
     pub has_projector: bool,
     pub image_max_tokens: Option<u32>,
     pub no_mmproj_offload: bool,
+    pub use_load_mode_none: bool,
     pub use_log_file: bool,
 }
 
@@ -2244,6 +2298,9 @@ pub(crate) fn build_llama_server_args(
     );
 
     if is_moe && eff_moe > 0 {
+        if caps.use_load_mode_none {
+            args.extend(["--load-mode", "none"].into_iter().map(OsString::from));
+        }
         args.push(OsString::from("--n-cpu-moe"));
         args.push(OsString::from(eff_moe.to_string()));
         if let Some(cache_mib) = caps.moe_cache_mib {
@@ -2639,6 +2696,7 @@ mod tests {
                 has_projector: false,
                 image_max_tokens: None,
                 no_mmproj_offload: false,
+                use_load_mode_none: false,
                 use_log_file: true,
             },
         )
@@ -2655,6 +2713,7 @@ mod tests {
         assert!(dense_args.windows(2).any(|w| w == ["--cache-ram", "1024"]));
         assert!(dense_args.windows(2).any(|w| w == ["--ctx-checkpoints", "3"]));
         assert!(!dense_args.iter().any(|s| s == "--spec-type"));
+        assert!(!dense_args.iter().any(|s| s == "--load-mode"));
         assert!(dense_args.windows(2).any(|w| w == ["-b", "2048"]));
         assert!(dense_args.windows(2).any(|w| w == ["-ub", "512"]));
         assert!(!dense_args.iter().any(|s| s == "--image-max-tokens" || s == "--no-mmproj-offload"));
@@ -2685,6 +2744,7 @@ mod tests {
                 has_projector: true,
                 image_max_tokens: Some(560),
                 no_mmproj_offload: true,
+                use_load_mode_none: true,
                 use_log_file: false,
             },
         )
@@ -2695,16 +2755,31 @@ mod tests {
         assert!(moe_args.windows(2).any(|w| w == ["-fit", "off"]));
         assert!(!moe_args.iter().any(|w| w == "-fitt" || w == "--fit-ctx"));
         assert!(!moe_args.iter().any(|w| w == "--spec-type"));
+        assert!(moe_args.windows(2).any(|w| w == ["--load-mode", "none"]));
         assert!(moe_args.windows(2).any(|w| w == ["--cache-ram", "2048"]));
         assert!(moe_args.windows(2).any(|w| w == ["--ctx-checkpoints", "4"]));
-        assert_eq!(recommended_cache_budget(25_200_000_000, Some(31_863)), (1024, 3));
-        assert_eq!(recommended_cache_budget(18_000_000_000, Some(31_863)), (2048, 4));
-        assert_eq!(recommended_cache_budget(25_200_000_000, Some(65_536)), (2048, 4));
+        assert_eq!(recommended_cache_budget(25_200_000_000, Some(31_863), Some(14_000)), (1024, 3));
+        assert_eq!(recommended_cache_budget(25_200_000_000, Some(31_863), None), (1024, 3));
+        assert_eq!(recommended_cache_budget(22_640_000_000, Some(31_863), Some(18_432)), (1536, 3));
+        assert_eq!(recommended_cache_budget(22_640_000_000, Some(31_863), Some(20_848)), (1536, 3));
+        assert_eq!(recommended_cache_budget(18_000_000_000, Some(31_863), Some(14_000)), (2048, 4));
+        assert_eq!(recommended_cache_budget(25_200_000_000, Some(65_536), Some(40_000)), (2048, 4));
+        assert!(should_use_load_mode_none(true, 19, Some(20_480)));
+        assert!(should_use_load_mode_none(true, 19, Some(22_000)));
+        assert!(!should_use_load_mode_none(true, 19, Some(20_479)));
+        assert!(!should_use_load_mode_none(true, 19, Some(14_000)));
+        assert!(!should_use_load_mode_none(true, 19, None));
+        assert!(!should_use_load_mode_none(true, 0, Some(24_000)));
+        assert!(!should_use_load_mode_none(false, 19, Some(24_000)));
         assert!(!should_offload_mmproj_to_cpu(true, 22_640_000_000, true, Some(16_303), Some(18_000)));
         assert!(!should_offload_mmproj_to_cpu(false, 25_200_000_000, true, Some(16_303), Some(18_000)));
         assert!(!should_offload_mmproj_to_cpu(true, 12_000_000_000, true, Some(16_303), Some(18_000)));
         assert!(!should_offload_mmproj_to_cpu(true, 22_640_000_000, true, Some(24_576), Some(18_000)));
         assert!(!should_offload_mmproj_to_cpu(true, 22_640_000_000, true, Some(16_303), Some(2_048)));
+        assert_eq!(extra_layers(2048, Some(1910), Some(10_981)), 0);
+        assert_eq!(extra_layers(2048, Some(1793), Some(10_981)), 0);
+        assert_eq!(extra_layers(2048, Some(1792), Some(10_981)), 1);
+        assert_eq!(extra_layers(2048, Some(900), Some(8192)), 2);
         assert_eq!(extra_layers(4096, Some(900), Some(8192)), 4);
         assert_eq!(extra_layers(4096, Some(900), Some(3100)), 1);
         assert_eq!(extra_layers(4096, Some(900), Some(1200)), 0);
@@ -2737,6 +2812,7 @@ mod tests {
                 has_projector: false,
                 image_max_tokens: None,
                 no_mmproj_offload: false,
+                use_load_mode_none: false,
                 use_log_file: false,
             },
         )
