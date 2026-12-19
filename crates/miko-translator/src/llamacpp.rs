@@ -377,11 +377,11 @@ impl From<String> for LaunchError {
     }
 }
 
-// On an automatic retry don't immediately recreate the same critical VRAM
-// conditions. This is GPU cache for experts already in RAM, so shrinking it
-// doesn't move additional weights into scarce system memory.
+// On 16 GiB GPUs the CPU-offloaded MoE auto profile keeps `--moe-cache-mib` at 0 by default:
+// empirical RTX 5070 Ti telemetry showed `moe_cache_mib=0` frees ~2.1 GiB VRAM for GPU `mmproj`
+// (avoiding ~15 s/image CPU vision encoding) while maintaining 44.8–46.2 tok/s decode.
 fn moe_cache_mib(reserve_mib: u32, automatic: bool, pressure_retry: bool) -> u32 {
-    if automatic && pressure_retry {
+    if automatic || pressure_retry {
         0
     } else {
         4096u32.saturating_sub(reserve_mib).min(2048)
@@ -460,6 +460,7 @@ fn can_reuse_running_meta(existing: &RunningServerMeta<'_>, req: &ReuseRequest<'
         req.base_moe,
         req.n_cpu_moe_override,
         existing.projector.is_some() && !existing.projector_on_cpu,
+        moe_cache_mib(req.reserve_mib, req.auto_moe, false),
     );
     let moe_compatible = existing.planned_moe == expected_moe_for_existing
         || (!req.want_vision
@@ -1471,8 +1472,9 @@ impl LlamaCppManager {
         }
 
         // Sample RAM/VRAM after teardown so an evicted model does not depress available RAM
-        // and force `mmproj` onto VRAM on the replacement launch.
+        // on the replacement launch.
         let boot_mem = crate::gpu::sample();
+        let cache_mib = moe_cache_mib(reserve_mib, auto_moe, pressure_retry);
         let prefer_cpu_mmproj = should_offload_mmproj_to_cpu(
             prof.is_moe,
             total_bytes,
@@ -1485,6 +1487,7 @@ impl LlamaCppManager {
             base_moe,
             n_cpu_moe_override,
             projector.is_some() && !prefer_cpu_mmproj,
+            cache_mib,
         );
         let mut eff_moe = planned_moe;
         let key = tuned_moe_key(
@@ -1543,11 +1546,10 @@ impl LlamaCppManager {
             .map(|n| (n.get() / 2).clamp(4, 8))
             .unwrap_or(6);
 
-        let cache_mib = moe_cache_mib(reserve_mib, auto_moe, pressure_retry);
         if auto_moe && pressure_retry && reserve_mib < 4096 {
             tracing::warn!(
                 reserve_mib,
-                "После нехватки видеопамяти отключён GPU-кэш экспертов MoE"
+                "Повторный запуск автоматического MoE-профиля после нехватки видеопамяти (--moe-cache-mib 0)"
             );
         }
         let (default_cache_ram_mib, default_ctx_checkpoints) =
@@ -1910,6 +1912,7 @@ impl LlamaCppManager {
                         base_moe,
                         n_cpu_moe_override,
                         projector.is_some() && !save_on_cpu,
+                        cache_mib,
                     );
                     let save_key = tuned_moe_key(
                         &model_path,
@@ -2045,36 +2048,35 @@ pub(crate) fn should_release_onnx_for_reused_server(free_mib: Option<u64>) -> bo
     crate::gpu::pressure(free_mib) != crate::gpu::Pressure::Normal
 }
 
-/// Добавляет +1 слой CPU-оффлоада для MoE-модели при подключении `mmproj`,
-/// чтобы на 16 ГБ VRAM оставался запас под проектор зрения и буфер картинки.
+/// Добавляет +1 слой CPU-оффлоада для MoE-модели при подключении GPU-`mmproj`,
+/// только когда также включён ненулевой GPU-кэш экспертов (`moe_cache_mib > 0`).
+/// При `moe_cache_mib == 0` освободившихся ~2.1 ГБ VRAM достаточно под `mmproj` без лишнего CPU-слоя.
 pub(crate) fn effective_n_cpu_moe_for_launch(
     is_moe: bool,
     base_moe: u32,
     override_n: u32,
     has_projector: bool,
+    moe_cache_mib: u32,
 ) -> u32 {
-    if has_projector && is_moe && base_moe > 0 && override_n == 0 {
+    if has_projector && is_moe && base_moe > 0 && override_n == 0 && moe_cache_mib > 0 {
         base_moe.saturating_add(1).min(128)
     } else {
         base_moe
     }
 }
 
-/// Для тяжёлых MoE-моделей (`>= 20 ГБ`, например Gemma 4 26B-A4B Q6_K/Q8_0) на 16 ГБ VRAM
-/// выгоднее держать проектор зрения `mmproj` (~0.75 ГБ) в ОЗУ (`--no-mmproj-offload`):
-/// это освобождает ~0.8–1.0 ГБ VRAM под дополнительные слои MoE на GPU и убирает лишние перезапуски.
+/// По умолчанию держим `mmproj` на GPU: на RTX 5070 Ti при `--moe-cache-mib 0` проектор помещается
+/// в VRAM (~1.9–2.3 ГБ запаса), тогда как `--no-mmproj-offload` замедляет обработку каждой страницы
+/// на CPU до ~15–16 с (~99 tok/s ввод вместо ~1000 tok/s). Откат на CPU-`mmproj` остаётся
+/// в цикле автоподбора запуска только если фактической VRAM не хватило (< 1024 МиБ).
 pub(crate) fn should_offload_mmproj_to_cpu(
-    is_moe: bool,
-    total_bytes: u64,
-    has_projector: bool,
-    vram_total_mib: Option<u64>,
-    ram_free_mib: Option<u64>,
+    _is_moe: bool,
+    _total_bytes: u64,
+    _has_projector: bool,
+    _vram_total_mib: Option<u64>,
+    _ram_free_mib: Option<u64>,
 ) -> bool {
-    is_moe
-        && has_projector
-        && total_bytes >= 20_000_000_000
-        && vram_total_mib.is_none_or(|t| t <= 17_408)
-        && ram_free_mib.is_none_or(|r| r >= 4096)
+    false
 }
 
 /// Подбирает объём `--cache-ram` и число `--ctx-checkpoints` по размеру модели и ОЗУ,
@@ -2324,12 +2326,23 @@ mod tests {
     }
 
     #[test]
-    fn critical_vram_retry_reduces_expert_cache_only_for_automatic_profiles() {
-        assert_eq!(moe_cache_mib(2048, true, false), 2048);
-        assert_eq!(moe_cache_mib(3072, true, false), 1024);
+    fn auto_moe_disables_expert_cache_and_keeps_mmproj_on_gpu() {
+        assert_eq!(moe_cache_mib(2048, true, false), 0);
+        assert_eq!(moe_cache_mib(3072, true, false), 0);
         assert_eq!(moe_cache_mib(4096, true, false), 0);
         assert_eq!(moe_cache_mib(2048, true, true), 0);
-        assert_eq!(moe_cache_mib(2048, false, true), 2048);
+        // Manual (non-automatic) profiles keep 4096 - reserve_mib unless pressure retry zeroes it
+        assert_eq!(moe_cache_mib(2048, false, false), 2048);
+        assert_eq!(moe_cache_mib(3072, false, false), 1024);
+        assert_eq!(moe_cache_mib(2048, false, true), 0);
+        // Never default mmproj to CPU (runtime fallback still handles <1024 MiB VRAM)
+        assert!(!should_offload_mmproj_to_cpu(
+            true,
+            22_640_000_000,
+            true,
+            Some(16_303),
+            Some(18_000)
+        ));
     }
 
     #[tokio::test]
@@ -2480,11 +2493,13 @@ mod tests {
             resolved_split.file_name().and_then(|s| s.to_str()),
             Some("gemma-4-26B-A4B-Heretic-Stable.mmproj-q8_0.gguf")
         );
-        // Effective MoE offload reserves headroom for mmproj only when auto-managed
-        assert_eq!(effective_n_cpu_moe_for_launch(true, 20, 0, false), 20);
-        assert_eq!(effective_n_cpu_moe_for_launch(true, 20, 0, true), 21);
-        assert_eq!(effective_n_cpu_moe_for_launch(true, 20, 18, true), 20);
-        assert_eq!(effective_n_cpu_moe_for_launch(false, 0, 0, true), 0);
+        // Effective MoE offload avoids wasting +1 CPU layer when moe_cache_mib == 0,
+        // and only reserves +1 layer when an explicit GPU expert cache is also active.
+        assert_eq!(effective_n_cpu_moe_for_launch(true, 20, 0, false, 0), 20);
+        assert_eq!(effective_n_cpu_moe_for_launch(true, 20, 0, true, 0), 20);
+        assert_eq!(effective_n_cpu_moe_for_launch(true, 20, 0, true, 1024), 21);
+        assert_eq!(effective_n_cpu_moe_for_launch(true, 20, 18, true, 1024), 20);
+        assert_eq!(effective_n_cpu_moe_for_launch(false, 0, 0, true, 1024), 0);
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -2685,7 +2700,7 @@ mod tests {
         assert_eq!(recommended_cache_budget(25_200_000_000, Some(31_863)), (1024, 3));
         assert_eq!(recommended_cache_budget(18_000_000_000, Some(31_863)), (2048, 4));
         assert_eq!(recommended_cache_budget(25_200_000_000, Some(65_536)), (2048, 4));
-        assert!(should_offload_mmproj_to_cpu(true, 22_640_000_000, true, Some(16_303), Some(18_000)));
+        assert!(!should_offload_mmproj_to_cpu(true, 22_640_000_000, true, Some(16_303), Some(18_000)));
         assert!(!should_offload_mmproj_to_cpu(false, 25_200_000_000, true, Some(16_303), Some(18_000)));
         assert!(!should_offload_mmproj_to_cpu(true, 12_000_000_000, true, Some(16_303), Some(18_000)));
         assert!(!should_offload_mmproj_to_cpu(true, 22_640_000_000, true, Some(24_576), Some(18_000)));
@@ -2786,15 +2801,21 @@ mod tests {
         };
         assert!(can_reuse_running_meta(&prewarmed_cpu, &req_vision));
 
-        // GPU-mmproj server uses base_moe + 1 (20) and is also reused without restart
+        // GPU-mmproj server stays at base_moe (19) when moe_cache_mib == 0 and is reused without restart
         let resident_gpu = RunningServerMeta {
             projector_on_cpu: false,
-            planned_moe: 20,
+            planned_moe: 19,
             ..prewarmed_cpu
         };
         assert!(can_reuse_running_meta(&resident_gpu, &req_vision));
 
-        // Mismatched planned_moe for CPU-mmproj must still restart
+        // Mismatched planned_moe for GPU-mmproj (e.g. old 20) or CPU-mmproj must still restart
+        let mismatched_gpu = RunningServerMeta {
+            projector_on_cpu: false,
+            planned_moe: 20,
+            ..prewarmed_cpu
+        };
+        assert!(!can_reuse_running_meta(&mismatched_gpu, &req_vision));
         let mismatched_cpu = RunningServerMeta {
             projector_on_cpu: true,
             planned_moe: 20,

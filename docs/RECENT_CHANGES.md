@@ -11,6 +11,21 @@
 
 ## Последние изменения
 
+### 2026-12-19 · v7.4.3 (pending commit) — GPU `mmproj` + `--moe-cache-mib 0` (возврат ~1000+ tok/s ввода при ~43–45 tok/s генерации) и полировка QA-линтера
+
+- **Профиль памяти для тяжёлых MoE-моделей (`crates/miko-translator/src/llamacpp.rs`):**
+  - По итогам живого прогона после `0e2926e` выявлены две причины регрессии (`99.4 ток/с` ввода и `starts: 2`): `--no-mmproj-offload` кодировал каждую картинку на CPU по `~14.6–16.2 с`, а снижение `llamacpp_reserve_mib` до `2048` удвоило `moe_cache_mib` до `2048 МиБ` и вызвало OOM на старте #1 (`765 МиБ`). При `moe_cache_mib = 0` освободилось `~2.1 ГБ` VRAM при прежней генерации `43.3–46.2 ток/с`.
+  - В `moe_cache_mib` для автоматических MoE-профилей по умолчанию возвращается `0` (ручные профили сохраняют `4096 - reserve_mib`, сбрасываясь в `0` при повторе после нехватки VRAM).
+  - `should_offload_mmproj_to_cpu` возвращает `false` (проектор `mmproj` снова работает на GPU; откат на CPU `--no-mmproj-offload` остаётся в цикле автоподбора при реальном сбое или `< 1024 МиБ` VRAM).
+  - В `effective_n_cpu_moe_for_launch` добавлен параметр `moe_cache_mib`: лишний `+1` слой CPU-оффлоада добавляется только при `moe_cache_mib > 0` (`26B-A4B ARA v2 Q6_K` остаётся на `moe=19` с GPU `mmproj`). `can_reuse_running_meta` и `save_planned_moe` согласованы с `moe_cache_mib`; `device_lease`, `Pressure::Critical`, `TunedMoeKey` и отключение `mtp_drafter_for` при `eff_moe > 0` сохранены, `--load-mode` не менялся.
+  - Тесты: переименован и обновлён `auto_moe_disables_expert_cache_and_keeps_mmproj_on_gpu`, обновлены `test_list_and_resolve_gguf_splits_excluding_auxiliary`, `test_build_llama_server_args_uses_fit_auto_and_safe_fallback`, `reuse_keeps_prewarmed_cpu_mmproj_and_gpu_mmproj_servers`.
+- **Полировка QA-линтера (`crates/miko-translator/src/qa_lint.rs`):**
+  - В `sanitize_english_nonwords_and_ocr_artifacts` добавлена нормализация японских угловых кавычек (`「」「『』` → `"`) только в английском выводе (`rule_id: "cjk_quote_brackets"`).
+  - Добавлен pure-Rust помощник `trailing_repeated_digit_run_after_dot` (`rule_id: "ocr_title_repeated_digits"`): срезает паразитный хвост повторяющихся одинаковых цифр (`>= 3`) после разделителя `・`/`･` на заголовках (например `・333`), не затрагивая обычные числа (`2020 AD`, `1000 yen`, `Chapter 3`, `Vol. 111`, `・12`, `・123`).
+  - Тест: `lint_pair_normalizes_cjk_quotes_and_strips_repeated_title_digits`.
+- **Сборка release:** Пересобран `target/release/miko-studio-rs.exe` (`2026-12-19 15:28:56 +03:00`, `24 999 424 B`).
+- **Проверка:** `cargo clippy --workspace --all-targets -- -D warnings` (0 предупреждений, `5.01s`), `cargo test --workspace` (241 passed, 0 failed, 4 ignored), `node crates/miko-server/tests/reliability-ui.cjs` (OK), `cargo build --release -p miko-server` (`34.25s`, OK), `--self-check` (`SELF_CHECK OK | version=7.4.3 | startup_ms=12 | ui_exists=true | fonts=7 | onnx_models=6 | db_glossary=0`).
+
 ### 2026-12-19 · v7.4.3 (uncommitted) — P0: стабильный reuse prewarmed `llama-server` с изоляцией CPU/GPU `mmproj`, P1: плотная группировка вычитки на `8192` ctx и честный учёт пропусков целевого языка, P2: 1-кандзи имена, OCR-цензура и `はぁ?!` QA lint
 
 - **P0 — Устранён лишний перезапуск прогретого `llama-server` и разделён кэш `history.tuned` (`crates/miko-translator/src/llamacpp.rs`):**

@@ -346,6 +346,41 @@ fn phew_question_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?i)\bphew([?？!！]+)").expect("valid phew question regex"))
 }
 
+fn trailing_repeated_digit_run_after_dot(src_trimmed: &str) -> Option<&str> {
+    let end = src_trimmed.len();
+    let mut chars_rev = src_trimmed.char_indices().rev();
+    let (_, last_ch) = chars_rev.next()?;
+    if !last_ch.is_ascii_digit() {
+        return None;
+    }
+    let mut run_start = end - last_ch.len_utf8();
+    let mut run_len = 1usize;
+    let mut prev_ch = None;
+    for (idx, ch) in chars_rev {
+        if ch == last_ch {
+            run_start = idx;
+            run_len += 1;
+        } else {
+            prev_ch = Some((idx, ch));
+            break;
+        }
+    }
+    if run_len < 3 {
+        return None;
+    }
+    let (prev_idx, ch) = prev_ch?;
+    let before = if ch.is_whitespace() {
+        src_trimmed[..prev_idx].trim_end()
+    } else {
+        src_trimmed[..run_start].trim_end()
+    };
+    if before.ends_with(['・', '･']) {
+        Some(&src_trimmed[run_start..end])
+    } else {
+        None
+    }
+}
+
 fn sanitize_english_nonwords_and_ocr_artifacts(
     src_jp: &str,
     cur_text: &mut String,
@@ -410,6 +445,37 @@ fn sanitize_english_nonwords_and_ocr_artifacts(
                 fixed: true,
                 hint_for_retry: None,
             });
+        }
+    }
+
+    // Нормализуем японские угловые кавычки (`「」「『』`) в английские `"` (например `「Since ..."` -> `"Since ..."`).
+    if cur_text.contains(['「', '」', '『', '』']) {
+        *cur_text = cur_text.replace(['「', '」', '『', '』'], "\"");
+        issues.push(QaIssue {
+            kind: QaKind::StyleBan,
+            rule_id: "cjk_quote_brackets".to_string(),
+            message: "Заменены японские угловые кавычки на английские кавычки \"".to_string(),
+            fixed: true,
+            hint_for_retry: None,
+        });
+    }
+
+    // Убираем паразитный хвост повторяющихся цифр после `・` на заголовках (например `時をかけるるリリコン・333` -> `...Time`).
+    if let Some(digit_run) = trailing_repeated_digit_run_after_dot(src_trimmed) {
+        if let Some(without_digits) = cur_text.trim_end().strip_suffix(digit_run) {
+            let trimmed_before = without_digits
+                .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '・' | '･' | '-' | '—' | '–' | ':'))
+                .trim_end();
+            if !trimmed_before.is_empty() {
+                *cur_text = trimmed_before.to_string();
+                issues.push(QaIssue {
+                    kind: QaKind::StyleBan,
+                    rule_id: "ocr_title_repeated_digits".to_string(),
+                    message: "Удалён паразитный повтор цифр после разделителя `・` в заголовке".to_string(),
+                    fixed: true,
+                    hint_for_retry: None,
+                });
+            }
         }
     }
 }
@@ -675,5 +741,56 @@ mod tests {
         // Normal sentence containing `まここ` inside `そのままここに` must NOT trigger
         let benign = crate::match_canon(canon, &["そのままここに置いてね".to_string()]);
         assert!(!benign.iter().any(|e| e.id == "anatomy_manko"));
+    }
+
+    #[test]
+    fn lint_pair_normalizes_cjk_quotes_and_strips_repeated_title_digits() {
+        let canon = builtin_canon_en();
+
+        // CJK quote normalization (mixed and paired)
+        let q1 = lint_pair(
+            "「アナタがロリコンで…」",
+            "「Since you're a lolicon, catch your eye.\"",
+            &[],
+            canon,
+        );
+        assert_eq!(q1.text, "\"Since you're a lolicon, catch your eye.\"");
+        assert!(!q1.needs_retry);
+        assert!(q1.issues.iter().any(|i| i.rule_id == "cjk_quote_brackets" && i.fixed));
+
+        let q2 = lint_pair("『こんにちは』", "『hello』", &[], canon);
+        assert_eq!(q2.text, "\"hello\"");
+
+        // Trailing repeated digits after middle dot (`・`/`･`)
+        let d1 = lint_pair(
+            "時をかけるるリリコン・333",
+            "The Lolicon Who Leaps Through Time 333",
+            &[],
+            canon,
+        );
+        assert_eq!(d1.text, "The Lolicon Who Leaps Through Time");
+        assert!(!d1.needs_retry);
+        assert!(d1.issues.iter().any(|i| i.rule_id == "ocr_title_repeated_digits" && i.fixed));
+
+        let d2 = lint_pair(
+            "時をかけるロリコン･ 2222",
+            "The Time-Traveling Lolicon - 2222",
+            &[],
+            canon,
+        );
+        assert_eq!(d2.text, "The Time-Traveling Lolicon");
+
+        // Negative cases: legitimate numbers must remain untouched
+        for (src, en) in [
+            ("西暦2020年現代", "Present Day, 2020 AD"),
+            ("1000円", "1000 yen"),
+            ("第3話", "Chapter 3"),
+            ("Vol. 111", "Vol. 111"),
+            ("タイトル・12", "Title 12"),
+            ("タイトル・123", "Title 123"),
+        ] {
+            let r = lint_pair(src, en, &[], canon);
+            assert_eq!(r.text, en, "must not mutate legitimate number in `{src}` => `{en}`");
+        }
     }
 }
