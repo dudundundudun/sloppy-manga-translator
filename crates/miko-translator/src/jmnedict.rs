@@ -154,6 +154,80 @@ fn self_intro_kanji_regex() -> &'static Regex {
     })
 }
 
+/// Проверенные чтения частых 1-иероглифных личных имён, отсутствующих в сжатом `jmnedict_names.tsv.gz`.
+/// Используются только при >= 3 вхождениях с именным суффиксом `ちゃん`/`くん`/`君`.
+const COMMON_SINGLE_KANJI_GIVEN_NAMES: &[(&str, &str)] = &[
+    ("苺", "Ichigo"),
+    ("葵", "Aoi"),
+    ("凛", "Rin"),
+    ("杏", "Anzu"),
+    ("楓", "Kaede"),
+    ("桜", "Sakura"),
+    ("椿", "Tsubaki"),
+    ("茜", "Akane"),
+    ("栞", "Shiori"),
+    ("雫", "Shizuku"),
+    ("瞳", "Hitomi"),
+    ("蓮", "Ren"),
+    ("翔", "Sho"),
+    ("湊", "Minato"),
+    ("樹", "Itsuki"),
+    ("陸", "Riku"),
+    ("隼", "Hayato"),
+    ("誠", "Makoto"),
+    ("健", "Ken"),
+    ("亮", "Ryo"),
+    ("剛", "Tsuyoshi"),
+    ("悟", "Satoru"),
+    ("薫", "Kaoru"),
+    ("忍", "Shinobu"),
+    ("司", "Tsukasa"),
+    ("光", "Hikaru"),
+    ("萌", "Moe"),
+    ("晶", "Akira"),
+    ("雅", "Miyabi"),
+    ("藍", "Ai"),
+    ("蛍", "Hotaru"),
+    ("翼", "Tsubasa"),
+];
+
+fn lookup_single_kanji_given_fallback(kanji: &str) -> Option<&'static str> {
+    COMMON_SINGLE_KANJI_GIVEN_NAMES
+        .iter()
+        .find_map(|&(k, r)| (k == kanji).then_some(r))
+}
+
+fn normalize_long_vowel_key(romaji: &str) -> String {
+    let lower = romaji.trim().to_ascii_lowercase();
+    if lower.is_empty() || !lower.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return String::new();
+    }
+    lower
+        .replace("uu", "u")
+        .replace("ou", "o")
+        .replace("oo", "o")
+        .replace("aa", "a")
+        .replace("ii", "i")
+        .replace("ee", "e")
+}
+
+fn is_katakana_src(src: &str) -> bool {
+    !src.is_empty()
+        && src
+            .chars()
+            .all(|c| ('\u{30A1}'..='\u{30FA}').contains(&c) || matches!(c, 'ー' | '・'))
+}
+
+fn bare_kanji_name_mention_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?:^|[^\u{4E00}-\u{9FFF}々]|今日|明日|昨日)([\u{4E00}-\u{9FFF}]{2,3})(?:は|が|を|の|に|へ|と|も|編|、|。|）|\)|歳|$)",
+        )
+        .expect("valid bare_kanji_name_mention_regex")
+    })
+}
+
 fn kanji_honorific_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -259,6 +333,36 @@ impl JmnedictDb {
         user_glossary: &[GlossaryEntry],
     ) -> Vec<GlossaryEntry> {
         let user_srcs: HashSet<&str> = user_glossary.iter().map(|g| g.src.trim()).collect();
+        // Собираем однозначные уже зафиксированные катакана-имена (`ユーコ=Yuuko`, `ヨーコ=Yooko`),
+        // чтобы кандзи-варианты (`裕子`, `陽子`) не расходились в написании (Yuko/Yuuko, Youko/Yooko).
+        let mut locked_by_norm: HashMap<String, Option<String>> = HashMap::new();
+        for g in user_glossary {
+            let src = g.src.trim();
+            let dst = g.dst.trim();
+            if !is_katakana_src(src) || dst.is_empty() {
+                continue;
+            }
+            let key = normalize_long_vowel_key(dst);
+            if key.len() < 3 {
+                continue;
+            }
+            locked_by_norm
+                .entry(key)
+                .and_modify(|slot| {
+                    if slot.as_deref() != Some(dst) {
+                        *slot = None;
+                    }
+                })
+                .or_insert_with(|| Some(dst.to_string()));
+        }
+        let align_to_locked_spelling = |reading: &str| -> String {
+            let key = normalize_long_vowel_key(reading);
+            locked_by_norm
+                .get(&key)
+                .and_then(Option::as_deref)
+                .unwrap_or(reading)
+                .to_string()
+        };
         let mut out: Vec<GlossaryEntry> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         const MAX_LOCKS: usize = 18;
@@ -296,7 +400,8 @@ impl JmnedictDb {
                 if let Some(k2) = caps.get(2).map(|m| m.as_str()) {
                     if (2..=3).contains(&k2.chars().count()) && !is_common_non_name_kanji(k2) {
                         if let Some(r) = self.lookup_given(k2) {
-                            push_lock(k2, r);
+                            let aligned = align_to_locked_spelling(r);
+                            push_lock(k2, &aligned);
                         }
                     }
                 }
@@ -332,14 +437,16 @@ impl JmnedictDb {
                             push_lock(k1, r);
                         }
                         if let Some(r2) = k2_kanji_reading {
-                            push_lock(k2, r2);
+                            let aligned = align_to_locked_spelling(r2);
+                            push_lock(k2, &aligned);
                         }
                     }
                 } else {
                     let tail = &line[m1.end()..];
                     if is_explicit_kanji_intro_tail(tail) {
                         if let Some(r) = self.lookup_surname(k1).or_else(|| self.lookup_given(k1)) {
-                            push_lock(k1, r);
+                            let aligned = align_to_locked_spelling(r);
+                            push_lock(k1, &aligned);
                         }
                     }
                 }
@@ -350,7 +457,8 @@ impl JmnedictDb {
                 if let Some(k) = caps.get(1).map(|m| m.as_str()) {
                     if (2..=4).contains(&k.chars().count()) && !is_common_non_name_kanji(k) {
                         if let Some(r) = self.lookup_surname(k).or_else(|| self.lookup_given(k)) {
-                            push_lock(k, r);
+                            let aligned = align_to_locked_spelling(r);
+                            push_lock(k, &aligned);
                         }
                     }
                 }
@@ -404,6 +512,49 @@ impl JmnedictDb {
                         push_lock(pl, r);
                     }
                 }
+            }
+        }
+
+        // 3b. Частые (`>= 3` раз) 1-иероглифные личные имена с `ちゃん`/`くん`/`君` (`苺ちゃん` -> `Ichigo`)
+        for (k, _) in crate::names::extract_frequent_single_kanji_honorific_candidates(lines, 3) {
+            if let Some(r) = self
+                .lookup_given(&k)
+                .or_else(|| lookup_single_kanji_given_fallback(&k))
+            {
+                let aligned = align_to_locked_spelling(r);
+                push_lock(&k, &aligned);
+            }
+        }
+
+        // 3c. Консервативная привязка кандзи-имён (`裕子`, `陽子`) к уже зафиксированным катакана-именам
+        // (`ユーコ=Yuuko`, `ヨーコ=Yooko`) при совпадении нормализованного чтения и >= 2 упоминаний.
+        if locked_by_norm.values().any(Option::is_some) {
+            let mut mention_counts: HashMap<String, usize> = HashMap::new();
+            for line in lines {
+                for caps in bare_kanji_name_mention_regex().captures_iter(line) {
+                    if let Some(m) = caps.get(1) {
+                        let k = m.as_str();
+                        if !is_common_non_name_kanji(k) && !user_srcs.contains(k) {
+                            *mention_counts.entry(k.to_string()).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            let mut matched_kanji: Vec<(String, usize, String)> = mention_counts
+                .into_iter()
+                .filter_map(|(k, c)| {
+                    if c < 2 {
+                        return None;
+                    }
+                    let r = self.lookup_given(&k)?;
+                    let key = normalize_long_vowel_key(r);
+                    let existing = locked_by_norm.get(&key).and_then(Option::as_deref)?;
+                    Some((k, c, existing.to_string()))
+                })
+                .collect();
+            matched_kanji.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            for (k, _, existing_dst) in matched_kanji {
+                push_lock(&k, &existing_dst);
             }
         }
 
@@ -485,5 +636,74 @@ mod tests {
                 "common word `{bad}` must NOT be auto-locked by JMnedict: {locks:?}"
             );
         }
+    }
+
+    #[test]
+    fn jmnedict_locks_frequent_single_kanji_names_and_aligns_kanji_spelling_to_katakana_lock() {
+        let db = builtin_jmnedict_db();
+        let lines = vec![
+            "い…苺ちゃん!始めまして!".to_string(),
+            "苺ちゃん気持ちいい?".to_string(),
+            "苺ちゃん大丈夫かい!".to_string(),
+            // Kinship / pronoun / common 1-kanji words must NOT lock even >= 3 times
+            "母ちゃん!母ちゃん!母ちゃん!".to_string(),
+            "兄ちゃん!兄ちゃん!兄ちゃん!".to_string(),
+            "赤ちゃんだ!赤ちゃん!赤ちゃん!".to_string(),
+            "誰ちゃん?誰ちゃん?誰ちゃん?".to_string(),
+            "猫ちゃん!猫ちゃん!猫ちゃん!".to_string(),
+            // Bare kanji matching existing katakana locks
+            "今日裕子は未来人に会いました".to_string(),
+            "裕子の所にも来るとは".to_string(),
+            "陽子の家はあっち".to_string(),
+            "今日陽子はタイムトラベラーに会いました".to_string(),
+            // Only 1 mention of rare variant should not lock
+            "洋子編おしまい".to_string(),
+        ];
+        let existing_locks = vec![
+            GlossaryEntry {
+                src: "ユーコ".into(),
+                dst: "Yuuko".into(),
+                note: "auto-lock:chapter-intro".into(),
+            },
+            GlossaryEntry {
+                src: "ヨーコ".into(),
+                dst: "Yooko".into(),
+                note: "auto-lock:chapter-intro".into(),
+            },
+        ];
+        let locks = db.extract_name_locks(&lines, &existing_locks);
+        assert!(
+            locks.iter().any(|g| g.src == "苺" && g.dst == "Ichigo"),
+            "frequent 苺ちゃん should lock as Ichigo: {locks:?}"
+        );
+        assert!(
+            locks.iter().any(|g| g.src == "裕子" && g.dst == "Yuuko"),
+            "裕子 should align to Yuuko: {locks:?}"
+        );
+        assert!(
+            locks.iter().any(|g| g.src == "陽子" && g.dst == "Yooko"),
+            "陽子 should align to Yooko: {locks:?}"
+        );
+        for bad in ["母", "兄", "赤", "誰", "猫", "洋子"] {
+            assert!(
+                !locks.iter().any(|g| g.src == bad),
+                "`{bad}` must NOT lock: {locks:?}"
+            );
+        }
+
+        // User override always wins for single-kanji names
+        let mut with_user = existing_locks;
+        with_user.push(GlossaryEntry {
+            src: "苺".into(),
+            dst: "Ichika".into(),
+            note: String::new(),
+        });
+        let locks_user = db.extract_name_locks(&lines, &with_user);
+        assert!(!locks_user.iter().any(|g| g.src == "苺"));
+
+        // Below threshold (< 3) must NOT lock single-kanji name
+        let short_lines = vec!["苺ちゃん!".to_string(), "苺ちゃん?".to_string()];
+        let locks_short = db.extract_name_locks(&short_lines, &[]);
+        assert!(!locks_short.iter().any(|g| g.src == "苺"));
     }
 }

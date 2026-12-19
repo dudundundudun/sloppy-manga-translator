@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 fn suspicious_ocr_cipher_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?:^|[^A-Za-z])(?:[CcKkDdSsＣｃＫｋＤｄＳｓ][学校中生高]|[CcKkDdSsＣｃＫｋＤｄＳｓ][1-4１-４Ⅰ-ⅥI]{1,3}年|[IⅠ-Ⅵ]{2,}年)")
+        Regex::new(r"(?:^|[^A-Za-z])(?:[CcKkDdSsＣｃＫｋＤｄＳｓ][学校中生高]|[CcKkDdSsＣｃＫｋＤｄＳｓ][1-4１-４Ⅰ-ⅥI]{1,3}年|[IⅠ-Ⅵ]{2,}年)|(?:[ロ■●]■コン|■コン|ココン|お艦ん?こ|お[ぁ曇■●]んこ|ワメメ|[■●]まここ|つるのまここ)")
             .expect("valid suspicious OCR cipher regex")
     })
 }
@@ -240,6 +240,10 @@ fn build_proofread_prompts(
          wrong speaker/possessive pronouns ('my parents' vs 'our parents', 'keep going' vs 'keep giving me'), \
          Japanese 3rd-person self-reference by own name in inner monologue (translate as 1st-person 'I/me/my' in natural English), \
          angry/shocked `はぁ?!` misread as relief ('Phew?!' -> 'Huh?!'/'What?!'), \
+         censored/OCR-garbled `■コン`/`ロ■コン`/`ココン` in adult-comedy context (means 'lolicon', never 'cock' or 'lose my mind'), \
+         OCR-garbled `ワメメ`/`■まここ`/`お艦こ`/`おぁんこ` (means 'pussy'/'slit', not 'clit'), \
+         inconsistent literal `■`/`[■]`/`[age]` leaks when clear from context, non-relative `おじさん` (keep consistent as 'old man'/'mister', not 'uncle'), \
+         raw romaji SFX when a natural English SFX fits, \
          inconsistent names or pronouns, and unnatural dialogue. Keep natural sentence splits across consecutive bubbles \
          instead of reverting them into stiff literal single-word fragments. Cross-check school years against stated ages \
          and 同い年 (same age) on the page (ages 12-15 = middle school, 15-18 = high school; C学/JC = middle school, \
@@ -495,6 +499,13 @@ mod tests {
         assert!(has_suspicious_ocr_cipher_or_numeral("ボクは堀田キュウジ C学Ⅱ年"));
         assert!(has_suspicious_ocr_cipher_or_numeral("ボクは堀田キュウジ CIII年"));
         assert!(has_suspicious_ocr_cipher_or_numeral("K校3年"));
+        assert!(has_suspicious_ocr_cipher_or_numeral("アナタの■コンを今後数十年間維持する事"));
+        assert!(has_suspicious_ocr_cipher_or_numeral("お艦こ"));
+        assert!(has_suspicious_ocr_cipher_or_numeral("おぁんこを舐められると"));
+        assert!(has_suspicious_ocr_cipher_or_numeral("お曇んこ"));
+        assert!(has_suspicious_ocr_cipher_or_numeral("ワメメ"));
+        assert!(has_suspicious_ocr_cipher_or_numeral("■まここ"));
+        assert!(!has_suspicious_ocr_cipher_or_numeral("プロコン買った"));
         assert!(!has_suspicious_ocr_cipher_or_numeral("C棟"));
         assert!(!has_suspicious_ocr_cipher_or_numeral("B2F"));
         assert!(!has_suspicious_ocr_cipher_or_numeral("CLASS II"));
@@ -632,6 +643,25 @@ mod tests {
         // #1: "He cummed..." auto-fixes to "He came..."
         assert_eq!(page[1].translated_text, "He came...");
         assert_eq!(changed, 1);
+    }
+
+    #[test]
+    fn proofread_fixes_angry_haa_phew_via_qa_lint() {
+        let req = TranslateBatchRequest {
+            target_lang: "en".into(),
+            adult_canon_en: true,
+            qa_linter_mode: QaMode::FixAndRetry,
+            ..Default::default()
+        };
+        let mut page = [TextBlock {
+            original_text: "はぁーっ?!".into(),
+            translated_text: "Wait...?".into(),
+            ..Default::default()
+        }];
+        let keys = ["0".to_string()];
+        let changed = apply_edits(&req, &mut page, &keys, r#"{"0":"Phew?!"}"#).unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(page[0].translated_text, "Huh?!");
     }
 
     #[test]

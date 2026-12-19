@@ -241,11 +241,13 @@ fn plan_review_chunk(
     }
 
     let (max_pages, max_grouped_active, max_grouped_raw) = if visual {
-        (
-            if local_num_ctx >= 6144 { 2usize } else { 1usize },
-            16usize,
-            max_turns.min(20),
-        )
+        if local_num_ctx >= 8192 {
+            (2usize, 28usize, 32usize)
+        } else if local_num_ctx >= 6144 {
+            (2usize, 16usize, max_turns.min(20))
+        } else {
+            (1usize, 16usize, max_turns.min(20))
+        }
     } else {
         (4usize, max_turns.min(18), max_turns)
     };
@@ -614,6 +616,45 @@ pub(crate) fn needs_translation(b: &TextBlock, lang: &str) -> bool {
         && !miko_core::is_text_already_in_target_lang(b.original_text.trim(), lang)
 }
 
+pub(crate) fn is_skipped_target_lang(b: &TextBlock, lang: &str) -> bool {
+    let src = b.original_text.trim();
+    !b.is_deleted
+        && !src.is_empty()
+        && b.translated_text.trim().is_empty()
+        && miko_core::is_text_already_in_target_lang(src, lang)
+}
+
+fn count_manifest_skipped_target_lang(page: &Value, lang: &str) -> usize {
+    page["blocks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|b| {
+            let src = b["original_text"].as_str().unwrap_or("").trim();
+            let tr = b["translated_text"].as_str().unwrap_or("").trim();
+            b["is_deleted"] != true
+                && !src.is_empty()
+                && tr.is_empty()
+                && miko_core::is_text_already_in_target_lang(src, lang)
+        })
+        .count()
+}
+
+fn sync_target_lang_skip_reason(blocks: &mut [TextBlock], lang: &str) {
+    for block in blocks {
+        if needs_translation(block, lang) {
+            if !block.translated_text.trim().is_empty() {
+                block.translated_text.clear();
+            }
+            if block.skip_reason.as_deref() == Some("already_target_lang") {
+                block.skip_reason = None;
+            }
+        } else if is_skipped_target_lang(block, lang) {
+            block.skip_reason = Some("already_target_lang".to_string());
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BatchFolderOptions {
     pub ocr: miko_ocr::OcrPlan,
@@ -678,6 +719,7 @@ struct RenderBatchAcc<'a> {
     failed_files: &'a mut Vec<String>,
     incomplete_files: &'a mut Vec<String>,
     missing_blocks: &'a mut usize,
+    skipped_target_lang: &'a mut usize,
     stopped_early: &'a mut bool,
 }
 
@@ -1071,6 +1113,13 @@ async fn render_and_publish_batch(
                 .iter()
                 .filter(|b| needs_translation(b, &opts.target_lang))
                 .count();
+            let skipped_target_lang_cnt = blocks_after
+                .iter()
+                .filter(|b| is_skipped_target_lang(b, &opts.target_lang))
+                .count();
+            if skipped_target_lang_cnt > 0 {
+                *acc.skipped_target_lang += skipped_target_lang_cnt;
+            }
             if untranslated_cnt > 0 {
                 acc.incomplete_files.push(fname.clone());
                 *acc.missing_blocks += untranslated_cnt;
@@ -1100,6 +1149,11 @@ async fn render_and_publish_batch(
                 ev_msg = ev_msg.replacen("[OK]", "[Пропуски]", 1);
                 ev_msg.push_str(&format!(
                     " · ⚠️ недопереведено {untranslated_cnt} бл. (оригинал сохранён)"
+                ));
+            }
+            if skipped_target_lang_cnt > 0 {
+                ev_msg.push_str(&format!(
+                    " · пропущено (уже на целевом): {skipped_target_lang_cnt}"
                 ));
             }
             let pause_after = state.folder_pause_after_page.load(AtomicOrd::SeqCst);
@@ -1534,6 +1588,7 @@ async fn process_batches(
     let mut failed_files = Vec::new();
     let mut incomplete_files = Vec::new();
     let mut missing_blocks = 0usize;
+    let mut skipped_target_lang = 0usize;
     let mut stopped_early = false;
     let mut memory_pause: Option<String> = None;
     let mut memory_retries = 0usize;
@@ -1863,6 +1918,8 @@ async fn process_batches(
                 )
             {
                 skipped += 1;
+                skipped_target_lang +=
+                    count_manifest_skipped_target_lang(&manifest["pages"][&fname], &opts.target_lang);
                 let el = t_batch.elapsed().as_secs();
                 push_folder_state(&state, |j| {
                     j.done = processed + skipped - incomplete_files.len();
@@ -2280,6 +2337,10 @@ async fn process_batches(
                     )
                 {
                     skipped += 1;
+                    skipped_target_lang += count_manifest_skipped_target_lang(
+                        &manifest["pages"][&fname],
+                        &opts.target_lang,
+                    );
                     let el = t_batch.elapsed().as_secs();
                     push_folder_state(&state, |j| {
                         j.done = processed + skipped - incomplete_files.len();
@@ -2427,13 +2488,8 @@ async fn process_batches(
         }
 
         // Older manifests may have stored unconverted kanji or refusal placeholders like `[Translation unavailable]`.
-        for block in &mut combined_blocks {
-            if needs_translation(block, &opts.target_lang)
-                && !block.translated_text.trim().is_empty()
-            {
-                block.translated_text.clear();
-            }
-        }
+        // Also tag empty blocks already in the target language so reports match reviewed turn counts.
+        sync_target_lang_skip_reason(&mut combined_blocks, &opts.target_lang);
         let to_translate_indices: Vec<usize> = combined_blocks
             .iter()
             .enumerate()
@@ -3363,6 +3419,7 @@ async fn process_batches(
                 failed_files: &mut failed_files,
                 incomplete_files: &mut incomplete_files,
                 missing_blocks: &mut missing_blocks,
+                skipped_target_lang: &mut skipped_target_lang,
                 stopped_early: &mut stopped_early,
             };
             if render_and_publish_batch(
@@ -3425,6 +3482,7 @@ async fn process_batches(
                 failed_files: &mut failed_files,
                 incomplete_files: &mut incomplete_files,
                 missing_blocks: &mut missing_blocks,
+                skipped_target_lang: &mut skipped_target_lang,
                 stopped_early: &mut stopped_early,
             };
             if render_and_publish_batch(
@@ -3492,7 +3550,7 @@ async fn process_batches(
         )
     });
     let report = json!({"memory":memory,"llm_perf":llm_perf,"memory_pause":memory_pause,"memory_retries":memory_retries,"checked":checked,"corrected":corrected,"review_errors":review_errors,
-        "review_ms":timings.review_ms,"elapsed_ms":total_ms,"status":final_status,"timestamp":unix_ts_now()});
+        "skipped_target_lang":skipped_target_lang,"review_ms":timings.review_ms,"elapsed_ms":total_ms,"status":final_status,"timestamp":unix_ts_now()});
     let report_saved = store::metadata(&opts.output_dir, &json!({"quality_run":report})).is_ok();
     let mut final_logs_snapshot: Vec<String> = Vec::new();
     push_folder_state(&state, |j| {
@@ -3508,6 +3566,10 @@ async fn process_batches(
         j.message.push_str(&format!(
             " · вычитано {checked}, правок {corrected}, ошибок вычитки {review_errors}"
         ));
+        if skipped_target_lang > 0 {
+            j.message
+                .push_str(&format!(", пропущено (целевой яз.) {skipped_target_lang}"));
+        }
         if let Some(reason) = &memory_pause {
             j.message=format!("Пауза · {reason}. Готовые реплики сохранены. Освободите память и нажмите «Продолжить перевод».");
         }
@@ -3551,7 +3613,7 @@ async fn process_batches(
         total_ms,
         final_logs_snapshot.join("\n")
     );
-    let report_body=format!("{report_body}\nReady: {ready}\nMissing blocks: {missing_blocks}\nFailed files:\n{}\nIncomplete files:\n{}\n",failed_files.join("\n"),incomplete_files.join("\n"));
+    let report_body=format!("{report_body}\nReady: {ready}\nMissing blocks: {missing_blocks}\nSkipped target-lang blocks: {skipped_target_lang}\nFailed files:\n{}\nIncomplete files:\n{}\n",failed_files.join("\n"),incomplete_files.join("\n"));
     if let Err(e) = miko_core::atomic::atomic_write(
         &opts.output_dir.join("TRANSLATION_REPORT.txt"),
         report_body.as_bytes(),
@@ -5694,7 +5756,7 @@ mod tests {
         assert_eq!(gapped_chunk.page_indices, vec![0]);
         assert_eq!(gapped_chunk.end, 4);
 
-        // Visual budget of 16 active turns groups 8+7=15 (typical manga spread), but stops on 10+8=18
+        // Visual budget at ctx=6144 stays at 16 active turns: 8+7=15 groups, 10+8=18 stops
         let mut dense_blocks = Vec::new();
         for _ in 0..33 {
             dense_blocks.push(mk("待って", "Wait"));
@@ -5706,7 +5768,7 @@ mod tests {
             &dense_blocks,
             &dense_pending,
             (0, 0),
-            8192,
+            6144,
             true,
             true,
         );
@@ -5717,12 +5779,120 @@ mod tests {
             &dense_blocks,
             &dense_pending,
             (2, 0),
-            8192,
+            6144,
             true,
             true,
         );
         assert_eq!(heavy_single.page_indices, vec![2]);
         assert_eq!(heavy_single.end, 25);
+
+        // Visual budget at ctx=8192 allows up to 28 active / 32 raw across 2 images:
+        // 14+14=28 groups, 15+14=29 stops, and 28 active + 5 deleted (33 raw) stops.
+        let spread_8k_blocks: Vec<TextBlock> = (0..29).map(|_| mk("待って", "Wait")).collect();
+        let spread_8k_pending: std::collections::BTreeSet<usize> = (0..29).collect();
+        let ok_28 = plan_review_chunk(
+            &[(0, 14), (14, 14)],
+            &spread_8k_blocks,
+            &spread_8k_pending,
+            (0, 0),
+            8192,
+            true,
+            true,
+        );
+        assert_eq!(ok_28.page_indices, vec![0, 1]);
+        assert_eq!(ok_28.end, 28);
+        assert_eq!(ok_28.block_pages.len(), 28);
+        let stop_29 = plan_review_chunk(
+            &[(0, 15), (15, 14)],
+            &spread_8k_blocks,
+            &spread_8k_pending,
+            (0, 0),
+            8192,
+            true,
+            true,
+        );
+        assert_eq!(stop_29.page_indices, vec![0]);
+        assert_eq!(stop_29.end, 15);
+
+        let mut raw_cap_blocks: Vec<TextBlock> = (0..33).map(|_| mk("待って", "Wait")).collect();
+        for idx in [14usize, 15, 16, 31, 32] {
+            raw_cap_blocks[idx].is_deleted = true;
+        }
+        let raw_cap_pending: std::collections::BTreeSet<usize> = (0..33).collect();
+        let stop_raw_33 = plan_review_chunk(
+            &[(0, 17), (17, 16)],
+            &raw_cap_blocks,
+            &raw_cap_pending,
+            (0, 0),
+            8192,
+            true,
+            true,
+        );
+        assert_eq!(stop_raw_33.page_indices, vec![0]);
+        assert_eq!(stop_raw_33.end, 17);
+    }
+
+    #[test]
+    fn target_lang_skip_sync_tags_and_counts_without_marking_missing() {
+        let mut blocks = vec![
+            TextBlock {
+                id: 9,
+                original_text: "Before".into(),
+                translated_text: String::new(),
+                ..Default::default()
+            },
+            TextBlock {
+                id: 10,
+                original_text: "待って".into(),
+                translated_text: "[Translation unavailable]".into(),
+                ..Default::default()
+            },
+            TextBlock {
+                id: 11,
+                original_text: "待って".into(),
+                translated_text: "Wait".into(),
+                ..Default::default()
+            },
+            TextBlock {
+                id: 12,
+                original_text: "After".into(),
+                translated_text: String::new(),
+                is_deleted: true,
+                skip_reason: Some("replaced_by_manual_region".into()),
+                ..Default::default()
+            },
+        ];
+
+        assert!(!needs_translation(&blocks[0], "en"));
+        assert!(is_skipped_target_lang(&blocks[0], "en"));
+        sync_target_lang_skip_reason(&mut blocks, "en");
+        assert!(!blocks[0].is_deleted);
+        assert_eq!(
+            blocks[0].skip_reason.as_deref(),
+            Some("already_target_lang")
+        );
+        assert_eq!(blocks[1].translated_text, "");
+        assert_eq!(blocks[1].skip_reason, None);
+        assert_eq!(blocks[2].translated_text, "Wait");
+        assert_eq!(
+            blocks[3].skip_reason.as_deref(),
+            Some("replaced_by_manual_region")
+        );
+
+        // Switching target language back to "ru" clears already_target_lang so the block translates.
+        sync_target_lang_skip_reason(&mut blocks, "ru");
+        assert_eq!(blocks[0].skip_reason, None);
+        assert!(needs_translation(&blocks[0], "ru"));
+
+        let page_json = json!({
+            "blocks": [
+                {"original_text": "Before", "translated_text": "", "is_deleted": false},
+                {"original_text": "待って", "translated_text": "Wait", "is_deleted": false},
+                {"original_text": "After", "translated_text": "", "is_deleted": true}
+            ]
+        });
+        assert_eq!(count_manifest_skipped_target_lang(&page_json, "en"), 1);
+        assert_eq!(count_manifest_skipped_target_lang(&page_json, "ru"), 0);
     }
 
     #[test]

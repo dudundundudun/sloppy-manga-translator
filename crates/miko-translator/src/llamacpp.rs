@@ -392,11 +392,113 @@ fn cooldown_remaining(elapsed: Duration) -> u64 {
     60u64.saturating_sub(elapsed.as_secs())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct TunedMoeKey {
+    model_path: PathBuf,
+    eff_ctx: u32,
+    has_projector: bool,
+    projector_on_cpu: bool,
+    reserve_mib: u32,
+    planned_moe: u32,
+}
+
+fn tuned_moe_key(
+    model_path: &Path,
+    eff_ctx: u32,
+    has_projector: bool,
+    projector_on_cpu: bool,
+    reserve_mib: u32,
+    planned_moe: u32,
+) -> TunedMoeKey {
+    TunedMoeKey {
+        model_path: model_path.to_path_buf(),
+        eff_ctx,
+        has_projector,
+        projector_on_cpu: has_projector && projector_on_cpu,
+        reserve_mib,
+        planned_moe,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RunningServerMeta<'a> {
+    model_path: &'a Path,
+    projector: Option<&'a Path>,
+    projector_on_cpu: bool,
+    failed_projector: Option<&'a Path>,
+    mtp_drafter: Option<&'a Path>,
+    num_ctx: u32,
+    requested_reserve_mib: u32,
+    planned_moe: u32,
+    automatic_moe: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ReuseRequest<'a> {
+    model_path: &'a Path,
+    eff_ctx: u32,
+    want_vision: bool,
+    projector: Option<&'a Path>,
+    expected_mtp: Option<&'a Path>,
+    is_moe: bool,
+    base_moe: u32,
+    n_cpu_moe_override: u32,
+    auto_moe: bool,
+    reserve_mib: u32,
+}
+
+/// Checks whether an already-running `llama-server` can serve the next request without
+/// recomputing `should_offload_mmproj_to_cpu` against RAM already occupied by that process.
+fn can_reuse_running_meta(existing: &RunningServerMeta<'_>, req: &ReuseRequest<'_>) -> bool {
+    let projector_failed_already = req.projector.is_some()
+        && existing.projector.is_none()
+        && existing.failed_projector == req.projector;
+    let projector_compatible =
+        !req.want_vision || existing.projector == req.projector || projector_failed_already;
+    let expected_moe_for_existing = effective_n_cpu_moe_for_launch(
+        req.is_moe,
+        req.base_moe,
+        req.n_cpu_moe_override,
+        existing.projector.is_some() && !existing.projector_on_cpu,
+    );
+    let moe_compatible = existing.planned_moe == expected_moe_for_existing
+        || (!req.want_vision
+            && existing.projector.is_some()
+            && req.n_cpu_moe_override == 0
+            && existing.planned_moe >= req.base_moe
+            && existing.planned_moe <= req.base_moe.saturating_add(3))
+        || (projector_failed_already && req.n_cpu_moe_override == 0);
+
+    existing.automatic_moe == req.auto_moe
+        && existing.requested_reserve_mib == req.reserve_mib
+        && existing.model_path == req.model_path
+        && projector_compatible
+        && existing.mtp_drafter == req.expected_mtp
+        && existing.num_ctx == req.eff_ctx
+        && moe_compatible
+}
+
+impl RunningLlamaProcess {
+    fn reuse_meta(&self) -> RunningServerMeta<'_> {
+        RunningServerMeta {
+            model_path: &self.model_path,
+            projector: self.projector.as_deref(),
+            projector_on_cpu: self.projector_on_cpu,
+            failed_projector: self.failed_projector.as_deref(),
+            mtp_drafter: self.mtp_drafter.as_deref(),
+            num_ctx: self.num_ctx,
+            requested_reserve_mib: self.requested_reserve_mib,
+            planned_moe: self.planned_moe,
+            automatic_moe: self.automatic_moe,
+        }
+    }
+}
+
 #[derive(Default)]
 struct LoadHistory {
     stats: LoadStats,
     pressure_backoff: Option<(PathBuf, u32, bool, Instant, u64)>,
-    tuned: BTreeMap<(PathBuf, u32, bool, u32, u32), u32>,
+    tuned: BTreeMap<TunedMoeKey, u32>,
     tuned_reserve: BTreeMap<(PathBuf, u32, bool, u32), u32>,
 }
 
@@ -1259,90 +1361,33 @@ impl LlamaCppManager {
         let want_vision = vision != VisionDemand::Off;
         let mut projector = self.projector_for(&model_path, want_vision);
         let eff_ctx = prof.default_num_ctx;
-        let boot_mem = crate::gpu::sample();
-        let prefer_cpu_mmproj = should_offload_mmproj_to_cpu(
-            prof.is_moe,
-            total_bytes,
-            projector.is_some(),
-            boot_mem.total_mib,
-            available_ram(&boot_mem),
-        );
         let base_moe = recommended_n_cpu_moe(model_ref, total_bytes, n_cpu_moe_override);
-        let mut eff_moe = effective_n_cpu_moe_for_launch(
-            prof.is_moe,
-            base_moe,
-            n_cpu_moe_override,
-            projector.is_some() && !prefer_cpu_mmproj,
-        );
-        let mut mtp_drafter = self.mtp_drafter_for(&model_path, prof.is_moe, eff_moe);
+        let mut mtp_drafter = self.mtp_drafter_for(&model_path, prof.is_moe, base_moe);
         self.touch_activity();
 
         let mut guard = self.running.lock().await;
         let reserve_mib = self.reserve_mib();
-        let planned_moe = eff_moe;
-        let key = (
-            model_path.clone(),
-            eff_ctx,
-            projector.is_some(),
-            reserve_mib,
-            planned_moe,
-        );
-        let reserve_key = (
-            model_path.clone(),
-            eff_ctx,
-            projector.is_some(),
-            reserve_mib,
-        );
-        let mut effective_reserve_mib = reserve_mib;
-        let auto_moe = prof.is_moe && planned_moe > 0 && n_cpu_moe_override == 0;
+        let auto_moe = prof.is_moe && base_moe > 0 && n_cpu_moe_override == 0;
         let max_offload = match prof.family {
             crate::local_models::ModelFamily::Gemma4 => 30,
             crate::local_models::ModelFamily::Qwen4 => 40,
-            _ => planned_moe.saturating_add(4).min(128),
+            _ => base_moe.saturating_add(5).min(128),
         };
-        if auto_moe {
-            if let Some(tuned) = self
-                .loads
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .tuned
-                .get(&key)
-            {
-                eff_moe = *tuned;
-            }
-        } else if let Some(tuned_res) = self
-            .loads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .tuned_reserve
-            .get(&reserve_key)
-        {
-            effective_reserve_mib = (*tuned_res).max(reserve_mib);
-        }
         if let Some(ref mut existing) = *guard {
             let still_alive = matches!(existing.child.try_wait(), Ok(None));
-            let projector_failed_already = projector.is_some()
-                && existing.projector.is_none()
-                && existing.failed_projector == projector;
-            let projector_compatible = !want_vision
-                || existing.projector == projector
-                || projector_failed_already;
-            let moe_compatible = existing.planned_moe == planned_moe
-                || (!want_vision
-                    && existing.projector.is_some()
-                    && n_cpu_moe_override == 0
-                    && existing.planned_moe >= planned_moe
-                    && existing.planned_moe <= planned_moe.saturating_add(3))
-                || (projector_failed_already && n_cpu_moe_override == 0);
-            if still_alive
-                && existing.automatic_moe == auto_moe
-                && existing.requested_reserve_mib == reserve_mib
-                && existing.model_path == model_path
-                && projector_compatible
-                && existing.mtp_drafter == mtp_drafter
-                && existing.num_ctx == eff_ctx
-                && moe_compatible
-            {
+            let reuse_req = ReuseRequest {
+                model_path: &model_path,
+                eff_ctx,
+                want_vision,
+                projector: projector.as_deref(),
+                expected_mtp: mtp_drafter.as_deref(),
+                is_moe: prof.is_moe,
+                base_moe,
+                n_cpu_moe_override,
+                auto_moe,
+                reserve_mib,
+            };
+            if still_alive && can_reuse_running_meta(&existing.reuse_meta(), &reuse_req) {
                 let base_url = format!("http://127.0.0.1:{}", existing.port);
                 if self.ping_health(&base_url).await {
                     // When a compatible server is already resident and >= 4 GiB VRAM is free,
@@ -1423,6 +1468,58 @@ impl LlamaCppManager {
                 }));
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+
+        // Sample RAM/VRAM after teardown so an evicted model does not depress available RAM
+        // and force `mmproj` onto VRAM on the replacement launch.
+        let boot_mem = crate::gpu::sample();
+        let prefer_cpu_mmproj = should_offload_mmproj_to_cpu(
+            prof.is_moe,
+            total_bytes,
+            projector.is_some(),
+            boot_mem.total_mib,
+            available_ram(&boot_mem),
+        );
+        let planned_moe = effective_n_cpu_moe_for_launch(
+            prof.is_moe,
+            base_moe,
+            n_cpu_moe_override,
+            projector.is_some() && !prefer_cpu_mmproj,
+        );
+        let mut eff_moe = planned_moe;
+        let key = tuned_moe_key(
+            &model_path,
+            eff_ctx,
+            projector.is_some(),
+            prefer_cpu_mmproj,
+            reserve_mib,
+            planned_moe,
+        );
+        let reserve_key = (
+            model_path.clone(),
+            eff_ctx,
+            projector.is_some(),
+            reserve_mib,
+        );
+        let mut effective_reserve_mib = reserve_mib;
+        if auto_moe {
+            if let Some(tuned) = self
+                .loads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .tuned
+                .get(&key)
+            {
+                eff_moe = *tuned;
+            }
+        } else if let Some(tuned_res) = self
+            .loads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tuned_reserve
+            .get(&reserve_key)
+        {
+            effective_reserve_mib = (*tuned_res).max(reserve_mib);
         }
 
         let rel_name = model_ref
@@ -1768,17 +1865,19 @@ impl LlamaCppManager {
                         fs::read_to_string(p).is_ok_and(|s| s.contains("failed to fit params"))
                     });
             started_process.used_fit &= !rejected;
-            let increase = if auto_moe && !adjusted && attempt < 7 && projector.is_some() == key.2 {
-                extra_layers(reserve_mib, measured.free_mib, available_ram(&measured))
-                    .min(max_offload.saturating_sub(eff_moe))
-            } else {
-                0
-            };
+            let increase =
+                if auto_moe && !adjusted && attempt < 7 && projector.is_some() == key.has_projector
+                {
+                    extra_layers(reserve_mib, measured.free_mib, available_ram(&measured))
+                        .min(max_offload.saturating_sub(eff_moe))
+                } else {
+                    0
+                };
             let next_dense_reserve = if !auto_moe
                 && started_process.used_fit
                 && dense_adjustments < 2
                 && attempt < 7
-                && projector.is_some() == key.2
+                && projector.is_some() == key.has_projector
             {
                 next_dense_reserve_mib(effective_reserve_mib, reserve_mib, measured.free_mib)
             } else {
@@ -1802,14 +1901,28 @@ impl LlamaCppManager {
                 if increase > 0 || next_dense_reserve.is_some() || offload_mmproj_to_cpu {
                     stats.adjustments += 1;
                 } else if auto_moe
-                    && projector.is_some() == key.2
-                    && !caps.no_mmproj_offload
+                    && projector.is_some() == key.has_projector
                     && measured.free_mib.is_some_and(|m| m >= 1024)
                 {
-                    history.tuned.insert(key.clone(), eff_moe);
+                    let save_on_cpu = projector.is_some() && caps.no_mmproj_offload;
+                    let save_planned_moe = effective_n_cpu_moe_for_launch(
+                        prof.is_moe,
+                        base_moe,
+                        n_cpu_moe_override,
+                        projector.is_some() && !save_on_cpu,
+                    );
+                    let save_key = tuned_moe_key(
+                        &model_path,
+                        eff_ctx,
+                        projector.is_some(),
+                        save_on_cpu,
+                        reserve_mib,
+                        save_planned_moe,
+                    );
+                    history.tuned.insert(save_key, eff_moe);
                 } else if !auto_moe
                     && started_process.used_fit
-                    && projector.is_some() == key.2
+                    && projector.is_some() == key.has_projector
                     && !caps.no_mmproj_offload
                     && effective_reserve_mib > reserve_mib
                     && measured.free_mib.is_some_and(|m| m >= 1024)
@@ -2622,6 +2735,114 @@ mod tests {
         assert!(!fallback_dense.iter().any(|s| s == "-ctk"));
         assert!(!fallback_dense.iter().any(|s| s == "--ctx-checkpoints"));
         assert!(!fallback_dense.iter().any(|s| s == "-ub"));
+    }
+
+    #[test]
+    fn tuned_moe_key_isolates_cpu_and_gpu_mmproj_profiles() {
+        let model = Path::new("gemma-4-26B-A4B-it-heretic-ara-v2.i1-Q6_K.gguf");
+        let cpu_key = tuned_moe_key(model, 8192, true, true, 2048, 19);
+        let gpu_key_same_moe = tuned_moe_key(model, 8192, true, false, 2048, 19);
+        let gpu_key_plus_one = tuned_moe_key(model, 8192, true, false, 2048, 20);
+        let text_key = tuned_moe_key(model, 8192, false, true, 2048, 19);
+
+        assert_ne!(cpu_key, gpu_key_same_moe);
+        assert_ne!(cpu_key, gpu_key_plus_one);
+        assert!(!text_key.projector_on_cpu);
+
+        let mut history = LoadHistory::default();
+        history.tuned.insert(cpu_key.clone(), 19);
+        history.tuned.insert(gpu_key_plus_one.clone(), 21);
+        assert_eq!(history.tuned.get(&cpu_key), Some(&19));
+        assert_eq!(history.tuned.get(&gpu_key_plus_one), Some(&21));
+        assert_eq!(history.tuned.get(&gpu_key_same_moe), None);
+    }
+
+    #[test]
+    fn reuse_keeps_prewarmed_cpu_mmproj_and_gpu_mmproj_servers() {
+        let model = Path::new("gemma-4-26B-A4B-it-heretic-ara-v2.i1-Q6_K.gguf");
+        let mmproj = Path::new("gemma-4-26B-A4B-it-heretic-ara-v2.mmproj-Q8_0.gguf");
+        let prewarmed_cpu = RunningServerMeta {
+            model_path: model,
+            projector: Some(mmproj),
+            projector_on_cpu: true,
+            failed_projector: None,
+            mtp_drafter: None,
+            num_ctx: 8192,
+            requested_reserve_mib: 2048,
+            planned_moe: 19,
+            automatic_moe: true,
+        };
+        let req_vision = ReuseRequest {
+            model_path: model,
+            eff_ctx: 8192,
+            want_vision: true,
+            projector: Some(mmproj),
+            expected_mtp: None,
+            is_moe: true,
+            base_moe: 19,
+            n_cpu_moe_override: 0,
+            auto_moe: true,
+            reserve_mib: 2048,
+        };
+        assert!(can_reuse_running_meta(&prewarmed_cpu, &req_vision));
+
+        // GPU-mmproj server uses base_moe + 1 (20) and is also reused without restart
+        let resident_gpu = RunningServerMeta {
+            projector_on_cpu: false,
+            planned_moe: 20,
+            ..prewarmed_cpu
+        };
+        assert!(can_reuse_running_meta(&resident_gpu, &req_vision));
+
+        // Mismatched planned_moe for CPU-mmproj must still restart
+        let mismatched_cpu = RunningServerMeta {
+            projector_on_cpu: true,
+            planned_moe: 20,
+            ..prewarmed_cpu
+        };
+        assert!(!can_reuse_running_meta(&mismatched_cpu, &req_vision));
+
+        // Text-only server without projector must restart when vision is requested
+        let text_only = RunningServerMeta {
+            projector: None,
+            projector_on_cpu: false,
+            planned_moe: 19,
+            ..prewarmed_cpu
+        };
+        assert!(!can_reuse_running_meta(&text_only, &req_vision));
+
+        // Text-only request reuses prewarmed CPU-mmproj and GPU-mmproj servers
+        let req_text = ReuseRequest {
+            want_vision: false,
+            projector: None,
+            ..req_vision
+        };
+        assert!(can_reuse_running_meta(&prewarmed_cpu, &req_text));
+        assert!(can_reuse_running_meta(&resident_gpu, &req_text));
+
+        // Manual override or changed reserve target forces restart
+        let req_manual = ReuseRequest {
+            base_moe: 16,
+            n_cpu_moe_override: 16,
+            auto_moe: false,
+            ..req_vision
+        };
+        assert!(!can_reuse_running_meta(&prewarmed_cpu, &req_manual));
+        let req_new_reserve = ReuseRequest {
+            reserve_mib: 3072,
+            ..req_vision
+        };
+        assert!(!can_reuse_running_meta(&prewarmed_cpu, &req_new_reserve));
+
+        // Previously failed projector stays in text mode without looping restarts
+        let failed_proj = RunningServerMeta {
+            projector: None,
+            projector_on_cpu: false,
+            failed_projector: Some(mmproj),
+            planned_moe: 19,
+            ..prewarmed_cpu
+        };
+        assert!(can_reuse_running_meta(&failed_proj, &req_vision));
     }
 
     #[cfg(windows)]

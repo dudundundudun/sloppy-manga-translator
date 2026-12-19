@@ -333,6 +333,19 @@ fn bare_cummed_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?i)\bcummed\b").expect("valid bare cummed regex"))
 }
 
+fn angry_haa_src_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?:はぁ|はあ|ハァ|ハア)[ー〜~っッ]*[?？!！]")
+            .expect("valid angry haa source regex")
+    })
+}
+
+fn phew_question_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\bphew([?？!！]+)").expect("valid phew question regex"))
+}
+
 fn sanitize_english_nonwords_and_ocr_artifacts(
     src_jp: &str,
     cur_text: &mut String,
@@ -353,6 +366,25 @@ fn sanitize_english_nonwords_and_ocr_artifacts(
             fixed: true,
             hint_for_retry: None,
         });
+    }
+
+    // Возмущённое/удивлённое `はぁーっ?!` не должно переводиться как вздох облегчения `Phew?!`.
+    const RELIEF_CUES: &[&str] = &["よかった", "良かった", "助かった", "安心", "ホッと", "ほっと"];
+    if angry_haa_src_regex().is_match(src_jp)
+        && !RELIEF_CUES.iter().any(|kw| src_jp.contains(kw))
+        && phew_question_regex().is_match(cur_text)
+    {
+        let before_phew = cur_text.clone();
+        *cur_text = apply_case_preserving_regex(phew_question_regex(), cur_text, "huh$1");
+        if *cur_text != before_phew {
+            issues.push(QaIssue {
+                kind: QaKind::CanonForbidden,
+                rule_id: "angry_haa_phew".to_string(),
+                message: "Исправлен перевод возмущённого `はぁ?!` с 'Phew?!' → 'Huh?!'".to_string(),
+                fixed: true,
+                hint_for_retry: None,
+            });
+        }
     }
 
     // Убираем паразитный ведущий слэш (`/` или `|`) перед словом, если он пришёл из OCR-артефакта рамки баббла (`/ぁッ` -> `/Ah!`)
@@ -598,5 +630,50 @@ mod tests {
         // Normal ratios or non-OCR slashes must remain intact
         let r5 = lint_pair("1/2の確率", "1/2 chance", &[], canon);
         assert_eq!(r5.text, "1/2 chance");
+    }
+
+    #[test]
+    fn lint_pair_fixes_angry_haa_mistranslated_as_phew_question() {
+        let canon = builtin_canon_en();
+
+        let r1 = lint_pair("はぁーっ?!", "Phew?!", &[], canon);
+        assert_eq!(r1.text, "Huh?!");
+        assert!(!r1.needs_retry);
+        assert!(r1.issues.iter().any(|i| i.rule_id == "angry_haa_phew" && i.fixed));
+
+        let r2 = lint_pair("はぁ?", "Phew?", &[], canon);
+        assert_eq!(r2.text, "Huh?");
+
+        let r3 = lint_pair("はあ?!", "PHEW?!", &[], canon);
+        assert_eq!(r3.text, "HUH?!");
+
+        // Relief context or ellipsis sigh must remain untouched
+        let r4 = lint_pair("よかった…はぁ!", "Phew!", &[], canon);
+        assert_eq!(r4.text, "Phew!");
+
+        let r5 = lint_pair("はぁ〜…", "Phew...", &[], canon);
+        assert_eq!(r5.text, "Phew...");
+    }
+
+    #[test]
+    fn canon_anatomy_manko_matches_ocr_garbled_variants_without_false_positives() {
+        let canon = builtin_canon_en();
+        for src in [
+            "お艦こ",
+            "おぁんこを舐められると",
+            "陽子のお曇んこに",
+            "苺ちゃ〜んつ■つるのワメメが見えてるよ〜",
+            "■まここキッス!",
+            "苺ちゃんのーっつるのまここおいいいね〜",
+        ] {
+            let hits = crate::match_canon(canon, &[src.to_string()]);
+            assert!(
+                hits.iter().any(|e| e.id == "anatomy_manko"),
+                "expected anatomy_manko hit for `{src}`"
+            );
+        }
+        // Normal sentence containing `まここ` inside `そのままここに` must NOT trigger
+        let benign = crate::match_canon(canon, &["そのままここに置いてね".to_string()]);
+        assert!(!benign.iter().any(|e| e.id == "anatomy_manko"));
     }
 }

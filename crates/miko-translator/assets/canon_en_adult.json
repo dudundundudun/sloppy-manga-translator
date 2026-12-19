@@ -216,7 +216,7 @@
       "category": "anatomy",
       "jp": ["おまんこ", "まんこ", "おまんまん"],
       "expand_kana": true,
-      "jp_regex": null,
+      "jp_regex": "(?:お艦ん?こ|お[ぁ曇■●]んこ|ワレメ|ワメメ|[■●]まここ|つるのまここ|おまここ)",
       "en": "pussy",
       "en_alts": ["cunt"],
       "forbid_en": [
@@ -229,7 +229,7 @@
         { "from": "(?i)\\bcooch(?:ie)?\\b", "to": "pussy" },
         { "from": "(?i)\\bvajayjay\\b", "to": "pussy" }
       ],
-      "note": "",
+      "note": "OCR-garbled/censored variants (お艦こ / おぁんこ / お曇んこ / ワメメ / ■まここ) mean pussy/slit, not clit.",
       "priority": 90
     },
     {

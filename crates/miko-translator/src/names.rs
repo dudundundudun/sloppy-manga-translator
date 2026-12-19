@@ -726,6 +726,57 @@ fn format_katakana_name_romaji(kata: &str) -> String {
         .join(" ")
 }
 
+/// Частые 1-иероглифные нарицательные слова, родство, местоимения, числа и животные,
+/// которые НЕ могут быть личными именами перед `ちゃん`/`くん`/`君`.
+pub(crate) const SINGLE_KANJI_NON_NAMES: &[&str] = &[
+    "母", "父", "兄", "姉", "弟", "妹", "婆", "爺", "嫁", "妻", "夫", "娘", "孫", "赤", "私",
+    "俺", "僕", "君", "彼", "誰", "何", "他", "皆", "女", "男", "子", "人", "方", "神", "犬",
+    "猫", "奥", "嬢", "坊", "姫", "王", "鬼", "敵", "奴", "町", "村", "市", "県", "国", "家",
+    "店", "客", "親", "叔", "伯", "祖", "曾", "甥", "姪", "義", "主", "師", "僧", "医", "氏",
+    "殿", "様", "衆", "連", "輩", "達", "全", "各", "本", "当", "同", "別", "新", "旧", "古",
+    "小", "大", "中", "高", "低", "老", "若", "美", "悪", "善", "変", "馬", "豚", "牛", "鳥",
+    "魚", "虫", "猿", "兎", "狐", "狸", "熊", "虎", "狼", "羊", "蛇", "龍", "竜", "草", "木",
+    "山", "川", "海", "空", "日", "年", "時", "今", "前", "後", "先", "長", "次", "末", "第",
+    "番", "歳", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "百", "千", "万",
+];
+
+pub(crate) fn is_single_kanji_non_name(kanji: &str) -> bool {
+    SINGLE_KANJI_NON_NAMES.contains(&kanji)
+}
+
+fn single_kanji_honorific_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?:^|[^\u{4E00}-\u{9FFF}々])([\u{4E00}-\u{9FFF}])(?:ちゃん|くん|君)")
+            .expect("valid single_kanji_honorific_regex")
+    })
+}
+
+/// Извлекает частые (`>= 3` вхождений) 1-иероглифные кандидаты личных имён с суффиксами
+/// `ちゃん`/`くん`/`君` (например, `苺ちゃん`), строго отсеивая родство, местоимения и нарицательные кандзи.
+pub(crate) fn extract_frequent_single_kanji_honorific_candidates(
+    lines: &[String],
+    min_count: usize,
+) -> Vec<(String, usize)> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for line in lines {
+        for caps in single_kanji_honorific_regex().captures_iter(line) {
+            if let Some(m) = caps.get(1) {
+                let k = m.as_str();
+                if !is_single_kanji_non_name(k) {
+                    *counts.entry(k.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    let mut ranked: Vec<(String, usize)> = counts
+        .into_iter()
+        .filter(|(_, c)| *c >= min_count)
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked
+}
+
 pub(crate) fn is_valid_katakana_given_name(stem: &str) -> bool {
     is_valid_auto_name_stem(stem, build_katakana_stoplist())
 }

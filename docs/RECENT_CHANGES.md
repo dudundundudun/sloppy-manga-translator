@@ -11,6 +11,25 @@
 
 ## Последние изменения
 
+### 2026-12-19 · v7.4.3 (uncommitted) — P0: стабильный reuse prewarmed `llama-server` с изоляцией CPU/GPU `mmproj`, P1: плотная группировка вычитки на `8192` ctx и честный учёт пропусков целевого языка, P2: 1-кандзи имена, OCR-цензура и `はぁ?!` QA lint
+
+- **P0 — Устранён лишний перезапуск прогретого `llama-server` и разделён кэш `history.tuned` (`crates/miko-translator/src/llamacpp.rs`):**
+  - Добавлены `RunningServerMeta`, `ReuseRequest` и `can_reuse_running_meta`: совместимость живого процесса (включая `projector_on_cpu`, `failed_projector`, `mtp_drafter`, `reserve_mib` и `device_lease`) проверяется **до** повторного `gpu::sample()` и пересчёта `should_offload_mmproj_to_cpu`, чтобы уже загруженная модель не занижала свободную ОЗУ и не перезапускалась с переносом `mmproj` обратно в VRAM (`starts: 3 → 1`, `adjustments: 1 → 0`).
+  - `LoadHistory::tuned` переведён на `TunedMoeKey` (включая `projector_on_cpu`): настройки CPU-`mmproj` больше не отбрасываются (`!caps.no_mmproj_offload` снят) и не конфликтуют с GPU-`mmproj`. `mtp_drafter_for` остаётся выключенным при `eff_moe > 0`, `--load-mode` не менялся.
+  - В локальном (gitignored) `config.json` обновлены `llamacpp_reserve_mib: 3072 → 2048` и `selected_model` на `gemma-4-26B-A4B-it-heretic-ara-v2.i1-Q6_K.gguf`.
+  - Тесты: `tuned_moe_key_isolates_cpu_and_gpu_mmproj_profiles`, `reuse_keeps_prewarmed_cpu_mmproj_and_gpu_mmproj_servers`.
+- **P1 и учёт пропущенных реплик целевого языка (`crates/miko-server/src/folder_job.rs`):**
+  - В `plan_review_chunk` при визуальной вычитке и `local_num_ctx >= 8192` лимиты расширены до `(max_pages=2, max_grouped_active=28, max_grouped_raw=32)` (явные `32`, не урезаемые `max_turns=24`; лимит изображений прежний — `<= 2×560 = 1120` ток.). При `6144 <= ctx < 8192` сохранено `(2, 16, max_turns.min(20))`, при `ctx < 6144` — `max_pages=1`.
+  - Добавлены `is_skipped_target_lang`, `count_manifest_skipped_target_lang` и `sync_target_lang_skip_reason` без изменения `is_text_already_in_target_lang` и паритета `compute_clean_state_hash_opts` / `RustCleanerEngine`: пустые реплики уже на целевом языке (`052.webp#9` `"Before"`) помечаются `skip_reason = "already_target_lang"` (и очищаются при смене языка) и отдельно выводятся в `quality_run.skipped_target_lang` и `TRANSLATION_REPORT.txt` (`Skipped target-lang blocks: N`), не смешиваясь с `missing_blocks`.
+  - Тесты: обновлён `plan_review_chunk_groups_adjacent_pages_within_visual_and_text_budgets`, добавлен `target_lang_skip_sync_tags_and_counts_without_marking_missing`.
+- **P2 — 1-кандзи имена, привязка кандзи-написаний, OCR-цензура и детерминированный `はぁ?!` QA lint (`crates/miko-translator/src/{names,jmnedict,qa_lint,proofread}.rs`, `crates/miko-translator/assets/canon_en_adult.json`):**
+  - В `names.rs` / `jmnedict.rs` добавлено извлечение частых (`>= 3`) 1-иероглифных личных имён с `ちゃん`/`くん`/`君` (строгий стоп-лист родства/местоимений/нарицательных + таблица `COMMON_SINGLE_KANJI_GIVEN_NAMES`, включая `苺 → Ichigo`) и консервативное выравнивание частых (`>= 2`) кандзи-имён к однозначным катакана-блокировкам (`裕子 → Yuuko`, `陽子 → Yooko`).
+  - В `canon_en_adult.json` (`anatomy_manko.jp_regex`) и `proofread.rs` (`suspicious_ocr_cipher_regex`) добавлены OCR-искажённые формы `お艦ん?こ|お[ぁ曇■●]んこ|ワメメ|[■●]まここ|つるのまここ` (плюс `[ロ■●]■コン|■コン|ココン` в `proofread.rs`; проверено на автономном `"お艦こ"` без `ん` и `ワレメ`). В конец `EDITORIAL PASS` добавлены компактные подсказки с сохранением побайтового `system`-префикса для KV-кэша.
+  - В `qa_lint.rs` добавлено детерминированное исправление `angry_haa_phew`: возмущённое `はぁ?!`/`はぁーっ?!` с переводом `Phew?`/`Phew?!`/`PHEW?!` переписывается в `Huh?`/`Huh?!`/`HUH?!` (исключая контекст облегчения и многоточие).
+  - Тесты: `jmnedict_locks_frequent_single_kanji_names_and_aligns_kanji_spelling_to_katakana_lock`, `lint_pair_fixes_angry_haa_mistranslated_as_phew_question`, `canon_anatomy_manko_matches_ocr_garbled_variants_without_false_positives`, `proofread_fixes_angry_haa_phew_via_qa_lint`, расширен `suspicious_ocr_cipher_and_school_qa_linter_work_as_expected`.
+- **Сборка release:** Пересобран `target/release/miko-studio-rs.exe` (`2026-12-19 14:45:53 +03:00`, `24 998 400 B`) — теперь включает и ранее не попавший в release-бинарник коммит `63d0309`, и все правки P0+P1+P2.
+- **Проверка:** `cargo clippy --workspace --all-targets -- -D warnings` (0 предупреждений), `cargo test --workspace` (240 passed, 0 failed, 4 ignored), `node crates/miko-server/tests/reliability-ui.cjs` (OK), `cargo build --release -p miko-server` (OK), `--self-check` (`SELF_CHECK OK | version=7.4.3 | startup_ms=9 | ui_exists=true | fonts=7 | onnx_models=6 | db_glossary=0`).
+
 ### 2026-12-18 · v7.4.3 (uncommitted) — Маркеры пола персонажей, точные правила вычитки, строгая температура `0.12` и `--n-cpu-moe 19` для `26B-A4B Q6_K`
 
 - **Анализ пола персонажей (`crates/miko-translator/src/{names,chapter}.rs`):**
