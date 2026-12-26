@@ -396,16 +396,25 @@ mod tests {
         let m5 = db.lookup("大丈夫。", "en", false, &[]).expect("daijoubu.");
         assert_eq!(m5.text, "I'm fine.");
 
-        let m6 = db.lookup("ドキドキ", "en", false, &[]).expect("dokidoki en");
+        let m6 = db
+            .lookup("ドキドキ", "en", false, &[])
+            .expect("dokidoki en");
         assert_eq!(m6.text, "*Ba-dump*");
         assert_eq!(m6.kind, FastMatchKind::Sfx);
 
-        let m7 = db.lookup("ドキドキ！", "ru", false, &[]).expect("dokidoki ru");
+        let m7 = db
+            .lookup("ドキドキ！", "ru", false, &[])
+            .expect("dokidoki ru");
         assert_eq!(m7.text, "*Тук-тук!*");
 
         // Длинные предложения не должны перехватываться
         assert!(db
-            .lookup("あんちゃんはユキエちゃんの甥っ子なんだってな", "en", false, &[])
+            .lookup(
+                "あんちゃんはユキエちゃんの甥っ子なんだってな",
+                "en",
+                false,
+                &[]
+            )
             .is_none());
 
         // Пользовательский глоссарий всегда побеждает

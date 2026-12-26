@@ -12,6 +12,7 @@ use miko_core::{
     TextBlock,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{self, Cursor},
@@ -20,6 +21,108 @@ use std::{
 };
 
 const HISTORY: usize = 8;
+
+/// Integrity status of a page's published output image relative to manifest metadata (MA-10.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutputIntegrity {
+    /// Output exists and its byte SHA-256 matches manifest `output_sha256`.
+    Verified,
+    /// Legacy page without `output_sha256` whose output file and stamp look valid.
+    LegacyOk,
+    /// Confirmed incomplete output (missing file, `needs_render`, or previous revision left on disk).
+    /// Safe to recover by re-rendering without calling an LLM or generator.
+    Incomplete { reason: &'static str },
+    /// Unknown external modification (including identical size & mtime with different bytes).
+    /// Must report conflict rather than silently overwriting.
+    TamperedConflict {
+        expected_sha256: String,
+        actual_sha256: String,
+        stamp_matched: bool,
+    },
+}
+
+impl OutputIntegrity {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::LegacyOk => "legacy_ok",
+            Self::Incomplete { .. } => "incomplete",
+            Self::TamperedConflict { .. } => "tampered_conflict",
+        }
+    }
+}
+
+pub fn inspect_output_state(dir: &Path, manifest: &Value, key: &str) -> OutputIntegrity {
+    let page = &manifest["pages"][key];
+    if !page.is_object() {
+        return OutputIntegrity::LegacyOk;
+    }
+    let dest = dir.join(key);
+    let expected_sha = page["output_sha256"].as_str().filter(|s| !s.is_empty());
+
+    let Some(expected_sha) = expected_sha else {
+        if !dest.is_file() {
+            return OutputIntegrity::Incomplete {
+                reason: "missing_output_file",
+            };
+        }
+        if page["needs_render"] == true {
+            return OutputIntegrity::Incomplete {
+                reason: "needs_render",
+            };
+        }
+        if !page["output_stamp"].is_null() && page["output_stamp"] != stamp(&dest) {
+            return OutputIntegrity::Incomplete {
+                reason: "legacy_stamp_mismatch",
+            };
+        }
+        return OutputIntegrity::LegacyOk;
+    };
+
+    if !dest.is_file() {
+        return OutputIntegrity::Incomplete {
+            reason: "missing_output_file",
+        };
+    }
+    let Ok(actual_sha) = crate::redraw_store::file_sha256(&dest) else {
+        return OutputIntegrity::Incomplete {
+            reason: "unreadable_output_file",
+        };
+    };
+    if actual_sha == expected_sha {
+        if page["needs_render"] == true {
+            return OutputIntegrity::Incomplete {
+                reason: "needs_render",
+            };
+        }
+        return OutputIntegrity::Verified;
+    }
+
+    // Bytes differ from current expected output_sha256.
+    // Check if the bytes match a known previous revision in history (confirmed failed image replace)
+    // or if needs_render is already flagged.
+    let matches_known_history = manifest["history"][key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|h| h["output_sha256"].as_str() == Some(actual_sha.as_str()));
+    if matches_known_history || page["needs_render"] == true {
+        return OutputIntegrity::Incomplete {
+            reason: if matches_known_history {
+                "previous_revision_on_disk"
+            } else {
+                "needs_render"
+            },
+        };
+    }
+
+    let stamp_matched = !page["output_stamp"].is_null() && page["output_stamp"] == stamp(&dest);
+    OutputIntegrity::TamperedConflict {
+        expected_sha256: expected_sha.to_string(),
+        actual_sha256: actual_sha,
+        stamp_matched,
+    }
+}
 
 pub fn failure(e: impl ToString) -> Response {
     let detail = e.to_string();
@@ -40,7 +143,15 @@ pub fn stamp(path: &Path) -> Value {
     }
 }
 pub fn current(page: &Value, src: &Path) -> bool {
-    page["source_stamp"].is_null() || page["source_stamp"] == stamp(src)
+    if !page["source_stamp"].is_null() && page["source_stamp"] != stamp(src) {
+        return false;
+    }
+    if let Some(expected_sha) = page["source_sha256"].as_str().filter(|s| !s.is_empty()) {
+        return crate::redraw_store::file_sha256(src)
+            .map(|actual| actual == expected_sha)
+            .unwrap_or(false);
+    }
+    true
 }
 pub fn revision(page: &Value) -> u64 {
     page["revision"].as_u64().unwrap_or(0)
@@ -78,10 +189,14 @@ pub fn info(m: &Value, key: &str) -> Value {
         .flatten()
         .rev()
         .map(|v| {
+            let layers_count = v["redraw_layers"].as_array().map_or(0, Vec::len);
             json!({
                 "revision": revision(v),
                 "updated_at": v["updated_at"],
-                "blocks_count": v["blocks_count"]
+                "blocks_count": v["blocks_count"],
+                "layers_count": layers_count,
+                "has_clean_base": v["clean_base"].is_object(),
+                "output_sha256": v["output_sha256"],
             })
         })
         .collect();
@@ -107,7 +222,16 @@ pub fn info(m: &Value, key: &str) -> Value {
                 }
         })
         .count();
-    json!({"revision":revision(page),"history":history,"missing_blocks":missing,"needs_render":page["needs_render"]})
+    let layers_count = page["redraw_layers"].as_array().map_or(0, Vec::len);
+    json!({
+        "revision": revision(page),
+        "history": history,
+        "missing_blocks": missing,
+        "needs_render": page["needs_render"],
+        "layers_count": layers_count,
+        "has_clean_base": page["clean_base"].is_object(),
+        "output_sha256": page["output_sha256"],
+    })
 }
 pub fn read(dir: &Path) -> io::Result<Value> {
     read_original(dir).map(|(value, _)| value)
@@ -205,6 +329,10 @@ fn put(m: &mut Value, key: &str, expected: u64, mut page: Value) -> io::Result<V
     if previous.is_object()
         && (previous["blocks"] != page["blocks"]
             || previous["source_stamp"] != page["source_stamp"]
+            || previous["redraw_layers"] != page["redraw_layers"]
+            || previous["clean_base"] != page["clean_base"]
+            || previous["sfx_exclusions"] != page["sfx_exclusions"]
+            || previous["sfx_layers"] != page["sfx_layers"]
             || [
                 "uppercase",
                 "min_font_size",
@@ -216,7 +344,16 @@ fn put(m: &mut Value, key: &str, expected: u64, mut page: Value) -> io::Result<V
             .iter()
             .any(|&k| previous[k] != page[k]))
     {
-        let old = previous.clone();
+        let mut old = previous.clone();
+        // MA-10.1: Before accepting the first layer, preserve the pinned clean_base ref in the
+        // pre-layer history entry so reverting to 0 layers reproduces cleanly without ONNX.
+        if old["clean_base"].is_null()
+            && page["clean_base"].is_object()
+            && old["source_stamp"] == page["source_stamp"]
+            && old["blocks"] == page["blocks"]
+        {
+            old["clean_base"] = page["clean_base"].clone();
+        }
         let list = &mut m["history"][key];
         if list.is_null() {
             *list = json!([])
@@ -307,6 +444,22 @@ pub fn checkpoint(dir: &Path, items: Vec<(String, u64, Value)>) -> Result<Vec<St
                     }
                     m["target_lang"] = json!(lang);
                 }
+                let prev = &m["pages"][&key];
+                for k in [
+                    "clean_base",
+                    "redraw_layers",
+                    "sfx_exclusions",
+                    "sfx_layers",
+                    "redraw_candidates",
+                    "source_sha256",
+                    "composite_hash",
+                    "final_render_key",
+                    "output_sha256",
+                ] {
+                    if page.get(k).is_none() && prev.get(k).is_some() {
+                        page[k] = prev[k].clone();
+                    }
+                }
                 page["needs_render"] = json!(true);
                 put(m, &key, expected, page)?;
             }
@@ -341,6 +494,14 @@ pub fn edit_snapshot(src: &Path, dest: &Path, expected: Option<u64>) -> Result<u
     let name = key(src)?;
     if !current(&m["pages"][name], src) {
         return Err(conflict("изменён оригинал, требуется повторное распознавание").to_string());
+    }
+    if let OutputIntegrity::TamperedConflict { stamp_matched, .. } =
+        inspect_output_state(dir, &m, name)
+    {
+        return Err(format!(
+            "Конфликт выходного файла ({name}): обнаружена неизвестная внешняя подмена байтов{}. Перезапись отменена.",
+            if stamp_matched { " при совпадающих размере и времени" } else { "" }
+        ));
     }
     check_revision(&m, name, expected)
 }
@@ -378,10 +539,17 @@ pub fn stage_page(
     if src == dest || (dest.exists() && src.canonicalize().ok() == dest.canonicalize().ok()) {
         return Err("Запись поверх оригинала запрещена".into());
     }
+    let source_sha256 = crate::redraw_store::file_sha256(src)
+        .map_err(|e| format!("Не удалось прочитать исходник: {e}"))?;
+    let output_sha256 = hex::encode(Sha256::digest(bytes));
     let img = StagedFile::new(dest, bytes).map_err(|e| e.to_string())?;
     page["output_stamp"] = stamp(img.path());
+    page["output_sha256"] = json!(output_sha256);
     page["needs_render"] = json!(false);
     page["source_stamp"] = source_stamp.clone();
+    if page["source_sha256"].is_null() {
+        page["source_sha256"] = json!(source_sha256);
+    }
     Ok(StagedPage {
         src: src.to_owned(),
         dir: dir.to_owned(),
@@ -400,8 +568,25 @@ fn apply_page(m: &mut Value, item: &mut StagedPage) -> io::Result<Value> {
     if source_stamp.is_null() || &stamp(src) != source_stamp {
         return Err(conflict("исходник изменился"));
     }
+    let live_src_sha = crate::redraw_store::file_sha256(src)
+        .map_err(|e| io::Error::other(format!("Не удалось проверить исходник: {e}")))?;
+    if let Some(staged_sha) = page["source_sha256"].as_str().filter(|s| !s.is_empty()) {
+        if staged_sha != live_src_sha {
+            return Err(conflict("байты исходника изменились"));
+        }
+    } else {
+        page["source_sha256"] = json!(live_src_sha);
+    }
     if revision(&m["pages"][name]) != expected || expected == u64::MAX {
         return Err(conflict(name));
+    }
+    if let OutputIntegrity::TamperedConflict { stamp_matched, .. } =
+        inspect_output_state(&item.dir, m, name)
+    {
+        return Err(io::Error::other(format!(
+            "Конфликт выходного файла ({name}): обнаружена неизвестная внешняя подмена байтов{}. Перезапись отменена.",
+            if stamp_matched { " при совпадающих размере и времени" } else { "" }
+        )));
     }
     let old = &m["pages"][name];
     for k in [
@@ -415,9 +600,45 @@ fn apply_page(m: &mut Value, item: &mut StagedPage) -> io::Result<Value> {
         "font_scale_pct",
         "default_font",
         "overflow_mode",
+        "clean_base",
+        "redraw_layers",
+        "sfx_exclusions",
+        "sfx_layers",
+        "redraw_candidates",
+        "composite_hash",
+        "final_render_key",
     ] {
         if page.get(k).is_none() && old.get(k).is_some() {
             page[k] = old[k].clone();
+        }
+    }
+    // Re-verify pinned clean_base and layer artifacts under chapter lock (MA-10.3).
+    if page["clean_base"].is_object()
+        || page["redraw_layers"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    {
+        let verif = crate::redraw_store::inspect_page_layers(&item.dir, &page, Some(&live_src_sha))
+            .map_err(io::Error::other)?;
+        match verif.state.as_str() {
+            "stale_source" => {
+                return Err(conflict(
+                    "исходник не совпадает с закреплённой основой или слоями",
+                ));
+            }
+            "missing_ref" => {
+                return Err(io::Error::other(format!(
+                    "Конфликт: отсутствуют файлы слоёв ({})",
+                    verif.missing_refs.join("; ")
+                )));
+            }
+            "blocked_tail" => {
+                return Err(io::Error::other(format!(
+                    "Конфликт: зависимые слои заблокированы до нового сравнения ({})",
+                    verif.blocked_layer_ids.join(", ")
+                )));
+            }
+            _ => {}
         }
     }
     if let Some(lang) = page["target_lang"].as_str() {
@@ -516,6 +737,58 @@ pub fn publish(
     let item = stage_page(src, dest, expected, source_stamp, page, bytes)?;
     let dir = item.dir.clone();
     publish_group(&dir, vec![item])?.pop().expect("one page")
+}
+
+/// Recovers a confirmed incomplete output image on disk without bumping revision or invoking models (MA-10.3).
+/// Rejects unknown external tampering (`TamperedConflict`) with a conflict error.
+pub fn recover_incomplete_output(
+    dir: &Path,
+    name: &str,
+    expected_rev: u64,
+    rendered_bytes: &[u8],
+) -> Result<Value, String> {
+    let dest = dir.join(name);
+    let rendered_sha = hex::encode(Sha256::digest(rendered_bytes));
+    let staged = StagedFile::new(&dest, rendered_bytes).map_err(|e| e.to_string())?;
+    let next_stamp = stamp(staged.path());
+    let mut commit_err: Option<String> = None;
+
+    let (res, _) = transact(
+        dir,
+        |m| {
+            if revision(&m["pages"][name]) != expected_rev {
+                return Err(conflict(name));
+            }
+            match inspect_output_state(dir, m, name) {
+                OutputIntegrity::TamperedConflict { stamp_matched, .. } => {
+                    return Err(io::Error::other(format!(
+                        "Конфликт выходного файла ({name}): обнаружена неизвестная подмена байтов{}. Автовосстановление запрещено.",
+                        if stamp_matched { " при совпадающих размере и времени" } else { "" }
+                    )));
+                }
+                OutputIntegrity::Verified | OutputIntegrity::LegacyOk => {
+                    return Ok((info(m, name), None));
+                }
+                OutputIntegrity::Incomplete { .. } => {}
+            }
+            m["pages"][name]["output_stamp"] = next_stamp.clone();
+            m["pages"][name]["output_sha256"] = json!(rendered_sha);
+            m["pages"][name]["needs_render"] = json!(false);
+            Ok((info(m, name), Some(staged)))
+        },
+        |(_, staged_slot)| {
+            if let Some(s) = staged_slot.take() {
+                if let Err(e) = s.commit() {
+                    commit_err = Some(format!("Не удалось заменить файл при восстановлении: {e}"));
+                }
+            }
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    if let Some(err) = commit_err {
+        return Err(err);
+    }
+    Ok(res)
 }
 
 #[cfg(test)]

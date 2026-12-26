@@ -768,7 +768,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "miko-cleaner"
-version = "7.4.3"
+version = "8.0.0"
 dependencies = [
  "hex",
  "image",
@@ -783,18 +783,21 @@ dependencies = [
 
 [[package]]
 name = "miko-core"
-version = "7.4.3"
+version = "8.0.0"
 dependencies = [
+ "getrandom",
+ "hex",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "url",
 ]
 
 [[package]]
 name = "miko-ocr"
-version = "7.4.3"
+version = "8.0.0"
 dependencies = [
  "image",
  "miko-cleaner",
@@ -808,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "miko-ort"
-version = "7.4.3"
+version = "8.0.0"
 dependencies = [
  "ort",
  "serde",
@@ -817,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "miko-renderer"
-version = "7.4.3"
+version = "8.0.0"
 dependencies = [
  "ab_glyph",
  "image",
@@ -831,13 +834,14 @@ dependencies = [
 
 [[package]]
 name = "miko-server"
-version = "7.4.3"
+version = "8.0.0"
 dependencies = [
  "ab_glyph",
  "axum",
  "base64 0.22.1",
  "flate2",
  "futures-util",
+ "getrandom",
  "hex",
  "image",
  "miko-cleaner",
@@ -861,7 +865,7 @@ dependencies = [
 
 [[package]]
 name = "miko-translator"
-version = "7.4.3"
+version = "8.0.0"
 dependencies = [
  "flate2",
  "futures-util",

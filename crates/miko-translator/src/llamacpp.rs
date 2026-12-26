@@ -3,6 +3,8 @@ use crate::local_models::{
     is_auxiliary_mmproj, is_auxiliary_mtp, is_auxiliary_non_model, parse_split_gguf_part,
     recommended_n_cpu_moe,
 };
+pub mod admission;
+use miko_core::storage::operations::{Journal, Outcome, Resource};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -55,6 +57,47 @@ pub enum VisionDemand {
     Required,
 }
 
+/// Состояние проверки мультимодальной пары GGUF + mmproj (MA-07.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisionState {
+    Available,
+    NotLoaded,
+    Incompatible,
+}
+
+impl VisionState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Available => "Доступно",
+            Self::NotLoaded => "Не загружено",
+            Self::Incompatible => "Несовместимо",
+        }
+    }
+}
+
+/// Детальный статус пары GGUF + mmproj для UI и шлюза `/ai/vision/*` (MA-07.1).
+#[derive(Debug, Clone, Serialize)]
+pub struct VisionPairInfo {
+    pub state: VisionState,
+    pub label: &'static str,
+    pub model_supported: bool,
+    pub projector_file: Option<String>,
+    pub mismatched_projectors: Vec<String>,
+    pub verified: bool,
+    pub probe_error: Option<String>,
+    pub loaded_with_projector: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct VisionProbeCache {
+    model_id: String,
+    model_stamp: (u64, u128),
+    projector_stamp: (u64, u128),
+    passed: bool,
+    error: Option<String>,
+}
+
 /// Текущее состояние встроенного турбо-движка `llama-server`.
 #[derive(Debug, Clone, Serialize)]
 pub struct LlamaCppStatus {
@@ -73,6 +116,7 @@ pub struct LlamaCppStatus {
 }
 
 struct RunningLlamaProcess {
+    kv: &'static str,
     child: Child,
     #[cfg(windows)]
     _job: Option<win_job::WinJobHandle>,
@@ -212,7 +256,8 @@ pub struct LlamaRequestGuard {
 
 impl Drop for LlamaRequestGuard {
     fn drop(&mut self) {
-        self.last_activity_ts.store(now_unix_secs(), Ordering::SeqCst);
+        self.last_activity_ts
+            .store(now_unix_secs(), Ordering::SeqCst);
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -572,6 +617,8 @@ impl LlamaInferenceStats {
 
 /// Управляет локальными GGUF-моделями и жизненным циклом фонового `llama-server`.
 pub struct LlamaCppManager {
+    journal: std::sync::OnceLock<Arc<Journal>>,
+    rejected: std::sync::Mutex<Option<admission::Footprint>>,
     base_dir: Option<PathBuf>,
     running: Arc<Mutex<Option<RunningLlamaProcess>>>,
     http: reqwest::Client,
@@ -583,6 +630,7 @@ pub struct LlamaCppManager {
     activity: std::sync::Mutex<Activity>,
     loads: std::sync::Mutex<LoadHistory>,
     inference: std::sync::Mutex<LlamaInferenceStats>,
+    vision_probe: std::sync::Mutex<Option<VisionProbeCache>>,
     release_onnx: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
@@ -681,10 +729,13 @@ impl LlamaCppManager {
     pub fn new(base_dir: Option<PathBuf>) -> Self {
         let http = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(3))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("loopback manager client");
         Self {
+            journal: Default::default(),
+            rejected: Default::default(),
             base_dir,
             running: Arc::new(Mutex::new(None)),
             http,
@@ -696,8 +747,171 @@ impl LlamaCppManager {
             activity: Default::default(),
             loads: Default::default(),
             inference: Default::default(),
+            vision_probe: Default::default(),
             release_onnx: Default::default(),
         }
+    }
+
+    fn file_stamp_pair(path: &Path) -> Option<(u64, u128)> {
+        let meta = fs::metadata(path).ok()?;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Some((meta.len(), mtime))
+    }
+
+    /// Проверяет совместимость пары GGUF + mmproj и кэшированный результат пробы на различимых изображениях (MA-07.1).
+    pub fn inspect_vision_pair(&self, model_id: &str) -> VisionPairInfo {
+        let loaded_with_projector = self
+            .runtime_profile()
+            .is_some_and(|(m, _, _, proj)| proj && model_id.ends_with(&m));
+        let Ok((resolved, _, _)) = self.resolve_gguf_path(model_id) else {
+            return VisionPairInfo {
+                state: VisionState::Incompatible,
+                label: VisionState::Incompatible.label(),
+                model_supported: false,
+                projector_file: None,
+                mismatched_projectors: Vec::new(),
+                verified: false,
+                probe_error: Some("Выбранная локальная GGUF-модель не найдена".into()),
+                loaded_with_projector: false,
+            };
+        };
+        let leaf_lower = resolved
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let subfamily = classify_vision_subfamily(&leaf_lower);
+
+        let mut mismatched = Vec::new();
+        for (_, dir) in self.candidate_gguf_dirs(&resolved) {
+            if let Ok(rd) = fs::read_dir(&dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if !p.is_file() {
+                        continue;
+                    }
+                    let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    let low = name.to_ascii_lowercase();
+                    if is_auxiliary_mmproj(&low)
+                        && (subfamily.is_none() || classify_vision_subfamily(&low) != subfamily)
+                        && !mismatched.iter().any(|x: &String| x == name)
+                    {
+                        mismatched.push(name.to_string());
+                    }
+                }
+            }
+        }
+        mismatched.sort();
+
+        if subfamily.is_none() {
+            return VisionPairInfo {
+                state: VisionState::Incompatible,
+                label: VisionState::Incompatible.label(),
+                model_supported: false,
+                projector_file: None,
+                mismatched_projectors: mismatched,
+                verified: false,
+                probe_error: Some(
+                    "Выбранная GGUF-модель не относится к поддерживаемым Vision-семействам".into(),
+                ),
+                loaded_with_projector: false,
+            };
+        }
+
+        let Some(proj_path) = self.projector_for(&resolved, true) else {
+            let reason = if !mismatched.is_empty() {
+                "Найден неподходящий проектор mmproj от другого семейства моделей".to_string()
+            } else {
+                "Для выбранной модели отсутствует совместимый проектор mmproj".to_string()
+            };
+            return VisionPairInfo {
+                state: VisionState::Incompatible,
+                label: VisionState::Incompatible.label(),
+                model_supported: true,
+                projector_file: None,
+                mismatched_projectors: mismatched,
+                verified: false,
+                probe_error: Some(reason),
+                loaded_with_projector: false,
+            };
+        };
+
+        let projector_file = proj_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_string);
+        let model_stamp = Self::file_stamp_pair(&resolved).unwrap_or((0, 0));
+        let proj_stamp = Self::file_stamp_pair(&proj_path).unwrap_or((0, 0));
+
+        let cached = self
+            .vision_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(c) = cached {
+            if c.model_id == model_id
+                && c.model_stamp == model_stamp
+                && c.projector_stamp == proj_stamp
+            {
+                let st = if c.passed {
+                    VisionState::Available
+                } else {
+                    VisionState::Incompatible
+                };
+                return VisionPairInfo {
+                    state: st,
+                    label: st.label(),
+                    model_supported: true,
+                    projector_file,
+                    mismatched_projectors: mismatched,
+                    verified: c.passed,
+                    probe_error: c.error,
+                    loaded_with_projector,
+                };
+            }
+        }
+
+        VisionPairInfo {
+            state: VisionState::NotLoaded,
+            label: VisionState::NotLoaded.label(),
+            model_supported: true,
+            projector_file,
+            mismatched_projectors: mismatched,
+            verified: false,
+            probe_error: None,
+            loaded_with_projector,
+        }
+    }
+
+    /// Сохраняет результат проверки Vision (привязан к точным меткам файлов GGUF и mmproj).
+    pub fn record_vision_probe(&self, model_id: &str, passed: bool, error: Option<String>) {
+        let Ok((resolved, _, _)) = self.resolve_gguf_path(model_id) else {
+            return;
+        };
+        let Some(proj_path) = self.projector_for(&resolved, true) else {
+            return;
+        };
+        let model_stamp = Self::file_stamp_pair(&resolved).unwrap_or((0, 0));
+        let projector_stamp = Self::file_stamp_pair(&proj_path).unwrap_or((0, 0));
+        *self.vision_probe.lock().unwrap_or_else(|e| e.into_inner()) = Some(VisionProbeCache {
+            model_id: model_id.to_string(),
+            model_stamp,
+            projector_stamp,
+            passed,
+            error,
+        });
+    }
+
+    /// Сбрасывает кэш проверки Vision (например, при смене профиля или в тестах).
+    pub fn clear_vision_probe(&self) {
+        *self.vision_probe.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub fn set_reserve_mib(&self, mib: u32) {
@@ -737,12 +951,37 @@ impl LlamaCppManager {
         ))
     }
 
-    fn ticket(&self, label: String) -> Ticket<'_> {
+    fn enqueue(&self, label: String, bounded: bool) -> Result<Ticket<'_>, String> {
         let mut a = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+        if bounded && a.waiting.len() >= 32 {
+            return Err("Очередь устройства заполнена. Повторите позже.".into());
+        }
         a.next += 1;
         let id = a.next;
         a.waiting.push((id, label));
-        Ticket { manager: self, id }
+        Ok(Ticket { manager: self, id })
+    }
+
+    fn ticket(&self, label: String) -> Ticket<'_> {
+        self.enqueue(label, false).expect("unbounded cleanup")
+    }
+
+    pub async fn admit(&self, label: impl Into<String>) -> Result<DeviceLease<'_>, String> {
+        let ticket = self.enqueue(label.into(), true)?;
+        let lock = tokio::time::timeout(Duration::from_secs(900), self.device.lock())
+            .await
+            .map_err(|_| "Истекло время ожидания устройства".to_owned())?;
+        let lease = ticket.activate(lock);
+        lease.check_ready()?;
+        Ok(lease)
+    }
+
+    pub fn admit_blocking(&self, label: &str) -> Result<DeviceLease<'_>, String> {
+        let lease = self
+            .enqueue(label.into(), true)?
+            .activate(self.device.blocking_lock());
+        lease.check_ready()?;
+        Ok(lease)
     }
 
     pub async fn acquire_device(&self, label: impl Into<String>) -> DeviceLease<'_> {
@@ -766,7 +1005,8 @@ impl LlamaCppManager {
 
     /// Фиксирует активность `llama-server`, откладывая таймер автовыгрузки.
     pub fn touch_activity(&self) {
-        self.last_activity_ts.store(now_unix_secs(), Ordering::SeqCst);
+        self.last_activity_ts
+            .store(now_unix_secs(), Ordering::SeqCst);
     }
 
     /// Возвращает RAII-гарду на время активного HTTP-запроса к `llama-server`.
@@ -798,7 +1038,8 @@ impl LlamaCppManager {
                 if in_flight.load(Ordering::SeqCst) > 0 {
                     continue;
                 }
-                let idle_secs = now_unix_secs().saturating_sub(last_activity.load(Ordering::SeqCst));
+                let idle_secs =
+                    now_unix_secs().saturating_sub(last_activity.load(Ordering::SeqCst));
                 if idle_secs < LLAMA_IDLE_UNLOAD_SECS {
                     continue;
                 }
@@ -806,7 +1047,8 @@ impl LlamaCppManager {
                 if in_flight.load(Ordering::SeqCst) > 0 {
                     continue;
                 }
-                let idle_recheck = now_unix_secs().saturating_sub(last_activity.load(Ordering::SeqCst));
+                let idle_recheck =
+                    now_unix_secs().saturating_sub(last_activity.load(Ordering::SeqCst));
                 if idle_recheck >= LLAMA_IDLE_UNLOAD_SECS {
                     if let Some(proc_info) = guard.take() {
                         tracing::info!(
@@ -915,7 +1157,10 @@ impl LlamaCppManager {
                 .and_then(|s| s.to_str())
                 .unwrap_or(&rel)
                 .to_string();
-            if is_auxiliary_mmproj(&leaf) || is_auxiliary_mtp(&leaf) || is_auxiliary_non_model(&leaf) {
+            if is_auxiliary_mmproj(&leaf)
+                || is_auxiliary_mtp(&leaf)
+                || is_auxiliary_non_model(&leaf)
+            {
                 continue;
             }
             if let Some((stem, part, _total)) = parse_split_gguf_part(&leaf) {
@@ -959,11 +1204,11 @@ impl LlamaCppManager {
             .filter(|g| g.total_bytes > 50 * 1024 * 1024)
             .map(|mut g| {
                 g.shards.sort_by_key(|(p, _)| *p);
-                let shard_rel_paths: Vec<String> =
-                    g.shards.into_iter().map(|(_, r)| r).collect();
+                let shard_rel_paths: Vec<String> = g.shards.into_iter().map(|(_, r)| r).collect();
                 let quant = extract_gguf_quant(&g.primary_leaf);
                 let prof = inference_profile_for_model(&g.primary_rel, None);
-                let fit = assess_hardware_fit_for_model(&g.primary_rel, g.total_bytes, &quant, true);
+                let fit =
+                    assess_hardware_fit_for_model(&g.primary_rel, g.total_bytes, &quant, true);
                 let n_moe = recommended_n_cpu_moe(&g.primary_rel, g.total_bytes, 0);
                 let size_gb =
                     ((g.total_bytes as f64) / (1024.0 * 1024.0 * 1024.0) * 100.0).round() / 100.0;
@@ -989,7 +1234,10 @@ impl LlamaCppManager {
     }
 
     /// Проверяет и разрешает относительный путь к GGUF внутри `models/gguf/` (включая подсчёт split-шардов).
-    pub fn resolve_gguf_path(&self, model_ref: &str) -> Result<(PathBuf, u64, Vec<PathBuf>), String> {
+    pub fn resolve_gguf_path(
+        &self,
+        model_ref: &str,
+    ) -> Result<(PathBuf, u64, Vec<PathBuf>), String> {
         let gguf_root = self
             .gguf_dir()
             .ok_or_else(|| "Папка models/gguf не настроена".to_string())?;
@@ -1005,7 +1253,9 @@ impl LlamaCppManager {
             || clean.contains('\0')
             || !clean.to_ascii_lowercase().ends_with(".gguf")
         {
-            return Err(format!("Недопустимый путь к локальной GGUF-модели: '{model_ref}'"));
+            return Err(format!(
+                "Недопустимый путь к локальной GGUF-модели: '{model_ref}'"
+            ));
         }
 
         let candidate = gguf_root.join(&clean);
@@ -1013,8 +1263,8 @@ impl LlamaCppManager {
             return Err(format!("GGUF-файл не найден: {}", candidate.display()));
         }
         let canon_root = fs::canonicalize(&gguf_root).unwrap_or(gguf_root.clone());
-        let canon_file = fs::canonicalize(&candidate)
-            .map_err(|e| format!("Ошибка пути к GGUF: {e}"))?;
+        let canon_file =
+            fs::canonicalize(&candidate).map_err(|e| format!("Ошибка пути к GGUF: {e}"))?;
         if !canon_file.starts_with(&canon_root) {
             return Err("Доступ к GGUF вне папки models/gguf запрещён".to_string());
         }
@@ -1034,8 +1284,9 @@ impl LlamaCppManager {
                                 if let Some((other_stem, _, _)) = parse_split_gguf_part(other_leaf)
                                 {
                                     if other_stem.eq_ignore_ascii_case(&stem) {
-                                        total_bytes = total_bytes
-                                            .saturating_add(ent.metadata().map(|m| m.len()).unwrap_or(0));
+                                        total_bytes = total_bytes.saturating_add(
+                                            ent.metadata().map(|m| m.len()).unwrap_or(0),
+                                        );
                                         shards.push(p);
                                     }
                                 }
@@ -1276,7 +1527,7 @@ impl LlamaCppManager {
         n_cpu_moe_override: u32,
         prefer_vision: bool,
     ) -> Result<String, String> {
-        let lease = self.acquire_device(format!("Загрузка · {model_ref}")).await;
+        let lease = self.admit(format!("Загрузка · {model_ref}")).await?;
         let vision = if prefer_vision {
             VisionDemand::Prefer
         } else {
@@ -1302,6 +1553,7 @@ impl LlamaCppManager {
         vision: VisionDemand,
     ) -> Result<String, LaunchError> {
         assert!(std::ptr::eq(self, lease.manager));
+        lease.check_ready()?;
         let bin_path = self.find_binary().ok_or_else(|| {
             "Турбо-движок llama-server.exe не установлен. Нажмите «Установить llama.cpp» в настройках.".to_string()
         })?;
@@ -1319,6 +1571,37 @@ impl LlamaCppManager {
         .await
     }
 
+    /// The caller holds the compute lease through prompt sizing and stream drain.
+    /// A text request may share a resident Vision model without using its projector.
+    pub(crate) async fn chat_runtime(
+        &self,
+        lease: &DeviceLease<'_>,
+        model: &str,
+        ctx: u32,
+        moe: u32,
+        reserve: u32,
+    ) -> Result<(String, u32), LaunchError> {
+        if reserve != self.reserve_mib() {
+            return Err("Изменён резерв памяти".to_string().into());
+        }
+        let url = self
+            .ensure_running_locked(lease, model, ctx, moe, VisionDemand::Off)
+            .await?;
+        let mut guard = self.running.lock().await;
+        let proc = guard
+            .as_mut()
+            .ok_or_else(|| "Движок остановлен".to_string())?;
+        if proc.rel_model_name != model
+            || proc.num_ctx != ctx
+            || proc.requested_reserve_mib != reserve
+            || !matches!(proc.child.try_wait(), Ok(None))
+            || url != format!("http://127.0.0.1:{}", proc.port)
+        {
+            return Err("Профиль запущенной модели изменился".to_string().into());
+        }
+        Ok((url, proc.child.id()))
+    }
+
     /// Probe the complete candidate set under the same lease as the final switch.
     pub async fn probe_candidate(
         &self,
@@ -1328,6 +1611,7 @@ impl LlamaCppManager {
         context: u32,
     ) -> Result<(), String> {
         assert!(std::ptr::eq(self, lease.manager));
+        lease.check_ready()?;
         let bin = self
             .find_binary()
             .ok_or("Для пробного запуска установите llama.cpp или выберите «Только скачать»")?;
@@ -1366,6 +1650,65 @@ impl LlamaCppManager {
         n_cpu_moe_override: u32,
         vision: VisionDemand,
     ) -> Result<String, LaunchError> {
+        let footprint = admission::Footprint::gguf(
+            model_ref,
+            num_ctx_override,
+            n_cpu_moe_override,
+            vision != VisionDemand::Off,
+            self.reserve_mib(),
+        );
+        self.check_profile(&footprint)?;
+        let work = lease.start(Resource::Load, std::process::id())?;
+        let result = self
+            .launch_inner(
+                lease,
+                &work,
+                bin_path,
+                model_ref,
+                model_path,
+                total_bytes,
+                num_ctx_override,
+                n_cpu_moe_override,
+                vision,
+            )
+            .await;
+        if matches!(&result, Err(LaunchError::Other(msg)) if msg == admission::SMALLER) {
+            self.reject_profile(footprint);
+            self.recheck_after_oom().await;
+        }
+        work.finish(match &result {
+            Ok(_) => Outcome::Done,
+            Err(LaunchError::Memory(_)) => Outcome::Oom,
+            Err(LaunchError::Other(msg)) if msg == admission::SMALLER => Outcome::Oom,
+            Err(_) => Outcome::Failed,
+        })?;
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn launch_inner(
+        &self,
+        lease: &DeviceLease<'_>,
+        work: &admission::Work<'_>,
+        bin_path: PathBuf,
+        model_ref: &str,
+        model_path: PathBuf,
+        total_bytes: u64,
+        num_ctx_override: u32,
+        n_cpu_moe_override: u32,
+        vision: VisionDemand,
+    ) -> Result<String, LaunchError> {
+        let target = crate::gpu::sample();
+        let heavy = self.tracked() && total_bytes > 8 * 1024 * 1024 * 1024;
+        if heavy
+            && (target.device_id.is_none()
+                || target.free_mib.is_none()
+                || target.host_free().is_none()
+                || target.commit_free_mib.is_none())
+        {
+            // Refuse before evicting a working model when the device cannot be identified.
+            return Err(admission::NO_SENSOR.to_string().into());
+        }
         let prof = inference_profile_for_model(
             model_ref,
             if num_ctx_override >= 1024 {
@@ -1435,6 +1778,11 @@ impl LlamaCppManager {
                                 wait_secs: 5,
                             }));
                         }
+                    }
+                    if heavy
+                        && !crate::gpu::sample().permits_transition(target.device_id.as_deref())
+                    {
+                        return Err(admission::NO_SENSOR.to_string().into());
                     }
                     self.touch_activity();
                     self.ensure_idle_watchdog();
@@ -1572,11 +1920,16 @@ impl LlamaCppManager {
             boot_mem.ram_total_mib,
             available_ram(&boot_mem),
         );
-        let use_load_mode_none = should_use_load_mode_none(
-            prof.is_moe,
-            eff_moe,
-            available_ram(&boot_mem),
-        );
+        let use_load_mode_none =
+            should_use_load_mode_none(prof.is_moe, eff_moe, available_ram(&boot_mem))
+                || (self.tracked()
+                    && std::env::var_os("LLAMA_ARG_LOAD_MODE").is_none()
+                    && dense_vision_without_mmap(
+                        &rel_name,
+                        projector.is_some(),
+                        eff_ctx,
+                        &boot_mem,
+                    ));
         let mut caps = LlamaSpawnCapabilities {
             reserve_mib: effective_reserve_mib,
             use_fit_flags: true,
@@ -1605,6 +1958,9 @@ impl LlamaCppManager {
                 caps.no_mmproj_offload = false;
             }
             let memory = crate::gpu::sample();
+            if heavy && !memory.permits_transition(target.device_id.as_deref()) {
+                return Err(admission::NO_SENSOR.to_string().into());
+            }
             if let Some(free_mib @ 0..=1535) = available_ram(&memory) {
                 return Err(LaunchError::Memory(MemoryLimit::Ram { free_mib }));
             }
@@ -1678,6 +2034,7 @@ impl LlamaCppManager {
             let child_job = win_job::attach_child_kill_on_close(&child);
             // A cancelled startup must reap its process even when no Windows Job is available.
             let mut started_process = RunningLlamaProcess {
+                kv: if caps.use_kv_quant { "q8_0" } else { "default" },
                 child,
                 #[cfg(windows)]
                 _job: child_job,
@@ -1697,6 +2054,7 @@ impl LlamaCppManager {
                 automatic_moe: auto_moe,
             };
 
+            work.pid(started_process.child.id())?;
             {
                 let mut history = self.loads.lock().unwrap_or_else(|e| e.into_inner());
                 let stats = &mut history.stats;
@@ -1810,6 +2168,9 @@ impl LlamaCppManager {
                             break;
                         }
                     }
+                    if admission::is_oom(&low_log) {
+                        return Err(admission::SMALLER.to_string().into());
+                    }
                     if attempt < 7 && mtp_drafter.take().is_some() {
                         tracing::warn!(
                             "Не удалось запустить llama-server с ускорителем MTP (draft-mtp), повторный запуск без -md"
@@ -1859,19 +2220,7 @@ impl LlamaCppManager {
                         retry_with_adjusted_caps = true;
                         break;
                     }
-                    let tail_snippet: String = log_tail
-                        .lines()
-                        .rev()
-                        .take(10)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .collect::<Vec<_>>()
-                        .join(" | ");
-                    return Err(format!(
-                        "llama-server завершился при запуске ({exit_st}): {tail_snippet}"
-                    )
-                    .into());
+                    return Err(format!("llama-server завершился при запуске ({exit_st})").into());
                 }
                 if self.ping_health(&base_url).await {
                     ready = true;
@@ -1889,7 +2238,30 @@ impl LlamaCppManager {
                     .into());
             }
 
-            let measured = crate::gpu::sample();
+            let mut measured = crate::gpu::sample();
+            if heavy {
+                // Windows may still be reclaiming mapped pages just after /health.
+                // Never start inference, adjust the model or retry a POST while waiting.
+                for sample in 0..=12 {
+                    let Some(free_mib) = measured.host_free() else {
+                        return Err(admission::NO_SENSOR.to_string().into());
+                    };
+                    if measured.device_id != target.device_id
+                        || measured.free_mib.is_none()
+                        || measured.commit_free_mib.is_none_or(|m| m < 1536)
+                    {
+                        return Err(admission::NO_SENSOR.to_string().into());
+                    }
+                    if free_mib >= 1536 {
+                        break;
+                    }
+                    if sample == 12 {
+                        return Err(LaunchError::Memory(MemoryLimit::Ram { free_mib }));
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    measured = crate::gpu::sample();
+                }
+            }
             let rejected = started_process.used_fit
                 && [&log_path, &stderr_log_path]
                     .into_iter()
@@ -2015,6 +2387,44 @@ impl LlamaCppManager {
                     wait_secs: 60,
                 }));
             }
+            // Fit may shrink n_ctx. Do not announce the requested value as the
+            // effective value, or reuse a different model already occupying a port.
+            let mut response = self
+                .http
+                .get(format!("{base_url}/props"))
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|_| "Недоступны параметры llama.cpp".to_string())?;
+            let mut bytes = Vec::new();
+            while let Some(part) = response
+                .chunk()
+                .await
+                .map_err(|_| "Обрыв чтения параметров llama.cpp".to_string())?
+            {
+                if bytes.len().saturating_add(part.len()) > 2 * 1024 * 1024 {
+                    return Err("Превышен размер параметров llama.cpp".to_string().into());
+                }
+                bytes.extend_from_slice(&part);
+            }
+            let props = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .map_err(|_| "Некорректные параметры llama.cpp".to_string())?;
+            let expected =
+                fs::canonicalize(&model_path).map_err(|_| "Недоступен файл GGUF".to_string())?;
+            if !matches!(started_process.child.try_wait(), Ok(None))
+                || props["model_path"]
+                    .as_str()
+                    .and_then(|path| fs::canonicalize(path).ok())
+                    .as_ref()
+                    != Some(&expected)
+            {
+                return Err("Загружена другая модель".to_string().into());
+            }
+            started_process.num_ctx = props["default_generation_settings"]["n_ctx"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| "Не подтверждён контекст llama.cpp".to_string())?;
             *guard = Some(started_process);
             self.touch_activity();
             self.ensure_idle_watchdog();
@@ -2132,7 +2542,31 @@ pub(crate) fn recommended_cache_budget(
     }
 }
 
-/// Включает `--load-mode none` только для MoE-моделей с CPU-оффлоадом при большом запасе свободного ОЗУ
+// The measured 31B Q6 Vision profile maps nearly the entire model into
+// physical RAM on Windows, including weights also resident in VRAM. Choose
+// the loading method before startup. Never retry an OOM with other settings.
+fn dense_vision_without_mmap(
+    model: &str,
+    projector: bool,
+    ctx: u32,
+    memory: &crate::gpu::Sample,
+) -> bool {
+    let name = model.to_ascii_lowercase();
+    projector
+        && ctx <= 8192
+        && classify_vision_subfamily(&name) == Some(VisionSubfamily::Gemma4_31B)
+        && name.ends_with("q6_k.gguf")
+        && memory.device_id.is_some()
+        && memory
+            .total_mib
+            .is_some_and(|m| (15_360..=16_384).contains(&m))
+        && memory.free_mib.is_some_and(|m| m >= 14_000)
+        && memory.ram_total_mib.is_some_and(|m| m <= 32_768)
+        && memory.host_free().is_some_and(|m| m >= 20_480)
+        && memory.commit_free_mib.is_some_and(|m| m >= 20_480)
+}
+
+/// Включает `--load-mode none` для MoE-моделей с CPU-оффлоадом при большом запасе свободного ОЗУ
 /// (`>= 20 ГиБ` до загрузки), чтобы убрать предупреждение `mmap`+CPU overrides и холодный page-in на 1-м запросе,
 /// не рискуя свопом при запущенном браузере / нехватке ОЗУ.
 pub(crate) fn should_use_load_mode_none(
@@ -2237,7 +2671,11 @@ pub(crate) fn build_llama_server_args(
     if caps.use_kv_quant {
         // 8-битный KV-кэш уменьшает расход VRAM на контекст ~в 2 раза практически без потери качества,
         // позволяя держать ctx=8192 для больших однозапросных пачек манги.
-        args.extend(["-ctk", "q8_0", "-ctv", "q8_0"].into_iter().map(OsString::from));
+        args.extend(
+            ["-ctk", "q8_0", "-ctv", "q8_0"]
+                .into_iter()
+                .map(OsString::from),
+        );
     }
 
     if let Some(cache_ram_mib) = caps.cache_ram_mib {
@@ -2263,7 +2701,11 @@ pub(crate) fn build_llama_server_args(
         // -ub 512 в текстовом режиме не раздувает SWA-буфер Gemma 4;
         // при активном проекторе mmproj держим -ub 1024, чтобы 560 vision-токенов не обрезались микробатчем.
         let ubatch = if caps.has_projector { "1024" } else { "512" };
-        args.extend(["-b", "2048", "-ub", ubatch].into_iter().map(OsString::from));
+        args.extend(
+            ["-b", "2048", "-ub", ubatch]
+                .into_iter()
+                .map(OsString::from),
+        );
     }
 
     if caps.has_projector {
@@ -2297,10 +2739,10 @@ pub(crate) fn build_llama_server_args(
             .map(OsString::from),
     );
 
+    if caps.use_load_mode_none {
+        args.extend(["--load-mode", "none"].into_iter().map(OsString::from));
+    }
     if is_moe && eff_moe > 0 {
-        if caps.use_load_mode_none {
-            args.extend(["--load-mode", "none"].into_iter().map(OsString::from));
-        }
         args.push(OsString::from("--n-cpu-moe"));
         args.push(OsString::from(eff_moe.to_string()));
         if let Some(cache_mib) = caps.moe_cache_mib {
@@ -2322,12 +2764,7 @@ fn pick_free_local_port() -> Result<u16, String> {
     Ok(port)
 }
 
-fn collect_gguf_files_depth2(
-    root: &Path,
-    dir: &Path,
-    depth: usize,
-    out: &mut Vec<(String, u64)>,
-) {
+fn collect_gguf_files_depth2(root: &Path, dir: &Path, depth: usize, out: &mut Vec<(String, u64)>) {
     if depth > 2 {
         return;
     }
@@ -2336,6 +2773,9 @@ fn collect_gguf_files_depth2(
     };
     for ent in rd.flatten() {
         let p = ent.path();
+        if !ent.file_type().is_ok_and(|ty| ty.is_dir() || ty.is_file()) {
+            continue;
+        }
         if p.is_dir() {
             collect_gguf_files_depth2(root, &p, depth + 1, out);
         } else if p.is_file() {
@@ -2358,6 +2798,47 @@ fn collect_gguf_files_depth2(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_vision_loading_is_limited_to_the_measured_profile() {
+        let mut mem = crate::gpu::Sample {
+            device_id: Some("synthetic".into()),
+            total_mib: Some(15996),
+            free_mib: Some(14100),
+            ram_total_mib: Some(31863),
+            ram_used_mib: Some(7300),
+            commit_free_mib: Some(32768),
+            ..Default::default()
+        };
+        let name = "gemma-4-31b-it-heretic-ara.i1-Q6_K.gguf";
+        assert!(dense_vision_without_mmap(name, true, 8192, &mem));
+        assert!(!dense_vision_without_mmap(name, false, 8192, &mem));
+        assert!(!dense_vision_without_mmap(name, true, 16384, &mem));
+        assert!(!dense_vision_without_mmap(
+            "other-Q6_K.gguf",
+            true,
+            8192,
+            &mem
+        ));
+        mem.ram_used_mib = Some(15000);
+        assert!(!dense_vision_without_mmap(name, true, 8192, &mem));
+        mem.ram_used_mib = Some(7300);
+        mem.commit_free_mib = None;
+        assert!(!dense_vision_without_mmap(name, true, 8192, &mem));
+    }
+
+    #[test]
+    fn queue_limit_reclaims_space_when_a_waiter_is_cancelled() {
+        let manager = LlamaCppManager::new(None);
+        let mut tickets = (0..32)
+            .map(|_| manager.enqueue("test".into(), true).unwrap())
+            .collect::<Vec<_>>();
+        assert!(manager.enqueue("full".into(), true).is_err());
+        tickets.pop();
+        assert!(manager.enqueue("retry".into(), true).is_ok());
+        drop(tickets);
+        assert!(manager.device_status().queued.is_empty());
+    }
 
     #[tokio::test]
     async fn chapter_holds_device_until_response_and_cancel_removes_waiter() {
@@ -2480,7 +2961,11 @@ mod tests {
         let p1 = repo_dir.join("gemma-4-26B-A4B-Q6_K-00001-of-00002.gguf");
         let p2 = repo_dir.join("gemma-4-26B-A4B-Q6_K-00002-of-00002.gguf");
         let ps = tmp.join("models").join("gguf").join("shisa-v2.1-Q6_K.gguf");
-        for (p, sz) in [(&p1, 35 * 1024 * 1024_u64), (&p2, 30 * 1024 * 1024_u64), (&ps, 55 * 1024 * 1024_u64)] {
+        for (p, sz) in [
+            (&p1, 35 * 1024 * 1024_u64),
+            (&p2, 30 * 1024 * 1024_u64),
+            (&ps, 55 * 1024 * 1024_u64),
+        ] {
             let f = File::create(p).unwrap();
             f.set_len(sz).unwrap();
         }
@@ -2489,7 +2974,11 @@ mod tests {
 
         let mgr = LlamaCppManager::new(Some(tmp.clone()));
         let entries = mgr.list_local_gguf_models();
-        assert_eq!(entries.len(), 2, "expected 2 grouped entries, got: {entries:?}");
+        assert_eq!(
+            entries.len(),
+            2,
+            "expected 2 grouped entries, got: {entries:?}"
+        );
 
         let split = entries
             .iter()
@@ -2586,7 +3075,8 @@ mod tests {
             fs::write(root.join(name), [0u8; 64]).unwrap();
         }
         fs::write(qwen_sub.join("mmproj-Qwen4-35B-A3B-BF16.gguf"), [0u8; 64]).unwrap();
-        let qwen_v3_shard = qwen_sub.join("Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-Q4_K_XL-00001-of-00002.gguf");
+        let qwen_v3_shard =
+            qwen_sub.join("Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-Q4_K_XL-00001-of-00002.gguf");
         fs::write(&qwen_v3_shard, [0u8; 64]).unwrap();
 
         let mgr = LlamaCppManager::new(Some(tmp.clone()));
@@ -2711,13 +3201,19 @@ mod tests {
         assert!(dense_args.windows(2).any(|w| w == ["-ctk", "q8_0"]));
         assert!(dense_args.windows(2).any(|w| w == ["-ctv", "q8_0"]));
         assert!(dense_args.windows(2).any(|w| w == ["--cache-ram", "1024"]));
-        assert!(dense_args.windows(2).any(|w| w == ["--ctx-checkpoints", "3"]));
+        assert!(dense_args
+            .windows(2)
+            .any(|w| w == ["--ctx-checkpoints", "3"]));
         assert!(!dense_args.iter().any(|s| s == "--spec-type"));
         assert!(!dense_args.iter().any(|s| s == "--load-mode"));
         assert!(dense_args.windows(2).any(|w| w == ["-b", "2048"]));
         assert!(dense_args.windows(2).any(|w| w == ["-ub", "512"]));
-        assert!(!dense_args.iter().any(|s| s == "--image-max-tokens" || s == "--no-mmproj-offload"));
-        assert!(dense_args.windows(2).any(|w| w == ["--log-file", r"C:\logs\llama_server.log"]));
+        assert!(!dense_args
+            .iter()
+            .any(|s| s == "--image-max-tokens" || s == "--no-mmproj-offload"));
+        assert!(dense_args
+            .windows(2)
+            .any(|w| w == ["--log-file", r"C:\logs\llama_server.log"]));
         assert!(dense_args.windows(2).any(|w| w == ["-np", "1"]));
         assert!(dense_args.windows(2).any(|w| w == ["--reasoning", "off"]));
         assert!(!dense_args.windows(2).any(|w| w == ["-ngl", "99"]));
@@ -2758,12 +3254,30 @@ mod tests {
         assert!(moe_args.windows(2).any(|w| w == ["--load-mode", "none"]));
         assert!(moe_args.windows(2).any(|w| w == ["--cache-ram", "2048"]));
         assert!(moe_args.windows(2).any(|w| w == ["--ctx-checkpoints", "4"]));
-        assert_eq!(recommended_cache_budget(25_200_000_000, Some(31_863), Some(14_000)), (1024, 3));
-        assert_eq!(recommended_cache_budget(25_200_000_000, Some(31_863), None), (1024, 3));
-        assert_eq!(recommended_cache_budget(22_640_000_000, Some(31_863), Some(18_432)), (1536, 3));
-        assert_eq!(recommended_cache_budget(22_640_000_000, Some(31_863), Some(20_848)), (1536, 3));
-        assert_eq!(recommended_cache_budget(18_000_000_000, Some(31_863), Some(14_000)), (2048, 4));
-        assert_eq!(recommended_cache_budget(25_200_000_000, Some(65_536), Some(40_000)), (2048, 4));
+        assert_eq!(
+            recommended_cache_budget(25_200_000_000, Some(31_863), Some(14_000)),
+            (1024, 3)
+        );
+        assert_eq!(
+            recommended_cache_budget(25_200_000_000, Some(31_863), None),
+            (1024, 3)
+        );
+        assert_eq!(
+            recommended_cache_budget(22_640_000_000, Some(31_863), Some(18_432)),
+            (1536, 3)
+        );
+        assert_eq!(
+            recommended_cache_budget(22_640_000_000, Some(31_863), Some(20_848)),
+            (1536, 3)
+        );
+        assert_eq!(
+            recommended_cache_budget(18_000_000_000, Some(31_863), Some(14_000)),
+            (2048, 4)
+        );
+        assert_eq!(
+            recommended_cache_budget(25_200_000_000, Some(65_536), Some(40_000)),
+            (2048, 4)
+        );
         assert!(should_use_load_mode_none(true, 19, Some(20_480)));
         assert!(should_use_load_mode_none(true, 19, Some(22_000)));
         assert!(!should_use_load_mode_none(true, 19, Some(20_479)));
@@ -2771,11 +3285,41 @@ mod tests {
         assert!(!should_use_load_mode_none(true, 19, None));
         assert!(!should_use_load_mode_none(true, 0, Some(24_000)));
         assert!(!should_use_load_mode_none(false, 19, Some(24_000)));
-        assert!(!should_offload_mmproj_to_cpu(true, 22_640_000_000, true, Some(16_303), Some(18_000)));
-        assert!(!should_offload_mmproj_to_cpu(false, 25_200_000_000, true, Some(16_303), Some(18_000)));
-        assert!(!should_offload_mmproj_to_cpu(true, 12_000_000_000, true, Some(16_303), Some(18_000)));
-        assert!(!should_offload_mmproj_to_cpu(true, 22_640_000_000, true, Some(24_576), Some(18_000)));
-        assert!(!should_offload_mmproj_to_cpu(true, 22_640_000_000, true, Some(16_303), Some(2_048)));
+        assert!(!should_offload_mmproj_to_cpu(
+            true,
+            22_640_000_000,
+            true,
+            Some(16_303),
+            Some(18_000)
+        ));
+        assert!(!should_offload_mmproj_to_cpu(
+            false,
+            25_200_000_000,
+            true,
+            Some(16_303),
+            Some(18_000)
+        ));
+        assert!(!should_offload_mmproj_to_cpu(
+            true,
+            12_000_000_000,
+            true,
+            Some(16_303),
+            Some(18_000)
+        ));
+        assert!(!should_offload_mmproj_to_cpu(
+            true,
+            22_640_000_000,
+            true,
+            Some(24_576),
+            Some(18_000)
+        ));
+        assert!(!should_offload_mmproj_to_cpu(
+            true,
+            22_640_000_000,
+            true,
+            Some(16_303),
+            Some(2_048)
+        ));
         assert_eq!(extra_layers(2048, Some(1910), Some(10_981)), 0);
         assert_eq!(extra_layers(2048, Some(1793), Some(10_981)), 0);
         assert_eq!(extra_layers(2048, Some(1792), Some(10_981)), 1);
@@ -2787,7 +3331,9 @@ mod tests {
         assert!(moe_args.windows(2).any(|w| w == ["--n-cpu-moe", "16"]));
         assert!(moe_args.windows(2).any(|w| w == ["--moe-cache-mib", "0"]));
         assert!(moe_args.windows(2).any(|w| w == ["-ub", "1024"]));
-        assert!(moe_args.windows(2).any(|w| w == ["--image-max-tokens", "560"]));
+        assert!(moe_args
+            .windows(2)
+            .any(|w| w == ["--image-max-tokens", "560"]));
         assert!(moe_args.iter().any(|w| w == "--no-mmproj-offload"));
 
         // Fallback mode without --fit must NOT pass -ngl 99 for a 25.2 GB dense model
@@ -2820,9 +3366,7 @@ mod tests {
         .map(|s| s.to_string_lossy().to_string())
         .collect();
         assert!(!fallback_dense.windows(2).any(|w| w == ["-ngl", "99"]));
-        assert!(fallback_dense
-            .iter()
-            .any(|s| s == "--chat-template-kwargs"));
+        assert!(fallback_dense.iter().any(|s| s == "--chat-template-kwargs"));
         assert!(!fallback_dense.iter().any(|s| s == "-ctk"));
         assert!(!fallback_dense.iter().any(|s| s == "--ctx-checkpoints"));
         assert!(!fallback_dense.iter().any(|s| s == "-ub"));
@@ -2954,7 +3498,10 @@ mod tests {
             }
         );
         let job = win_job::create_kill_on_close_job();
-        assert!(job.is_some(), "CreateJobObjectW + SetInformationJobObject must succeed");
+        assert!(
+            job.is_some(),
+            "CreateJobObjectW + SetInformationJobObject must succeed"
+        );
     }
 }
 

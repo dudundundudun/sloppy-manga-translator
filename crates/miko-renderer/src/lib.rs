@@ -6,6 +6,7 @@ pub mod typography;
 
 pub use engine::{
     RenderOptions, RenderPageResult, RenderTimings, RendererError, RustRendererEngine,
+    SfxNeighborCollision, SfxRenderReport, SfxValidationReport,
 };
 pub use layout::{
     classify_bubble_role, compute_page_target_base_fs, compute_scanline_chords,
@@ -1617,7 +1618,9 @@ mod tests {
             bbox: [181, 60, 231, 180],
             ..b.clone()
         };
-        assert!(crate::transform::expand(&img, &[b.clone(), neighbor], &[false, false], 0).is_none());
+        assert!(
+            crate::transform::expand(&img, &[b.clone(), neighbor], &[false, false], 0).is_none()
+        );
         img.put_pixel(184, 120, image::Rgb([0; 3]));
         assert!(draw(&img, "expand_bubble") == draw(&img, "shrink"));
     }
@@ -1781,5 +1784,103 @@ mod tests {
             with_ghost[1].rendered_font_size, clean_blocks[1].rendered_font_size,
             "suppressed parent must not shrink left bubble #5 font size"
         );
+    }
+
+    #[test]
+    fn ma12_3_slanted_cyrillic_sfx_glyph_check_neighbor_collision_and_no_double_render() {
+        let fonts_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("fonts");
+        let engine = RustRendererEngine::new(fonts_dir);
+        let canvas = image::RgbImage::from_pixel(420, 320, image::Rgb([245, 245, 245]));
+
+        let neighbor_bubble = TextBlock {
+            id: 1,
+            bbox: [20, 20, 150, 110],
+            original_text: "こんにちは".into(),
+            translated_text: "Привет!".into(),
+            ..Default::default()
+        };
+        let free_sfx_block = TextBlock {
+            id: 2,
+            bbox: [200, 140, 360, 220],
+            is_free_text: true,
+            original_text: "ドクン".into(),
+            translated_text: "ТУК-ТУК".into(),
+            ..Default::default()
+        };
+
+        // 1. Slanted Cyrillic SFX that replaces linked_block_id=2 (must NOT double-render block #2)
+        let sfx = miko_core::SfxLayerItem {
+            id: "sfx_1".into(),
+            candidate_id: Some("cand_1".into()),
+            outcome: miko_core::SfxOutcome::ReplaceRussian,
+            rect: [200, 140, 360, 220],
+            background_layer_id: Some("layer_bg_1".into()),
+            source_original_text: Some("ドクン".into()),
+            text: "БАБАХ!".into(),
+            pos: [280.0, 180.0],
+            angle: -20.0,
+            scale: 1.15,
+            font_size: 36,
+            font_family: Some("BalsamiqSans-Bold.ttf".into()),
+            fill_color: "#181820".into(),
+            stroke_color: "#FFFFFF".into(),
+            stroke_width: 4,
+            enabled: true,
+            linked_block_id: Some(2),
+        };
+        let mut blocks = vec![neighbor_bubble.clone(), free_sfx_block.clone()];
+        let (res, sfx_rep) = engine
+            .render_page_with_sfx(
+                &canvas,
+                &mut blocks,
+                std::slice::from_ref(&sfx),
+                &RenderOptions::default(),
+            )
+            .expect("render with sfx");
+        assert_eq!(
+            res.blocks_rendered, 1,
+            "linked SFX block #2 must be suppressed from normal typesetting to avoid duplication"
+        );
+        assert_eq!(sfx_rep.rendered_count, 1);
+        assert!(sfx_rep.reports[0].valid);
+        assert!(sfx_rep.reports[0].font_supports_cyrillic);
+        assert!(sfx_rep.reports[0].missing_glyphs.is_empty());
+        assert!(sfx_rep.reports[0].neighbor_collisions.is_empty());
+
+        // Verify dark slanted Cyrillic ink appeared near pos=[280,180] and distant corner remained untouched
+        let mut sfx_dark_px = 0usize;
+        for y in 145..215u32 {
+            for x in 205..355u32 {
+                if res.rendered.get_pixel(x, y)[0] < 80 {
+                    sfx_dark_px += 1;
+                }
+            }
+        }
+        assert!(
+            sfx_dark_px >= 120,
+            "expected visible slanted Cyrillic SFX pixels, got {sfx_dark_px}"
+        );
+        assert_eq!(res.rendered.get_pixel(410, 310).0, [245, 245, 245]);
+
+        // 2. Moving SFX over neighbor_bubble must trigger neighbor_collisions!
+        let mut colliding = sfx.clone();
+        colliding.pos = [85.0, 65.0];
+        let val_coll = engine.validate_sfx_item(&colliding, (420, 320), &blocks, None);
+        assert!(
+            val_coll.neighbor_collisions.iter().any(|c| c.block_id == 1),
+            "overlapping neighbor speech bubble #1 must be reported: {val_coll:?}"
+        );
+
+        // 3. Using an unsupported glyph must be reported in missing_glyphs
+        let mut bad_glyph = sfx;
+        bad_glyph.text = "БАБАХ\u{1F9E8}".into(); // firecracker emoji missing in BalsamiqSans
+        let val_bad = engine.validate_sfx_item(&bad_glyph, (420, 320), &blocks, None);
+        assert!(!val_bad.missing_glyphs.is_empty());
+        assert!(!val_bad.valid);
     }
 }

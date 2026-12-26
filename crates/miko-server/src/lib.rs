@@ -1,14 +1,17 @@
+mod ai;
 mod batch_plan;
 pub mod bootstrap;
 mod chapter_book;
 pub mod compat;
+pub mod device_process;
 mod folder_index;
 pub mod folder_job;
 pub mod fonts;
 mod job_progress;
 pub mod llm_hub;
-mod page_store;
+pub mod page_store;
 mod readings;
+pub mod redraw_store;
 mod resources;
 pub use resources::start as start_resource_monitor;
 pub mod studio;
@@ -60,6 +63,7 @@ use tokio::sync::{watch, Notify};
 pub const APP_VERSION_RS: &str = env!("CARGO_PKG_VERSION");
 
 pub struct AppState {
+    ai_sessions: ai::Sessions,
     pub base_dir: PathBuf,
     pub persist_config: bool,
     pub started_at: Instant,
@@ -127,6 +131,7 @@ impl AppState {
         translator.set_local_runtime_options(cfg.local_num_ctx, cfg.llamacpp_n_cpu_moe);
 
         let state = Arc::new(Self {
+            ai_sessions: Default::default(),
             base_dir,
             persist_config: true,
             started_at: t0,
@@ -186,6 +191,7 @@ impl AppState {
             .set_reserve_mib(cfg.llamacpp_reserve_mib);
         translator.set_local_runtime_options(cfg.local_num_ctx, cfg.llamacpp_n_cpu_moe);
         let state = Arc::new(Self {
+            ai_sessions: Default::default(),
             base_dir,
             persist_config: false,
             started_at: t0,
@@ -311,6 +317,16 @@ async fn local_security_middleware(req: Request<Body>, next: Next) -> Response {
         )
             .into_response();
     }
+    if path.starts_with("/ai/") {
+        if req.uri().query().is_some() || !ai::trusted(headers) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let mut response = next.run(req).await;
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+        return response;
+    }
     next.run(req).await
 }
 
@@ -388,6 +404,8 @@ struct HealthResponse {
     has_unsloth_key: bool,
     auto_save_web_pages: bool,
     auto_export_chapter_book: bool,
+    auto_story_after_translation: bool,
+    auto_story_types: Vec<String>,
     web_save_dir: String,
     text_filter_mode: String,
     skip_sighs: bool,
@@ -432,6 +450,11 @@ struct HealthResponse {
     local_num_ctx: u32,
     llamacpp_reserve_mib: u32,
     llamacpp_n_cpu_moe: u32,
+    comfyui_enabled: bool,
+    comfyui_host: String,
+    comfyui_port: u16,
+    comfyui_checkpoint: String,
+    comfyui_profile_id: String,
     has_hf_token: bool,
     masked_hf_token: String,
     ui_settings: Value,
@@ -515,7 +538,10 @@ fn build_ui_model_entries(
         push_entry(&mut entries, &mut seen, full_id, label);
     }
 
-    let is_local_only = cfg.translation_profile.trim().eq_ignore_ascii_case("local_only");
+    let is_local_only = cfg
+        .translation_profile
+        .trim()
+        .eq_ignore_ascii_case("local_only");
     if !cfg.selected_model.trim().is_empty() && cfg.selected_model != "auto" {
         let sel = cfg.selected_model.trim().to_string();
         let is_cloud_sel = sel.starts_with("unsloth::")
@@ -619,6 +645,8 @@ async fn health_check(State(state): State<Arc<AppState>>) -> Json<HealthResponse
         has_unsloth_key: !cfg.unsloth_api_key.trim().is_empty(),
         auto_save_web_pages: cfg.auto_save_web_pages,
         auto_export_chapter_book: cfg.auto_export_chapter_book,
+        auto_story_after_translation: cfg.auto_story_after_translation,
+        auto_story_types: cfg.auto_story_types.clone(),
         web_save_dir: cfg.web_save_dir,
         text_filter_mode: cfg.text_filter_mode,
         skip_sighs: cfg.skip_sighs,
@@ -663,6 +691,11 @@ async fn health_check(State(state): State<Arc<AppState>>) -> Json<HealthResponse
         local_num_ctx: cfg.local_num_ctx,
         llamacpp_reserve_mib: cfg.llamacpp_reserve_mib,
         llamacpp_n_cpu_moe: cfg.llamacpp_n_cpu_moe,
+        comfyui_enabled: cfg.comfyui_enabled && state.comfyui_adapter_enabled(),
+        comfyui_host: cfg.comfyui_host,
+        comfyui_port: cfg.comfyui_port,
+        comfyui_checkpoint: cfg.comfyui_checkpoint,
+        comfyui_profile_id: cfg.comfyui_profile_id,
         has_hf_token: !cfg.hf_token.trim().is_empty(),
         masked_hf_token: mask_api_key(Some(&cfg.hf_token)),
         ui_settings: cfg.ui_settings,
@@ -1034,6 +1067,11 @@ struct SettingsPayload {
     local_num_ctx: Option<u32>,
     llamacpp_reserve_mib: Option<u32>,
     llamacpp_n_cpu_moe: Option<u32>,
+    comfyui_enabled: Option<bool>,
+    comfyui_host: Option<String>,
+    comfyui_port: Option<u16>,
+    comfyui_checkpoint: Option<String>,
+    comfyui_profile_id: Option<String>,
     hf_token: Option<String>,
     clear_hf_token: Option<bool>,
     text_filter_mode: Option<String>,
@@ -1050,6 +1088,8 @@ struct SettingsPayload {
     batch_pages: Option<u32>,
     auto_save_web_pages: Option<bool>,
     auto_export_chapter_book: Option<bool>,
+    auto_story_after_translation: Option<bool>,
+    auto_story_types: Option<Vec<String>>,
     web_save_dir: Option<String>,
     ui_settings: Option<Value>,
 }
@@ -1164,6 +1204,38 @@ async fn update_settings(
     if let Some(v) = payload.llamacpp_n_cpu_moe {
         cfg.llamacpp_n_cpu_moe = v.clamp(0, 128);
     }
+    if payload.comfyui_enabled.is_some()
+        || payload.comfyui_host.is_some()
+        || payload.comfyui_port.is_some()
+    {
+        let next_h = payload.comfyui_host.as_deref().unwrap_or(&cfg.comfyui_host);
+        let next_p = payload.comfyui_port.unwrap_or(cfg.comfyui_port);
+        match miko_core::validate_comfyui_endpoint(next_h, next_p) {
+            Ok((nh, np)) => {
+                cfg.comfyui_host = nh;
+                cfg.comfyui_port = np;
+                if let Some(en) = payload.comfyui_enabled {
+                    cfg.comfyui_enabled = en;
+                }
+            }
+            Err(err) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "detail": err }))).into_response();
+            }
+        }
+    }
+    if let Some(ref ck) = payload.comfyui_checkpoint {
+        match miko_core::validate_comfyui_checkpoint_id(ck) {
+            Ok(clean) => cfg.comfyui_checkpoint = clean,
+            Err(err) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "detail": err }))).into_response();
+            }
+        }
+    }
+    if let Some(ref pr) = payload.comfyui_profile_id {
+        if pr.trim() == "sdxl_inpaint_v1" {
+            cfg.comfyui_profile_id = "sdxl_inpaint_v1".into();
+        }
+    }
     if payload.clear_hf_token == Some(true) {
         cfg.hf_token.clear();
     } else if let Some(tok) = payload.hf_token {
@@ -1213,6 +1285,30 @@ async fn update_settings(
     }
     if let Some(v) = payload.auto_export_chapter_book {
         cfg.auto_export_chapter_book = v;
+    }
+    if let Some(v) = payload.auto_story_after_translation {
+        cfg.auto_story_after_translation = v;
+    }
+    if let Some(types) = payload.auto_story_types {
+        cfg.auto_story_types = types
+            .into_iter()
+            .map(|item| item.trim().to_ascii_lowercase())
+            .filter(|item| {
+                matches!(
+                    item.as_str(),
+                    "annotation"
+                        | "synopsis"
+                        | "retelling"
+                        | "novelization"
+                        | "characters"
+                        | "timeline"
+                        | "tags"
+                        | "motives"
+                        | "script"
+                )
+            })
+            .take(9)
+            .collect();
     }
     if let Some(v) = payload.web_save_dir {
         let trimmed = v.trim();
@@ -1275,6 +1371,11 @@ async fn update_settings(
         "local_num_ctx": cfg.local_num_ctx,
         "llamacpp_reserve_mib": cfg.llamacpp_reserve_mib,
         "llamacpp_n_cpu_moe": cfg.llamacpp_n_cpu_moe,
+        "comfyui_enabled": cfg.comfyui_enabled && state.comfyui_adapter_enabled(),
+        "comfyui_host": cfg.comfyui_host,
+        "comfyui_port": cfg.comfyui_port,
+        "comfyui_checkpoint": cfg.comfyui_checkpoint,
+        "comfyui_profile_id": cfg.comfyui_profile_id,
         "has_hf_token": !cfg.hf_token.trim().is_empty(),
         "masked_hf_token": mask_api_key(Some(&cfg.hf_token)),
     }))
@@ -1972,10 +2073,11 @@ async fn run_clean_rust(
         let mut clean_opts = opts;
         clean_opts.shrink_cuda_arena = true;
         let blocks_for_clean = blocks.clone();
-        let clean_res = st_clone.with_cleaner_engine("Студия · очистка", move |eng| {
-            eng.clean_image(&rgb, &blocks_for_clean, &clean_opts, Some(&src_str), mtime)
-                .map_err(|e| e.to_string())
-        })?;
+        let clean_res =
+            st_clone.with_cleaner_engine("Студия · очистка", move |eng| {
+                eng.clean_image(&rgb, &blocks_for_clean, &clean_opts, Some(&src_str), mtime)
+                    .map_err(|e| e.to_string())
+            })?;
 
         if let Some(ref op) = out_owned {
             clean_res
@@ -2020,6 +2122,348 @@ async fn shutdown_server(State(state): State<Arc<AppState>>) -> Json<Value> {
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(serve_ui))
+        .route(
+            "/ai/session",
+            post(ai::session).layer(axum::extract::DefaultBodyLimit::max(64)),
+        )
+        .route(
+            "/ai/capabilities",
+            post(ai::capabilities).layer(axum::extract::DefaultBodyLimit::max(64)),
+        )
+        .route(
+            "/ai/reconcile",
+            post(ai::reconcile).layer(axum::extract::DefaultBodyLimit::max(64)),
+        )
+        .route(
+            "/ai/reading/open",
+            post(ai::reading::open).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/ai/reading/check",
+            post(ai::reading::check).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/ai/chat/start",
+            post(ai::chat::start).layer(axum::extract::DefaultBodyLimit::max(32 * 1024)),
+        )
+        .route(
+            "/ai/chat/status",
+            post(ai::chat::status).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/ai/chat/stream",
+            post(ai::chat::stream).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/ai/chat/cancel",
+            post(ai::chat::cancel).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/ai/chat/reset",
+            post(ai::chat::reset).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/ai/story/open",
+            post(ai::story::open).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/ai/story/close",
+            post(ai::story::close).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/ai/story/list",
+            post(ai::story::list).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/ai/story/get",
+            post(ai::story::get).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/ai/story/generate",
+            post(ai::story::generate).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/story/status",
+            post(ai::story::status).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/ai/story/stream",
+            post(ai::story::stream).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/ai/story/cancel",
+            post(ai::story::cancel).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/ai/story/edit",
+            post(ai::story::edit).layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024)),
+        )
+        .route(
+            "/ai/story/copy",
+            post(ai::story::copy).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/ai/story/repeat",
+            post(ai::story::generate).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/story/export/prepare",
+            post(ai::story::export_prepare).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/story/export",
+            post(ai::story::export).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/actions/registry",
+            post(ai::actions::registry).layer(axum::extract::DefaultBodyLimit::max(64)),
+        )
+        .route(
+            "/ai/actions/parse",
+            post(ai::actions::parse).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/ai/actions/read",
+            post(ai::actions::read_action).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/ai/actions/propose",
+            post(ai::actions::propose).layer(axum::extract::DefaultBodyLimit::max(8192)),
+        )
+        .route(
+            "/ai/actions/confirm",
+            post(ai::actions::confirm).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/actions/cancel",
+            post(ai::actions::cancel).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/actions/status",
+            post(ai::actions::status).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/editorial/draft",
+            post(ai::editorial::draft).layer(axum::extract::DefaultBodyLimit::max(8192)),
+        )
+        .route(
+            "/ai/editorial/preview_replace",
+            post(ai::editorial::preview_replace)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/ai/editorial/preview_glossary",
+            post(ai::editorial::preview_glossary)
+                .layer(axum::extract::DefaultBodyLimit::max(32 * 1024)),
+        )
+        .route(
+            "/ai/vision/verify",
+            post(ai::vision::verify).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/ai/vision/attach",
+            post(ai::vision::attach).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/ai/vision/list",
+            post(ai::vision::list).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/ai/vision/remove",
+            post(ai::vision::remove).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/ai/vision/ask",
+            post(ai::vision::ask).layer(axum::extract::DefaultBodyLimit::max(8192)),
+        )
+        .route(
+            "/ai/vision/story_observe",
+            post(ai::vision::story_observe).layer(axum::extract::DefaultBodyLimit::max(8192)),
+        )
+        .route(
+            "/ai/qa/report",
+            post(ai::qa::report).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/ai/qa/check",
+            post(ai::qa::check).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/qa/ignore",
+            post(ai::qa::ignore).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/memory/series_list",
+            post(ai::memory::series_list).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/ai/memory/query",
+            post(ai::memory::query).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/ai/memory/check",
+            post(ai::memory::check).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/memory/export",
+            post(ai::memory::export_preview).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/layers/list",
+            post(ai::layers::list).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/layers/export",
+            post(ai::layers::export_artifact).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/layers/restore",
+            post(ai::layers::restore_revision).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/layers/recover",
+            post(ai::layers::recover_output).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/layers/gc",
+            post(ai::layers::gc).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/ai/redraw/methods",
+            post(ai::redraw::methods).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/ai/redraw/preview_mask",
+            post(ai::redraw::preview_mask).layer(axum::extract::DefaultBodyLimit::max(512 * 1024)),
+        )
+        .route(
+            "/ai/redraw/start",
+            post(ai::redraw::start).layer(axum::extract::DefaultBodyLimit::max(512 * 1024)),
+        )
+        .route(
+            "/ai/redraw/status",
+            post(ai::redraw::status).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/redraw/preview",
+            post(ai::redraw::preview).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/redraw/cancel",
+            post(ai::redraw::cancel).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/redraw/artist/vision_hint",
+            post(ai::artist::vision_hint).layer(axum::extract::DefaultBodyLimit::max(2_097_152)),
+        )
+        .route(
+            "/ai/redraw/benchmark",
+            post(ai::artist::benchmark).layer(axum::extract::DefaultBodyLimit::max(2_097_152)),
+        )
+        .route(
+            "/ai/redraw/candidates/scan",
+            post(ai::smart::candidates_scan).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/ai/redraw/candidates/update",
+            post(ai::smart::candidates_update).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/ai/redraw/profiles",
+            post(ai::smart::profiles).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/ai/redraw/gallery/start",
+            post(ai::smart::gallery_start).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/ai/redraw/gallery/status",
+            post(ai::smart::gallery_status).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/redraw/gallery/cancel",
+            post(ai::smart::gallery_cancel).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/sfx/preview",
+            post(ai::sfx::preview).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/ai/upscale/preview",
+            post(ai::upscale::preview).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/ai/workflows/presets",
+            post(ai::workflows::presets).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/ai/workflows/templates",
+            post(ai::workflows::templates).layer(axum::extract::DefaultBodyLimit::max(32 * 1024)),
+        )
+        .route(
+            "/ai/workflows/preview",
+            post(ai::workflows::preview).layer(axum::extract::DefaultBodyLimit::max(32 * 1024)),
+        )
+        .route(
+            "/ai/workflows/confirm",
+            post(ai::workflows::confirm).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/ai/workflows/list",
+            post(ai::workflows::list).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/workflows/status",
+            post(ai::workflows::status).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/workflows/decide",
+            post(ai::workflows::decide).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/ai/workflows/stop",
+            post(ai::workflows::stop).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/workflows/reconcile",
+            post(ai::workflows::reconcile).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/workflows/resume",
+            post(ai::workflows::resume).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/comfyui/config",
+            post(ai::comfyui::config).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/ai/comfyui/check",
+            post(ai::comfyui::check).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/comfyui/preview",
+            post(ai::comfyui::preview).layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route(
+            "/ai/comfyui/start",
+            post(ai::comfyui::start).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/ai/comfyui/status",
+            post(ai::comfyui::status).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/comfyui/cancel",
+            post(ai::comfyui::cancel).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/comfyui/calibrate",
+            post(ai::comfyui::calibrate).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/comfyui/reconcile",
+            post(ai::comfyui::reconcile).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
         .route("/ui", get(serve_ui))
         .route("/mascot.png", get(serve_mascot))
         .route("/mascot_fox.png", get(serve_mascot_fox))
@@ -2183,7 +2627,10 @@ mod ui_model_list_tests {
         cfg.translation_profile = "local_only".to_string();
         cfg.local_fallback_model_multilang = "auto".to_string();
 
-        let ggufs = vec![sample_gguf("gemma-4-26B-A4B-Heretic-Stable.Q8_0.gguf", 25.02)];
+        let ggufs = vec![sample_gguf(
+            "gemma-4-26B-A4B-Heretic-Stable.Q8_0.gguf",
+            25.02,
+        )];
         let entries = build_ui_model_entries(&cfg, &[], &ggufs);
         assert_eq!(entries.len(), 1);
         assert_eq!(

@@ -16,7 +16,6 @@ pub enum QaMode {
     FixAndRetry,
 }
 
-
 impl QaMode {
     pub fn from_str_lossy(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
@@ -135,8 +134,11 @@ fn apply_case_preserving_regex(re: &Regex, text: &str, replacement_tpl: &str) ->
 
         let mut alpha_iter = matched.chars().filter(|c| c.is_alphabetic());
         let first_alpha = alpha_iter.next();
-        let matched_all_upper =
-            first_alpha.is_some() && first_alpha.into_iter().chain(alpha_iter).all(char::is_uppercase);
+        let matched_all_upper = first_alpha.is_some()
+            && first_alpha
+                .into_iter()
+                .chain(alpha_iter)
+                .all(char::is_uppercase);
         let matched_starts_upper = first_alpha.is_some_and(char::is_uppercase);
         let repl_starts_lower = expanded
             .chars()
@@ -290,10 +292,7 @@ fn enforce_forbid_en_entry(
         issues.push(QaIssue {
             kind: QaKind::CanonForbidden,
             rule_id: entry.id.clone(),
-            message: format!(
-                "Нарушен канон ({}): ожидается «{}»",
-                entry.id, entry.en
-            ),
+            message: format!("Нарушен канон ({}): ожидается «{}»", entry.id, entry.en),
             fixed: false,
             hint_for_retry: Some(hint),
         });
@@ -302,18 +301,7 @@ fn enforce_forbid_en_entry(
 
 fn source_mentions_higher_school(src_jp: &str) -> bool {
     [
-        "高校",
-        "高等",
-        "K校",
-        "Ｋ校",
-        "K高",
-        "Ｋ高",
-        "JK",
-        "ＪＫ",
-        "大学",
-        "D学",
-        "Ｄ学",
-        "JD",
+        "高校", "高等", "K校", "Ｋ校", "K高", "Ｋ高", "JK", "ＪＫ", "大学", "D学", "Ｄ学", "JD",
         "ＪＤ",
     ]
     .iter()
@@ -359,16 +347,14 @@ fn uncle_en_regex() -> &'static Regex {
 fn years_later_src_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?:\d+|数|十|百|千|何)[ヶか]?年後")
-            .expect("valid years later src regex")
+        Regex::new(r"(?:\d+|数|十|百|千|何)[ヶか]?年後").expect("valid years later src regex")
     })
 }
 
 fn years_ago_src_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?:\d+|数|十|百|千|何)[ヶか]?年前")
-            .expect("valid years ago src regex")
+        Regex::new(r"(?:\d+|数|十|百|千|何)[ヶか]?年前").expect("valid years ago src regex")
     })
 }
 
@@ -390,8 +376,20 @@ fn en_years_future_regex() -> &'static Regex {
 
 fn is_blood_uncle_context(src_jp: &str, glossary: &[GlossaryEntry]) -> bool {
     const KINSHIP_SRC_CUES: &[&str] = &[
-        "叔父", "伯父", "甥", "姪", "義理", "親戚", "家族", "父の弟", "父の兄", "母の弟", "母の兄",
-        "おじの", "おじは", "いとこ",
+        "叔父",
+        "伯父",
+        "甥",
+        "姪",
+        "義理",
+        "親戚",
+        "家族",
+        "父の弟",
+        "父の兄",
+        "母の弟",
+        "母の兄",
+        "おじの",
+        "おじは",
+        "いとこ",
     ];
     if KINSHIP_SRC_CUES.iter().any(|kw| src_jp.contains(kw)) {
         return true;
@@ -462,7 +460,14 @@ fn sanitize_english_nonwords_and_ocr_artifacts(
     }
 
     // Возмущённое/удивлённое `はぁーっ?!` не должно переводиться как вздох облегчения `Phew?!`.
-    const RELIEF_CUES: &[&str] = &["よかった", "良かった", "助かった", "安心", "ホッと", "ほっと"];
+    const RELIEF_CUES: &[&str] = &[
+        "よかった",
+        "良かった",
+        "助かった",
+        "安心",
+        "ホッと",
+        "ほっと",
+    ];
     if angry_haa_src_regex().is_match(src_jp)
         && !RELIEF_CUES.iter().any(|kw| src_jp.contains(kw))
         && phew_question_regex().is_match(cur_text)
@@ -522,14 +527,17 @@ fn sanitize_english_nonwords_and_ocr_artifacts(
     if let Some(digit_run) = trailing_repeated_digit_run_after_dot(src_trimmed) {
         if let Some(without_digits) = cur_text.trim_end().strip_suffix(digit_run) {
             let trimmed_before = without_digits
-                .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '・' | '･' | '-' | '—' | '–' | ':'))
+                .trim_end_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, '・' | '･' | '-' | '—' | '–' | ':')
+                })
                 .trim_end();
             if !trimmed_before.is_empty() {
                 *cur_text = trimmed_before.to_string();
                 issues.push(QaIssue {
                     kind: QaKind::StyleBan,
                     rule_id: "ocr_title_repeated_digits".to_string(),
-                    message: "Удалён паразитный повтор цифр после разделителя `・` в заголовке".to_string(),
+                    message: "Удалён паразитный повтор цифр после разделителя `・` в заголовке"
+                        .to_string(),
                     fixed: true,
                     hint_for_retry: None,
                 });
@@ -812,7 +820,10 @@ mod tests {
         let r1 = lint_pair("はぁーっ?!", "Phew?!", &[], canon);
         assert_eq!(r1.text, "Huh?!");
         assert!(!r1.needs_retry);
-        assert!(r1.issues.iter().any(|i| i.rule_id == "angry_haa_phew" && i.fixed));
+        assert!(r1
+            .issues
+            .iter()
+            .any(|i| i.rule_id == "angry_haa_phew" && i.fixed));
 
         let r2 = lint_pair("はぁ?", "Phew?", &[], canon);
         assert_eq!(r2.text, "Huh?");
@@ -863,7 +874,10 @@ mod tests {
         );
         assert_eq!(q1.text, "\"Since you're a lolicon, catch your eye.\"");
         assert!(!q1.needs_retry);
-        assert!(q1.issues.iter().any(|i| i.rule_id == "cjk_quote_brackets" && i.fixed));
+        assert!(q1
+            .issues
+            .iter()
+            .any(|i| i.rule_id == "cjk_quote_brackets" && i.fixed));
 
         let q2 = lint_pair("『こんにちは』", "『hello』", &[], canon);
         assert_eq!(q2.text, "\"hello\"");
@@ -877,7 +891,10 @@ mod tests {
         );
         assert_eq!(d1.text, "The Lolicon Who Leaps Through Time");
         assert!(!d1.needs_retry);
-        assert!(d1.issues.iter().any(|i| i.rule_id == "ocr_title_repeated_digits" && i.fixed));
+        assert!(d1
+            .issues
+            .iter()
+            .any(|i| i.rule_id == "ocr_title_repeated_digits" && i.fixed));
 
         let d2 = lint_pair(
             "時をかけるロリコン･ 2222",
@@ -897,7 +914,10 @@ mod tests {
             ("タイトル・123", "Title 123"),
         ] {
             let r = lint_pair(src, en, &[], canon);
-            assert_eq!(r.text, en, "must not mutate legitimate number in `{src}` => `{en}`");
+            assert_eq!(
+                r.text, en,
+                "must not mutate legitimate number in `{src}` => `{en}`"
+            );
         }
     }
 
@@ -939,7 +959,12 @@ mod tests {
             dst: "Uncle".into(),
             note: "blood uncle".into(),
         }];
-        let oj_gl = lint_pair("おじさんが来たよ", "Uncle came over.", &uncle_glossary, canon);
+        let oj_gl = lint_pair(
+            "おじさんが来たよ",
+            "Uncle came over.",
+            &uncle_glossary,
+            canon,
+        );
         assert!(!oj_gl
             .issues
             .iter()

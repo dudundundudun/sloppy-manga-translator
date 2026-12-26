@@ -1,6 +1,6 @@
 use crate::typography::{
-    auto_diamond_wrap_lines_opts, build_paragraph_wrap_tokens, join_wrap_tokens, superellipse_factor,
-    wrap_transition_penalty, WrapToken,
+    auto_diamond_wrap_lines_opts, build_paragraph_wrap_tokens, join_wrap_tokens,
+    superellipse_factor, wrap_transition_penalty, WrapToken,
 };
 use miko_cleaner::distance_transform_l2;
 
@@ -1061,7 +1061,12 @@ pub fn harmonize_page_roles(
     let mut weighted: Vec<(i32, f32)> = items
         .iter()
         .filter(|it| !it.is_fixed && it.role == BubbleTextRole::Dialogue && it.chars >= 10)
-        .map(|it| (it.raw_fs.min(anchor_clamped), (it.chars as f32).sqrt().max(1.0)))
+        .map(|it| {
+            (
+                it.raw_fs.min(anchor_clamped),
+                (it.chars as f32).sqrt().max(1.0),
+            )
+        })
         .collect();
 
     let page_base_fs = if weighted.len() >= 2 {

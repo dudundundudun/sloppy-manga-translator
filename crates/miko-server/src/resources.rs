@@ -19,7 +19,15 @@ const SEGMENT_BYTES: u64 = 25 * 1024 * 1024;
 fn append(dir: &Path, sample: &Value, limit: u64) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let path = dir.join("gpu.jsonl");
-    let mut line = serde_json::to_vec(sample)?;
+    // The in-memory panel can show the model and operation. Keep paths,
+    // display names and free-form labels out of persistent telemetry.
+    let mut counters = sample.clone();
+    if let Some(object) = counters.as_object_mut() {
+        object.remove("model");
+        object.remove("operation");
+        object.remove("action");
+    }
+    let mut line = serde_json::to_vec(&counters)?;
     line.push(b'\n');
     if fs::metadata(&path).is_ok_and(|m| m.len() + line.len() as u64 > limit) {
         fs::rename(&path, dir.join("gpu.previous.jsonl"))?;
@@ -176,6 +184,9 @@ pub(crate) enum Engine {
 
 impl AppState {
     pub(crate) fn bind_onnx_release(&self) {
+        self.translator
+            .llamacpp()
+            .bind_journal(self.db.operations.clone());
         // Capture the engines weakly. Never retain AppState through its translator.
         let ocr = Arc::downgrade(&self.ocr_engine);
         let cleaner = Arc::downgrade(&self.cleaner_engine);
@@ -220,7 +231,18 @@ impl AppState {
         delay: Duration,
     ) -> Result<DeviceLease<'_>, String> {
         let manager = self.translator.llamacpp();
-        let lease = manager.acquire_device_blocking(label);
+        let lease = manager.admit_blocking(label)?;
+        let switching = manager.loaded_model().is_some();
+        if switching {
+            let sample = gpu::sample();
+            if sample.device_id.is_none()
+                || sample.commit_free_mib.is_none_or(|m| m < 1536)
+                || sample.host_free().is_none_or(|m| m < 1536)
+                || sample.free_mib.is_none()
+            {
+                return Err(miko_translator::llamacpp::admission::NO_SENSOR.into());
+            }
+        }
         let mut pressure = gpu::pressure(read());
         if matches!(
             pressure,
@@ -253,11 +275,14 @@ impl AppState {
             self.note_pressure("Перед обработкой изображения выгружена локальная модель");
             pressure = gpu::pressure(read());
         }
+        if switching && pressure == Pressure::Unknown {
+            return Err(miko_translator::llamacpp::admission::NO_SENSOR.into());
+        }
         if pressure == Pressure::Critical {
             self.note_pressure("Ожидание свободной видеопамяти");
             for _ in 0..12 {
                 thread::sleep(delay);
-                if gpu::pressure(read()) != Pressure::Critical {
+                if matches!(read(), Some(1024..)) {
                     return Ok(lease);
                 }
             }
@@ -274,18 +299,29 @@ impl AppState {
         F: FnOnce(&mut miko_ocr::RustOcrEngine) -> Result<T, String> + Send + 'static,
         T: Send + 'static,
     {
-        let _device = self.admit_onnx(label, Engine::Ocr)?;
+        let device = self.admit_onnx(label, Engine::Ocr)?;
+        let work = device.start(
+            miko_core::storage::operations::Resource::Onnx,
+            std::process::id(),
+        )?;
         let ocr_mutex = self.ocr_engine.clone();
         let base_dir = self.base_dir.clone();
-        miko_ort::run_on_onnx_thread(move || {
+        let result = miko_ort::run_on_onnx_thread(move || {
             let mut guard = ocr_mutex.lock().unwrap_or_else(|e| e.into_inner());
             if guard.is_none() {
-                let eng = miko_ocr::RustOcrEngine::load(&base_dir, true)
-                    .map_err(|e| e.to_string())?;
+                let eng =
+                    miko_ocr::RustOcrEngine::load(&base_dir, true).map_err(|e| e.to_string())?;
                 *guard = Some(eng);
             }
             f(guard.as_mut().expect("ocr engine initialized"))
-        })
+        });
+        if result
+            .as_ref()
+            .is_err_and(|msg| miko_translator::llamacpp::admission::is_oom(msg))
+        {
+            self.release_after_oom(&device);
+        }
+        finish_onnx(work, result)
     }
 
     /// Выполняет операцию с движком очистки под общей блокировкой устройства `admit_onnx`
@@ -295,17 +331,51 @@ impl AppState {
         F: FnOnce(&mut miko_cleaner::RustCleanerEngine) -> Result<T, String> + Send + 'static,
         T: Send + 'static,
     {
-        let _device = self.admit_onnx(label, Engine::Cleaner)?;
+        let device = self.admit_onnx(label, Engine::Cleaner)?;
+        let work = device.start(
+            miko_core::storage::operations::Resource::Onnx,
+            std::process::id(),
+        )?;
         let cleaner_mutex = self.cleaner_engine.clone();
         let base_dir = self.base_dir.clone();
-        miko_ort::run_on_onnx_thread(move || {
+        let result = miko_ort::run_on_onnx_thread(move || {
             let mut guard = cleaner_mutex.lock().unwrap_or_else(|e| e.into_inner());
             if guard.is_none() {
                 *guard = Some(miko_cleaner::RustCleanerEngine::load(&base_dir, true));
             }
             f(guard.as_mut().expect("cleaner engine initialized"))
-        })
+        });
+        if result
+            .as_ref()
+            .is_err_and(|msg| miko_translator::llamacpp::admission::is_oom(msg))
+        {
+            self.release_after_oom(&device);
+        }
+        finish_onnx(work, result)
     }
+
+    fn release_after_oom(&self, device: &DeviceLease<'_>) {
+        self.translator.llamacpp().release_onnx_locked(device);
+        thread::sleep(Duration::from_millis(250));
+        self.note_pressure(if gpu::pressure(gpu::free_mib()) == Pressure::Critical {
+            gpu::LOW_MEMORY
+        } else {
+            "Освобождены движки ONNX. Уменьшите размер изображения перед повтором."
+        });
+    }
+}
+
+pub(crate) fn finish_onnx<T>(
+    work: miko_translator::llamacpp::admission::Work<'_>,
+    result: Result<T, String>,
+) -> Result<T, String> {
+    use miko_core::storage::operations::Outcome;
+    work.finish(match &result {
+        Ok(_) => Outcome::Done,
+        Err(msg) if miko_translator::llamacpp::admission::is_oom(msg) => Outcome::Oom,
+        Err(_) => Outcome::Failed,
+    })?;
+    result
 }
 
 #[cfg(test)]
@@ -378,6 +448,12 @@ mod tests {
             fs::read_to_string(dir.join("gpu.previous.jsonl")).unwrap(),
             "2\n"
         );
+        let sample = json!({"operation":"PRIVATE_TASK","model":"PRIVATE_FILE","action":"PRIVATE_LABEL","queue":1});
+        append(&dir, &sample, SEGMENT_BYTES).unwrap();
+        let saved = fs::read_to_string(dir.join("gpu.jsonl")).unwrap();
+        assert!(!saved.contains("PRIVATE"));
+        assert!(saved.contains("queue"));
+        assert_eq!(sample["model"], "PRIVATE_FILE");
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -81,6 +81,18 @@ impl Layer {
         }
     }
 
+    /// Creates a centered transparent layer for standalone SFX lettering at arbitrary position/angle.
+    pub fn new_centered(center: [f32; 2], width: u32, height: u32) -> Self {
+        let w = width.max(2);
+        let h = height.max(2);
+        Self {
+            pixels: RgbaImage::new(w, h),
+            left: (center[0] - w as f32 * 0.5).floor() as i32,
+            top: (center[1] - h as f32 * 0.5).floor() as i32,
+            center,
+        }
+    }
+
     pub fn composite(
         &self,
         page: &mut RgbImage,
@@ -162,4 +174,23 @@ impl Layer {
         }
         scale
     }
+}
+
+/// Computes axis-aligned integer bounding box `[x0, y0, x1, y1]` of a rectangle `(width, height)`
+/// rotated by `angle_deg` around `center`.
+pub(crate) fn rotated_bounds(
+    center: [f32; 2],
+    width: f32,
+    height: f32,
+    angle_deg: f32,
+) -> [i32; 4] {
+    let (sin, cos) = (-angle_deg).to_radians().sin_cos();
+    let rx = ((width * cos.abs() + height * sin.abs()) * 0.5).ceil();
+    let ry = ((height * cos.abs() + width * sin.abs()) * 0.5).ceil();
+    [
+        (center[0] - rx).floor() as i32,
+        (center[1] - ry).floor() as i32,
+        (center[0] + rx).ceil() as i32,
+        (center[1] + ry).ceil() as i32,
+    ]
 }

@@ -36,7 +36,7 @@ async fn provider(redirect: Option<String>) -> (String, Calls) {
             log.lock()
                 .unwrap()
                 .push((uri.path().into(), auth.into(), body.clone()));
-            if uri.path().starts_with("/redirect/") {
+            if uri.path().starts_with("/redirect/") || (uri.path() == "/api/chat" && dest.is_some()) {
                 return Redirect::temporary(&dest.unwrap()).into_response();
             }
             if uri.path().starts_with("/echo/") {
@@ -243,7 +243,8 @@ async fn local_failure_never_calls_cloud_even_with_stale_model_and_profile() {
     let (cloud, seen_cloud) = provider(None).await;
     let (local, seen_local) = provider(Some(format!("{cloud}/wrong"))).await;
     let root = temp_root();
-    let ui = app(&root, &format!("{local}/redirect"));
+    // Ollama uses a fixed loopback origin. Redirect the actual chat route.
+    let ui = app(&root, &local);
     for (model, profile) in [
         ("ollama::local-test", "balanced"),
         ("unsloth::stale", "local_only"),
@@ -263,7 +264,11 @@ async fn local_failure_never_calls_cloud_even_with_stale_model_and_profile() {
         .await;
         assert!(reply.get("detail").is_some());
         assert!(seen_cloud.lock().unwrap().is_empty());
-        assert!(!seen_local.lock().unwrap().is_empty());
+        assert!(seen_local
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(path, _, _)| path == "/api/chat"));
         seen_local.lock().unwrap().clear();
     }
     drop(ui);
@@ -670,7 +675,7 @@ async fn folder_glossary_autoload_community_import_and_dict_settings() {
     let (mock_url, _) = provider(None).await;
     let root = temp_root();
     let series_dir = root.join("my_manga_series");
-    let ch_dir = series_dir.join("chapter_01");
+    let ch_dir = series_dir.join("chapter #01");
     fs::create_dir_all(&ch_dir).unwrap();
 
     // Parent series glossary.json (DeepManga object format)
@@ -708,7 +713,8 @@ async fn folder_glossary_autoload_community_import_and_dict_settings() {
     assert_eq!(s["jmnedict_enabled"], false);
 
     // 3. GET /glossary auto-loads both parent glossary.json and chapter glossary.csv
-    let enc_fp = ch_dir.to_string_lossy().replace('\\', "/");
+    let enc_fp = url::form_urlencoded::byte_serialize(ch_dir.to_string_lossy().as_bytes())
+        .collect::<String>();
     let g = call(
         &ui,
         &format!("/glossary?folder_path={enc_fp}"),

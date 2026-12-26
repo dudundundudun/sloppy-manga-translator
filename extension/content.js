@@ -833,7 +833,7 @@
       chrome.runtime &&
       typeof chrome.runtime.getManifest === "function" &&
       chrome.runtime.getManifest().version) ||
-    "7.4.3";
+    "8.0.0";
 
   const panel = document.createElement("div");
   panel.id = "mt-floating-panel";

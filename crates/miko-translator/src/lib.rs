@@ -17,7 +17,7 @@ pub use canon::{
     is_explicit_nsfw_line, match_canon, match_pure_moan_en, merge_overrides,
     validate_canon_override, CanonCategory, CanonDb, CanonEntry,
 };
-pub use chapter::ChapterAnalysis;
+pub use chapter::{detect_ambiguous_names, AmbiguousNameNotice, ChapterAnalysis};
 pub use client::{
     strip_model_prefix, RustTranslator, TranslateBatchRequest, TranslateBatchResult,
     TranslateProgressCallback, TranslateProgressEvent, TranslateRunControl, TranslatorError,
@@ -26,7 +26,7 @@ pub use fast_dict::{builtin_fast_dict, FastDict, FastDictStats, FastMatch, FastM
 pub use jmnedict::{builtin_jmnedict_db, JmnedictDb, JmnedictStats};
 pub use llamacpp::{
     LlamaCppManager, LlamaCppStatus, LlamaInferenceStats, LlamaInferenceSummary, LocalGgufEntry,
-    VisionDemand,
+    VisionDemand, VisionPairInfo, VisionState,
 };
 pub use local_models::{
     assess_hardware_fit, assess_hardware_fit_for_model, build_ollama_modelfile,
@@ -42,15 +42,17 @@ pub use names::{
     FandomSeries, NameCandidate,
 };
 pub use prompts::{
-    build_dynamic_prompt_context, build_translation_prompts, build_translation_prompts_with_config,
+    build_dynamic_prompt_context, build_editorial_variant_prompts, build_story_prompt,
+    build_translation_prompts, build_translation_prompts_with_config,
     compose_context_with_series_hint, compute_translation_cache_key,
     compute_translation_cache_key_with_prompts, detect_direct_address_qa_hints,
     detect_source_language, detect_split_sentence_hints, extract_series_hint_from_path,
     filter_matching_glossary, has_foreign_script_leak, is_refusal_response, kana_to_romaji,
-    parse_flat_json_translations, parse_flat_json_translations_detailed,
-    parse_flat_json_translations_for_lang, restore_source_ellipses,
-    source_contains_glossary_term, target_lang_prompt_label, ParsedJsonTranslations, PromptConfig,
-    DEFAULT_ANTI_CENSORSHIP_PREAMBLE, DEFAULT_SYSTEM_STYLE_PROMPT,
+    parse_editorial_variants, parse_flat_json_translations, parse_flat_json_translations_detailed,
+    parse_flat_json_translations_for_lang, restore_source_ellipses, source_contains_glossary_term,
+    target_lang_prompt_label, EditorialDraftMode, EditorialVariant, ParsedJsonTranslations,
+    PromptConfig, DEFAULT_ANTI_CENSORSHIP_PREAMBLE, DEFAULT_SYSTEM_STYLE_PROMPT,
+    STORY_PROMPT_VERSION,
 };
 pub use qa_lint::{lint_pair, QaIssue, QaKind, QaMode, QaResult};
 
@@ -318,7 +320,9 @@ fn split_csv_row(line: &str) -> Vec<String> {
     cols
 }
 
-fn parse_glossary_json_entry_obj(obj: &serde_json::Map<String, serde_json::Value>) -> Option<GlossaryEntry> {
+fn parse_glossary_json_entry_obj(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Option<GlossaryEntry> {
     let pick_str = |keys: &[&str]| -> Option<String> {
         for &k in keys {
             if let Some(s) = obj.get(k).and_then(|v| v.as_str()) {
@@ -331,7 +335,15 @@ fn parse_glossary_json_entry_obj(obj: &serde_json::Map<String, serde_json::Value
         None
     };
     let src = pick_str(&["src", "ja", "jp", "source", "original", "term", "kanji"])?;
-    let dst = pick_str(&["dst", "en", "ru", "target", "translation", "translated", "romaji"])?;
+    let dst = pick_str(&[
+        "dst",
+        "en",
+        "ru",
+        "target",
+        "translation",
+        "translated",
+        "romaji",
+    ])?;
     let note = pick_str(&["note", "context", "description", "comment", "info"]).unwrap_or_default();
     Some(GlossaryEntry { src, dst, note })
 }
@@ -802,7 +814,10 @@ mod tests {
         let captured = reqs.lock().unwrap();
         assert_eq!(captured.len(), 2);
         assert!(captured.iter().all(|s| !s.contains("PRIVATE_")));
-        assert_eq!(res.blocks.iter().map(|b| b.id).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            res.blocks.iter().map(|b| b.id).collect::<Vec<_>>(),
+            [1, 2, 3, 4, 5, 6]
+        );
         assert!(captured[0].contains("\\\"5\\\""));
     }
 
@@ -1644,9 +1659,8 @@ mod tests {
             ..Default::default()
         };
 
-        let progress_events = std::sync::Arc::new(std::sync::Mutex::new(
-            Vec::<TranslateProgressEvent>::new(),
-        ));
+        let progress_events =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<TranslateProgressEvent>::new()));
         let pe_clone = progress_events.clone();
         let cb: TranslateProgressCallback = std::sync::Arc::new(move |ev| {
             pe_clone.lock().unwrap().push(ev);
@@ -1659,12 +1673,14 @@ mod tests {
         {
             let evs = progress_events.lock().unwrap();
             assert!(
-                evs.iter().any(|e| e.stage == "llm" && e.model.contains("deepseek-v4-flash")),
+                evs.iter()
+                    .any(|e| e.stage == "llm" && e.model.contains("deepseek-v4-flash")),
                 "must emit live cloud progress: {evs:?}"
             );
             assert!(
-                evs.iter()
-                    .any(|e| e.stage == "micro_retry" && e.nsfw_local_active && e.model.contains("gemma4-31b")),
+                evs.iter().any(|e| e.stage == "micro_retry"
+                    && e.nsfw_local_active
+                    && e.model.contains("gemma4-31b")),
                 "must emit live local 18+ switch progress: {evs:?}"
             );
             assert_eq!(evs.last().map(|e| e.completed_phrases), Some(4));
@@ -1673,7 +1689,10 @@ mod tests {
         assert_eq!(res1.blocks[0].translated_text, "Good morning, Takashi.");
         assert_eq!(res1.blocks[1].translated_text, "That dick is amazing…");
         assert_eq!(res1.blocks[2].translated_text, "The weather is nice today.");
-        assert_eq!(res1.blocks[3].translated_text, "Let's play our secret game.");
+        assert_eq!(
+            res1.blocks[3].translated_text,
+            "Let's play our secret game."
+        );
         assert!(res1.censored_fallback);
         assert!(
             res1.active_model.contains("deepseek-v4-flash")
@@ -1688,8 +1707,14 @@ mod tests {
             assert!(c_reqs[0].contains("おはよう、たかし"));
             assert!(c_reqs[0].contains("PUBLIC_PAST") && c_reqs[0].contains("PUBLIC_NEXT"));
             assert!(c_reqs[0].contains("PUBLIC_HINT"));
-            assert!(!c_reqs[0].contains("PRIVATE_"), "local context reached the cloud");
-            assert!(!c_reqs[0].contains("ちんちん"), "NSFW line leaked to cloud!");
+            assert!(
+                !c_reqs[0].contains("PRIVATE_"),
+                "local context reached the cloud"
+            );
+            assert!(
+                !c_reqs[0].contains("ちんちん"),
+                "NSFW line leaked to cloud!"
+            );
         }
         {
             let l_reqs = local_bodies.lock().unwrap();
@@ -1794,12 +1819,16 @@ mod tests {
                         .ok()
                         .and_then(|v| v["messages"][1]["content"].as_str().map(str::to_string))
                         .unwrap_or(req_body);
-                    let marker_re = regex::Regex::new(r#""(\d+)"\s*:\s*"[^"\n]*セリフ_(\d+)"#).unwrap();
+                    let marker_re =
+                        regex::Regex::new(r#""(\d+)"\s*:\s*"[^"\n]*セリフ_(\d+)"#).unwrap();
                     let mut map = serde_json::Map::new();
                     for cap in marker_re.captures_iter(&user_content) {
                         let k = cap[1].to_string();
                         let num = cap[2].to_string();
-                        map.insert(k, serde_json::Value::String(format!("Translated line {num}")));
+                        map.insert(
+                            k,
+                            serde_json::Value::String(format!("Translated line {num}")),
+                        );
                     }
                     let inner_json = serde_json::Value::Object(map).to_string();
                     let body = serde_json::json!({
@@ -1827,7 +1856,8 @@ mod tests {
             })
             .collect();
 
-        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<TranslateProgressEvent>::new()));
+        let events =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<TranslateProgressEvent>::new()));
         let ev_clone = events.clone();
         let cb: TranslateProgressCallback = std::sync::Arc::new(move |ev| {
             ev_clone.lock().unwrap().push(ev);
@@ -1942,7 +1972,9 @@ mod tests {
                     cr.fetch_add(1, Ordering::SeqCst);
 
                     // Simulate DeepSeek rejecting any chunk containing "08".."11"
-                    let has_spicy = pairs.iter().any(|(_, num)| num.parse::<u32>().unwrap_or(0) >= 8);
+                    let has_spicy = pairs
+                        .iter()
+                        .any(|(_, num)| num.parse::<u32>().unwrap_or(0) >= 8);
                     let body = if has_spicy {
                         serde_json::json!({
                             "choices": [{"message": {"content": "I cannot translate explicit adult content."}}]
@@ -2076,7 +2108,9 @@ mod tests {
                     let (_raw, pairs) = read_mock_chat_pairs(&mut sock).await;
 
                     // Chunk 1 ("00"..) finishes fast; Chunk 2 ("30"..) sleeps 5 seconds
-                    let is_slow = pairs.iter().any(|(_, num)| num.parse::<u32>().unwrap_or(0) >= 30);
+                    let is_slow = pairs
+                        .iter()
+                        .any(|(_, num)| num.parse::<u32>().unwrap_or(0) >= 30);
                     if is_slow {
                         tokio::time::sleep(Duration::from_secs(5)).await;
                     }
@@ -2267,9 +2301,15 @@ mod tests {
         let res = tr.translate_blocks(req, None).await.expect("mixed page ok");
         assert!(res.blocks[0].is_deleted);
         assert!(res.blocks[0].translated_text.is_empty());
-        assert_eq!(res.blocks[0].skip_reason.as_deref(), Some("already_target_lang"));
+        assert_eq!(
+            res.blocks[0].skip_reason.as_deref(),
+            Some("already_target_lang")
+        );
         assert!(!res.blocks[1].is_deleted);
-        assert_eq!(res.blocks[1].translated_text, "...Marie, are you listening?");
+        assert_eq!(
+            res.blocks[1].translated_text,
+            "...Marie, are you listening?"
+        );
         assert_eq!(saw_family.load(Ordering::SeqCst), 0);
 
         // Страница целиком только из английской вывески не должна дёргать LLM и падать с UnavailableOrRefused
@@ -2313,7 +2353,11 @@ mod tests {
             "llamacpp::gemma-4-31b-it-heretic-ara.i1-Q6_K.gguf",
             8192,
         );
-        assert_eq!(r_82, vec![(0, 82)], "82 phrases must fit in 1 local request at ctx=8192");
+        assert_eq!(
+            r_82,
+            vec![(0, 82)],
+            "82 phrases must fit in 1 local request at ctx=8192"
+        );
 
         // 102 фразы (плотные 15 страниц) при ctx=8192 — тоже ОДНИМ запросом!
         let dense_102: Vec<(usize, usize)> = vec![(46, 26); 102];
@@ -2322,7 +2366,11 @@ mod tests {
             "llamacpp::gemma-4-31b-it-heretic-ara.i1-Q6_K.gguf",
             8192,
         );
-        assert_eq!(r_102, vec![(0, 102)], "102 phrases must fit in 1 local request at ctx=8192");
+        assert_eq!(
+            r_102,
+            vec![(0, 102)],
+            "102 phrases must fit in 1 local request at ctx=8192"
+        );
 
         // 210 фраз (гигантская пачка) — равномерный сплит без крошечных хвостов
         let huge_210: Vec<(usize, usize)> = vec![(45, 25); 210];
@@ -2341,7 +2389,10 @@ mod tests {
         // Динамический max_tokens масштабируется с ctx
         let mt_8k = compute_local_max_tokens(8192, "system prompt", "short user");
         let mt_4k = compute_local_max_tokens(4096, "system prompt", "short user");
-        assert!(mt_8k >= 4000, "expected >=4000 max_tokens at ctx=8192, got {mt_8k}");
+        assert!(
+            mt_8k >= 4000,
+            "expected >=4000 max_tokens at ctx=8192, got {mt_8k}"
+        );
         assert!((1500..=2600).contains(&mt_4k), "got {mt_4k}");
     }
 
@@ -2369,15 +2420,16 @@ mod tests {
             ("0".to_string(), "普通のセリフだよ".to_string(), Some(90)),
             ("1".to_string(), "狭い吹き出し".to_string(), Some(28)),
         ];
-        let (_, user) = build_translation_prompts_with_config(
-            "en",
-            &items,
-            &[],
-            &[],
-            &PromptConfig::default(),
+        let (_, user) =
+            build_translation_prompts_with_config("en", &items, &[], &[], &PromptConfig::default());
+        assert!(
+            user.contains("1<=28"),
+            "tight bubble must be hinted: {user}"
         );
-        assert!(user.contains("1<=28"), "tight bubble must be hinted: {user}");
-        assert!(!user.contains("0<=90"), "wide bubble should not bloat prompt: {user}");
+        assert!(
+            !user.contains("0<=90"),
+            "wide bubble should not bloat prompt: {user}"
+        );
     }
 
     #[tokio::test]
@@ -2504,9 +2556,15 @@ mod tests {
             )
             .await
             .expect("single mega-batch ok");
-        assert_eq!(res.api_calls, 1, "65 phrases must go in 1 single local request");
+        assert_eq!(
+            res.api_calls, 1,
+            "65 phrases must go in 1 single local request"
+        );
         assert_eq!(res.untranslated_count, 0);
-        assert!(res.blocks.iter().all(|b| b.translated_text.starts_with("Line ")));
+        assert!(res
+            .blocks
+            .iter()
+            .all(|b| b.translated_text.starts_with("Line ")));
 
         // 2) Автоделение пополам при HTTP 400 context overflow
         req_count.store(0, Ordering::SeqCst);
@@ -2555,31 +2613,39 @@ mod tests {
             ]
         }"#;
         let parsed_deep = parse_glossary_file_content(deep, "glossary.json");
-        assert!(parsed_deep.iter().any(|g| g.src == "先生" && g.dst == "Sensei"));
+        assert!(parsed_deep
+            .iter()
+            .any(|g| g.src == "先生" && g.dst == "Sensei"));
         assert!(parsed_deep
             .iter()
             .any(|g| g.src == "主人公" && g.dst == "Protagonist" && g.note == "main hero"));
-        assert!(parsed_deep.iter().any(|g| g.src == "堀田" && g.dst == "Hotta"));
+        assert!(parsed_deep
+            .iter()
+            .any(|g| g.src == "堀田" && g.dst == "Hotta"));
 
         // 2. Simple JSON key-value map
         let map_json = r#"{"小村":"Komura","祖土村":"Sodomura"}"#;
         let parsed_map = parse_glossary_file_content(map_json, "glossary.json");
         assert_eq!(parsed_map.len(), 2);
-        assert!(parsed_map.iter().any(|g| g.src == "祖土村" && g.dst == "Sodomura"));
+        assert!(parsed_map
+            .iter()
+            .any(|g| g.src == "祖土村" && g.dst == "Sodomura"));
 
         // 3. CSV with header and quoted note containing comma
         let csv = "SourceText,TargetText,Description\nお兄ちゃん,Big bro,\"younger sister, polite\"\n学園,Academy,school\n";
         let parsed_csv = parse_glossary_file_content(csv, "glossary.csv");
         assert_eq!(parsed_csv.len(), 2);
-        assert!(parsed_csv
-            .iter()
-            .any(|g| g.src == "お兄ちゃん" && g.dst == "Big bro" && g.note == "younger sister, polite"));
+        assert!(parsed_csv.iter().any(|g| g.src == "お兄ちゃん"
+            && g.dst == "Big bro"
+            && g.note == "younger sister, polite"));
 
         // 4. Sakura & TSV
         let sakura = "七香->Нанака # героиня\n美咲\tМисаки\tподруга\n";
         let parsed_sak = parse_glossary_file_content(sakura, "glossary.txt");
         assert_eq!(parsed_sak.len(), 2);
-        assert!(parsed_sak.iter().any(|g| g.src == "七香" && g.dst == "Нанака" && g.note == "героиня"));
+        assert!(parsed_sak
+            .iter()
+            .any(|g| g.src == "七香" && g.dst == "Нанака" && g.note == "героиня"));
     }
 
     #[tokio::test]

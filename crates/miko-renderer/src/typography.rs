@@ -214,7 +214,9 @@ pub fn compact_scream_for_narrow_bubble(text: &str, cav_w: usize, cav_h: usize) 
                 }
             }
         }
-        let word_max_repeat = if distinct_low.len() <= 2 && piece.chars().filter(|c| c.is_alphabetic()).count() >= 5 {
+        let word_max_repeat = if distinct_low.len() <= 2
+            && piece.chars().filter(|c| c.is_alphabetic()).count() >= 5
+        {
             base_repeat.max(8)
         } else {
             base_repeat
@@ -332,12 +334,13 @@ fn split_scream_or_sfx_stretch(
 
     let (run_len, run_start, run_end) = longest_char_run(core_chars);
     let distinct = count_distinct_alpha_ci(core_chars);
-    let is_repeat_scream = run_len >= 4
-        || (run_len == 3 && (n <= 7 || distinct <= 3 || run_len * 2 >= n));
+    let is_repeat_scream =
+        run_len >= 4 || (run_len == 3 && (n <= 7 || distinct <= 3 || run_len * 2 >= n));
 
     if is_repeat_scream {
         let lo = (run_start + usize::from(run_start == 0) * 2 + usize::from(run_start > 0)).max(2);
-        let hi = (run_end.saturating_sub(usize::from(run_end == n) * 2 + usize::from(run_end < n))).min(n.saturating_sub(2));
+        let hi = (run_end.saturating_sub(usize::from(run_end == n) * 2 + usize::from(run_end < n)))
+            .min(n.saturating_sub(2));
         if lo <= hi {
             let mut cuts = vec![lo];
             let mut cur = lo;
@@ -368,8 +371,11 @@ fn split_scream_or_sfx_stretch(
             .iter()
             .map(|c| c.to_lowercase().next().unwrap_or(*c))
             .collect();
-        let full_rep = n.is_multiple_of(2) && low.as_chunks::<2>().0.iter().all(|c| c == &low[0..2]);
-        let offset_rep = n >= 7 && (n - 1).is_multiple_of(2) && low[1..].as_chunks::<2>().0.iter().all(|c| c == &low[1..3]);
+        let full_rep =
+            n.is_multiple_of(2) && low.as_chunks::<2>().0.iter().all(|c| c == &low[0..2]);
+        let offset_rep = n >= 7
+            && (n - 1).is_multiple_of(2)
+            && low[1..].as_chunks::<2>().0.iter().all(|c| c == &low[1..3]);
         if full_rep || offset_rep {
             let first_end = if offset_rep { 3 } else { 2 };
             let mut cuts = vec![first_end];
@@ -1063,7 +1069,11 @@ pub fn wrap_transition_penalty(
         }
     } else if i < n && tokens[i - 1].glue_next {
         // Протяжка крика без дефиса или естественный дефис составного слова
-        pen += if tokens[i - 1].is_scream_split { 4.0 } else { 12.0 };
+        pen += if tokens[i - 1].is_scream_split {
+            4.0
+        } else {
+            12.0
+        };
     }
 
     if !is_last_line {

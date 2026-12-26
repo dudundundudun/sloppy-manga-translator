@@ -128,6 +128,17 @@ fn build_direct_http_client(timeout_secs: u64) -> reqwest::Client {
         .unwrap_or_default()
 }
 
+// Model repositories may redirect. Local service requests must stay on loopback.
+fn ollama_client(timeout_secs: u64) -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+        .expect("loopback Ollama client")
+}
+
 fn resolve_effective_hf_token(state: &AppState, override_tok: Option<&str>) -> Option<String> {
     if let Some(t) = override_tok.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(t.to_string());
@@ -325,7 +336,8 @@ fn group_hf_siblings(
         let total_size_gb =
             ((total_size_bytes as f64) / (1024.0 * 1024.0 * 1024.0) * 100.0).round() / 100.0;
         let files: Vec<String> = acc.parts.iter().map(|(_, m)| m.rfilename.clone()).collect();
-        let sha256s: Vec<Option<String>> = acc.parts.iter().map(|(_, m)| m.sha256.clone()).collect();
+        let sha256s: Vec<Option<String>> =
+            acc.parts.iter().map(|(_, m)| m.sha256.clone()).collect();
         let first_file = files.first().cloned().unwrap_or_default();
         let model_hint = format!("{repo}/{first_file}");
         let fit = assess_hardware_fit_for_model(&model_hint, total_size_bytes, &acc.quant, true);
@@ -459,11 +471,7 @@ pub async fn post_hf_inspect(
     }
     let recommended_mmproj = pick_recommended_mmproj(&aux_mmproj);
     let recommended_mtp = pick_recommended_mtp(&repo, &aux_mtp);
-    let local_num_ctx = state
-        .config
-        .read()
-        .map(|c| c.local_num_ctx)
-        .unwrap_or(4096);
+    let local_num_ctx = state.config.read().map(|c| c.local_num_ctx).unwrap_or(4096);
     let prof = inference_profile_for_model(&repo, Some(local_num_ctx));
     let modelfile_preview = build_ollama_modelfile(
         Path::new("models/gguf/<model>.gguf"),
@@ -767,8 +775,11 @@ async fn download_hf_files_with_resume(
                     let elapsed_s = session_start.elapsed().as_secs_f64().max(0.05);
                     let session_bytes = file_done.saturating_sub(existing_len);
                     let speed_mbps = (session_bytes as f64 / (1024.0 * 1024.0)) / elapsed_s;
-                    let dl_gb = ((total_done as f64) / (1024.0 * 1024.0 * 1024.0) * 100.0).round() / 100.0;
-                    let tot_gb = ((overall_total as f64) / (1024.0 * 1024.0 * 1024.0) * 100.0).round() / 100.0;
+                    let dl_gb =
+                        ((total_done as f64) / (1024.0 * 1024.0 * 1024.0) * 100.0).round() / 100.0;
+                    let tot_gb = ((overall_total as f64) / (1024.0 * 1024.0 * 1024.0) * 100.0)
+                        .round()
+                        / 100.0;
                     let pct = if overall_total > 0 {
                         ((total_done as f64 / overall_total as f64) * 99.0)
                             .round()
@@ -778,7 +789,10 @@ async fn download_hf_files_with_resume(
                     };
                     let eta_str = if speed_mbps > 0.05 && overall_total > total_done {
                         let rem_mb = (overall_total - total_done) as f64 / (1024.0 * 1024.0);
-                        format!(" · осталось ~{}", format_eta_short((rem_mb / speed_mbps) as u64))
+                        format!(
+                            " · осталось ~{}",
+                            format_eta_short((rem_mb / speed_mbps) as u64)
+                        )
                     } else {
                         String::new()
                     };
@@ -864,6 +878,7 @@ async fn ensure_ollama_daemon_running(client: &reqwest::Client) -> Result<(), St
     }
     let mut cmd = Command::new("ollama");
     cmd.arg("serve")
+        .env("OLLAMA_HOST", "127.0.0.1:11434")
         .env("LLAMA_ARG_CTX_CHECKPOINTS", "0")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -874,8 +889,9 @@ async fn ensure_ollama_daemon_running(client: &reqwest::Client) -> Result<(), St
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd.spawn()
-        .map_err(|e| format!("Не удалось запустить `ollama serve` (проверьте, установлена ли Ollama): {e}"))?;
+    cmd.spawn().map_err(|e| {
+        format!("Не удалось запустить `ollama serve` (проверьте, установлена ли Ollama): {e}")
+    })?;
     for _ in 0..14 {
         tokio::time::sleep(Duration::from_millis(500)).await;
         if client
@@ -891,8 +907,10 @@ async fn ensure_ollama_daemon_running(client: &reqwest::Client) -> Result<(), St
     Err("Ollama не отвечает на порту 11434 после запуска".to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn import_gguf_into_ollama(
     state: &Arc<AppState>,
+    lease: &miko_translator::llamacpp::DeviceLease<'_>,
     primary_gguf: &Path,
     all_local_files: &[PathBuf],
     local_tag: &str,
@@ -919,7 +937,7 @@ async fn import_gguf_into_ollama(
     fs::write(&mf_path, &modelfile_text)
         .map_err(|e| format!("Не удалось записать Modelfile: {e}"))?;
 
-    let local_client = build_direct_http_client(10);
+    let local_client = ollama_client(10);
     ensure_ollama_daemon_running(&local_client).await?;
     if infer_model_family(model_hint) == ModelFamily::Qwen4
         || infer_model_family(&valid_tag) == ModelFamily::Qwen4
@@ -929,9 +947,12 @@ async fn import_gguf_into_ollama(
 
     let tag_owned = valid_tag.clone();
     let mf_clone = mf_path.clone();
+    use miko_core::storage::operations::{Outcome, Resource};
+    let work = lease.start(Resource::Ollama, 0)?;
     let out = tokio::task::spawn_blocking(move || {
         let mut cmd = Command::new("ollama");
         cmd.args(["create", &tag_owned, "-f"])
+            .env("OLLAMA_HOST", "127.0.0.1:11434")
             .arg(&mf_clone);
         #[cfg(windows)]
         {
@@ -942,15 +963,16 @@ async fn import_gguf_into_ollama(
         cmd.output()
     })
     .await
-    .map_err(|e| format!("Ошибка потока ollama create: {e}"))?
-    .map_err(|e| format!("Не удалось запустить ollama create: {e}"))?;
-
+    .map_err(|_| "Потерян ответ задачи импорта в Ollama")?;
+    let Ok(out) = out else {
+        work.finish(Outcome::Failed)?;
+        return Err("Не удалось запустить импорт в Ollama".into());
+    };
     if !out.status.success() {
-        let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let std_txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let reason = if !err_txt.is_empty() { err_txt } else { std_txt };
-        return Err(format!("Ошибка `ollama create {valid_tag}`: {reason}"));
+        work.finish(Outcome::Failed)?;
+        return Err("Ollama отклонила импорт модели".into());
     }
+    work.finish(Outcome::Done)?;
 
     if delete_after_import {
         for p in all_local_files {
@@ -1160,9 +1182,10 @@ pub async fn post_hf_download(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&repo);
-                if let (Ok((clean_mm_repo, _)), Ok(clean_mm_file)) =
-                    (parse_hf_repo_input(mm_repo), validate_hf_gguf_filename(mm_file))
-                {
+                if let (Ok((clean_mm_repo, _)), Ok(clean_mm_file)) = (
+                    parse_hf_repo_input(mm_repo),
+                    validate_hf_gguf_filename(mm_file),
+                ) {
                     aux_specs.push(AuxiliaryDownloadSpec {
                         repo: clean_mm_repo,
                         rfilename: clean_mm_file,
@@ -1448,10 +1471,12 @@ async fn execute_hf_download_pipeline(
 ) -> Result<(String, Option<String>), String> {
     if target_backend == "ollama"
         && (infer_model_family(repo) == ModelFamily::Qwen4
-            || files.iter().any(|f| infer_model_family(f) == ModelFamily::Qwen4)
+            || files
+                .iter()
+                .any(|f| infer_model_family(f) == ModelFamily::Qwen4)
             || custom_ollama_tag.is_some_and(|t| infer_model_family(t) == ModelFamily::Qwen4))
     {
-        let local_client = build_direct_http_client(10);
+        let local_client = ollama_client(10);
         ensure_ollama_daemon_running(&local_client).await?;
         check_qwen4_ollama_version(&local_client).await?;
     }
@@ -1494,8 +1519,8 @@ async fn execute_hf_download_pipeline(
 
     let manager = state.translator.llamacpp();
     let lease = manager
-        .acquire_device(format!("Проверка GGUF · {primary_rel}"))
-        .await;
+        .admit(format!("Проверка GGUF · {primary_rel}"))
+        .await?;
     if state.hf_cancel_flag.load(Ordering::SeqCst) {
         return Err("CANCELLED".into());
     }
@@ -1541,6 +1566,7 @@ async fn execute_hf_download_pipeline(
         }
         import_gguf_into_ollama(
             state,
+            &lease,
             &staged[0],
             &staged,
             &tag,
@@ -1626,7 +1652,10 @@ async fn execute_hf_download_pipeline(
         note_parts.push(format!("+ {}", aux_ok_labels.join(" + ")));
     }
     if !aux_warn_notes.is_empty() {
-        note_parts.push(format!("доп. модуль не скачан: {}", aux_warn_notes.join("; ")));
+        note_parts.push(format!(
+            "доп. модуль не скачан: {}",
+            aux_warn_notes.join("; ")
+        ));
     }
     let aux_note = (!note_parts.is_empty()).then(|| note_parts.join(" · "));
 
@@ -1643,7 +1672,10 @@ pub async fn post_hf_import_ollama(
     Json(payload): Json<HfImportOllamaPayload>,
 ) -> Response {
     let manager = state.translator.llamacpp();
-    let lease = manager.acquire_device("Импорт в Ollama").await;
+    let lease = match manager.admit("Импорт в Ollama").await {
+        Ok(lease) => lease,
+        Err(e) => return (StatusCode::CONFLICT, Json(json!({"detail":e}))).into_response(),
+    };
     let Ok((primary_path, _, all_shards)) = manager.resolve_gguf_path(&payload.rel_path) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -1666,13 +1698,9 @@ pub async fn post_hf_import_ollama(
         },
         None => suggest_ollama_tag_for_hf("local", &payload.rel_path, &quant),
     };
-    let num_ctx = payload.num_ctx.unwrap_or_else(|| {
-        state
-            .config
-            .read()
-            .map(|c| c.local_num_ctx)
-            .unwrap_or(4096)
-    });
+    let num_ctx = payload
+        .num_ctx
+        .unwrap_or_else(|| state.config.read().map(|c| c.local_num_ctx).unwrap_or(4096));
     let delete_after = payload.delete_after_import.unwrap_or(false);
     if delete_after {
         let st_info = state.translator.llamacpp().status().await;
@@ -1687,6 +1715,7 @@ pub async fn post_hf_import_ollama(
 
     match import_gguf_into_ollama(
         &state,
+        &lease,
         &primary_path,
         &all_shards,
         &tag,
@@ -1716,7 +1745,10 @@ pub async fn post_hf_import_ollama(
 }
 
 fn supports_qwen4(version: &str) -> bool {
-    let mut parts = version.trim().trim_start_matches('v').split(['.', '-', '+']);
+    let mut parts = version
+        .trim()
+        .trim_start_matches('v')
+        .split(['.', '-', '+']);
     let mut number = || parts.next()?.parse::<u32>().ok();
     match (number(), number(), number()) {
         (Some(major), Some(minor), Some(patch)) => (major, minor, patch) >= (0, 40, 21),
@@ -1759,11 +1791,31 @@ pub async fn post_smart_pull_model(
     Json(payload): Json<bootstrap::PullModelPayload>,
 ) -> Response {
     let raw_model = payload.model.trim();
-    let clean_tag = raw_model.strip_prefix("ollama::").unwrap_or(raw_model).trim();
+    let clean_tag = raw_model
+        .strip_prefix("ollama::")
+        .unwrap_or(raw_model)
+        .trim();
     if clean_tag.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "detail": "Не указано имя модели" })),
+        )
+            .into_response();
+    }
+
+    // Reject changes during recovery. Network-only file transfers themselves
+    // do not hold the compute queue. GGUF probes/imports acquire it again.
+    let recovering = match state.db.operations.current() {
+        Ok(None) => false,
+        Ok(Some(job)) => {
+            job.state == "unknown" || state.translator.llamacpp().device_status().owner.is_none()
+        }
+        Err(_) => true,
+    };
+    if recovering {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"detail":"Устройство занято или требуется сверка"})),
         )
             .into_response();
     }
@@ -1969,7 +2021,7 @@ pub async fn post_smart_pull_model(
     let bg_state = state.clone();
     let ret_model = model_owned.clone();
     tokio::spawn(async move {
-        let client = build_direct_http_client(7200);
+        let client = ollama_client(7200);
         if let Err(e) = ensure_ollama_daemon_running(&client).await {
             if let Ok(mut st) = bg_state.ollama_pull_state.write() {
                 st.status = "error".to_string();
@@ -2046,7 +2098,8 @@ pub async fn post_smart_pull_model(
                     if let Ok(mut st) = bg_state.ollama_pull_state.write() {
                         st.progress_pct = pct;
                         st.downloaded_gb =
-                            ((completed as f64) / (1024.0 * 1024.0 * 1024.0) * 100.0).round() / 100.0;
+                            ((completed as f64) / (1024.0 * 1024.0 * 1024.0) * 100.0).round()
+                                / 100.0;
                         st.total_gb =
                             ((total as f64) / (1024.0 * 1024.0 * 1024.0) * 100.0).round() / 100.0;
                         st.message = format!("{status_txt} ({pct}%)");
@@ -2055,10 +2108,13 @@ pub async fn post_smart_pull_model(
             }
         }
 
-        if !confirmed && !serde_json::from_slice::<Value>(&buf).is_ok_and(|v| v["status"] == "success") {
+        if !confirmed
+            && !serde_json::from_slice::<Value>(&buf).is_ok_and(|v| v["status"] == "success")
+        {
             if let Ok(mut st) = bg_state.ollama_pull_state.write() {
                 st.status = "error".to_string();
-                st.message = "Ollama не подтвердила завершение загрузки. Повторите попытку.".to_string();
+                st.message =
+                    "Ollama не подтвердила завершение загрузки. Повторите попытку.".to_string();
                 st.error = Some(st.message.clone());
             }
             return;
@@ -2253,8 +2309,7 @@ fn select_llamacpp_cuda_assets(assets: &[GitHubReleaseAsset]) -> Vec<GitHubRelea
         let low = a.name.to_ascii_lowercase();
         let is_llama_bin = low.starts_with("llama-") || low.contains("llama-");
         let is_cudart = low.starts_with("cudart");
-        let is_cuda_build =
-            low.contains("cuda") || low.contains("-cu13") || low.contains("-cu12");
+        let is_cuda_build = low.contains("cuda") || low.contains("-cu13") || low.contains("-cu12");
         if is_llama_bin && !is_cudart && is_windows_x64_zip(&low) && is_cuda_build {
             let ver = extract_cuda_tag_version(&low);
             cuda_main.push((ver, a));
@@ -2309,7 +2364,9 @@ fn select_llamacpp_cuda_assets(assets: &[GitHubReleaseAsset]) -> Vec<GitHubRelea
     Vec::new()
 }
 
-fn select_llamacpp_fallback_windows_assets(assets: &[GitHubReleaseAsset]) -> Vec<GitHubReleaseAsset> {
+fn select_llamacpp_fallback_windows_assets(
+    assets: &[GitHubReleaseAsset],
+) -> Vec<GitHubReleaseAsset> {
     for pat in ["vulkan", "avx2", "cpu"] {
         if let Some(a) = assets.iter().find(|a| {
             let low = a.name.to_ascii_lowercase();
@@ -2620,7 +2677,7 @@ async fn install_llamacpp_pipeline(state: &Arc<AppState>) -> Result<String, Stri
         .await
         .map_err(|e| e.to_string())??;
     let manager = state.translator.llamacpp();
-    let lease = manager.acquire_device("Обновление llama.cpp").await;
+    let lease = manager.admit("Обновление llama.cpp").await?;
     manager.stop_locked(&lease).await;
     let live = tools.join("llama_cpp");
     let previous = tools.join(format!(
@@ -2690,7 +2747,10 @@ mod tests {
         let err = check_qwen4_ollama_version_at(&client, &old_url)
             .await
             .unwrap_err();
-        assert!(err.contains("0.40.17") && err.contains("0.40.21"), "unexpected error: {err}");
+        assert!(
+            err.contains("0.40.17") && err.contains("0.40.21"),
+            "unexpected error: {err}"
+        );
 
         let new_url = serve_version(r#"{"version":"0.40.21"}"#).await;
         check_qwen4_ollama_version_at(&client, &new_url)
@@ -2810,12 +2870,14 @@ mod tests {
 
         let siblings = vec![
             HfSiblingMeta {
-                rfilename: "Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-Q4_K_XL-00001-of-00002.gguf".into(),
+                rfilename: "Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-Q4_K_XL-00001-of-00002.gguf"
+                    .into(),
                 size_bytes: 24_720_000_000,
                 sha256: None,
             },
             HfSiblingMeta {
-                rfilename: "Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-Q4_K_XL-00002-of-00002.gguf".into(),
+                rfilename: "Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-Q4_K_XL-00002-of-00002.gguf"
+                    .into(),
                 size_bytes: 11_520_000_000,
                 sha256: None,
             },
@@ -2855,15 +2917,15 @@ mod tests {
         .expect("best mmproj");
         assert_eq!(best_mm["rfilename"].as_str(), Some("mmproj-Q8_0.gguf"));
 
-        let gemma_mtp = pick_recommended_mtp(
-            "HauhauCS/Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced",
-            &[],
-        )
-        .expect("companion Gemma4 26B-A4B MTP");
+        let gemma_mtp =
+            pick_recommended_mtp("HauhauCS/Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced", &[])
+                .expect("companion Gemma4 26B-A4B MTP");
         assert_eq!(
             gemma_mtp["rfilename"].as_str(),
             Some("mtp-gemma-4-26B-A4B-it.gguf")
         );
-        assert!(pick_recommended_mtp("mradermacher/gemma-4-31b-it-heretic-ara-i1-GGUF", &[]).is_none());
+        assert!(
+            pick_recommended_mtp("mradermacher/gemma-4-31b-it-heretic-ara-i1-GGUF", &[]).is_none()
+        );
     }
 }

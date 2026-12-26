@@ -2,6 +2,8 @@ use crate::canon::{builtin_canon_en, is_explicit_nsfw_line, match_pure_moan_en, 
 use crate::fast_dict::builtin_fast_dict;
 use crate::jmnedict::builtin_jmnedict_db;
 use crate::llamacpp::{LlamaCppManager, VisionDemand};
+pub mod chat;
+mod local;
 use crate::local_models::inference_profile_for_model;
 use crate::prompts::{
     build_translation_prompts_with_config, compute_translation_cache_key_with_prompts,
@@ -12,10 +14,13 @@ use crate::prompts::{
 use crate::qa_lint::{lint_pair, QaIssue, QaMode, QaResult};
 use crate::EndpointCircuitBreaker;
 use futures_util::stream::{self, StreamExt};
-use miko_core::{is_text_already_in_target_lang, CanonOverride, GlossaryEntry, StudioDb, TextBlock};
+use miko_core::storage::operations::Resource;
+use miko_core::{
+    is_text_already_in_target_lang, CanonOverride, GlossaryEntry, StudioDb, TextBlock,
+};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -255,6 +260,8 @@ fn detect_cloud_json_refusal(val: &Value, content: &str) -> bool {
 #[derive(Debug, Error)]
 pub enum TranslatorError {
     #[error("{0}")]
+    Admission(String),
+    #[error("{0}")]
     Memory(crate::llamacpp::MemoryLimit),
     #[error("Ошибка HTTP-запроса к LLM: {0}")]
     Http(#[from] reqwest::Error),
@@ -306,6 +313,11 @@ pub struct TranslateBatchRequest {
     pub jmnedict_enabled: bool,
     pub chapter_brief: String,
     pub lookahead_lines: Vec<String>,
+    /// MA-09.4: Local-only verified series memory prompt & R07 signature (never sent to cloud).
+    pub series_memory_prompt: String,
+    pub series_memory_signature: String,
+    /// MA-09.4 / R07.6: Terms/address tokens that must skip FastDict when series memory is active.
+    pub series_memory_ambiguous_terms: Vec<String>,
     pub qa_linter_mode: QaMode,
     pub canon_overrides: Vec<CanonOverride>,
     pub force_local_nsfw_bypass: bool,
@@ -349,6 +361,9 @@ impl Default for TranslateBatchRequest {
             jmnedict_enabled: true,
             chapter_brief: String::new(),
             lookahead_lines: Vec::new(),
+            series_memory_prompt: String::new(),
+            series_memory_signature: String::new(),
+            series_memory_ambiguous_terms: Vec::new(),
             qa_linter_mode: QaMode::FixAndRetry,
             canon_overrides: Vec::new(),
             force_local_nsfw_bypass: false,
@@ -366,7 +381,7 @@ impl Default for TranslateBatchRequest {
 impl TranslateBatchRequest {
     // Entries are scoped to the ordered dialogue and the occurrence within it.
     // Do not include draft translations: a resumed request must find completed rows.
-    pub(crate) fn dialogue_cache_keys(&self, prompt: &PromptConfig) -> Vec<String> {
+    pub fn dialogue_cache_keys(&self, prompt: &PromptConfig) -> Vec<String> {
         // Folder jobs can supply stable identities including neighbouring
         // source turns. Batch boundaries and restored translations may change.
         if !self.blocks.is_empty() && self.turn_scopes.len() == self.blocks.len() {
@@ -463,6 +478,8 @@ impl TranslateBatchRequest {
             lookahead_lines: self.lookahead_lines.clone(),
             qa_hints: Vec::new(),
             canon_overrides: self.canon_overrides.clone(),
+            series_memory_prompt: self.series_memory_prompt.clone(),
+            series_memory_signature: self.series_memory_signature.clone(),
         }
     }
 }
@@ -643,10 +660,17 @@ impl ChunkRunConfig<'_> {
         hints: &[String],
     ) -> (String, String) {
         let mut prompt = self.prompt_cfg.clone();
+        // MA-09.4 / R07.6: Series memory is strictly local-only and must NEVER leak to cloud.
+        prompt.series_memory_prompt.clear();
+        prompt.series_memory_signature.clear();
         if !self.req.split_nsfw_phrases_to_local {
             prompt.qa_hints = hints.to_vec();
             return build_translation_prompts_with_config(
-                self.t_lang, items, &self.req.glossary, context, &prompt,
+                self.t_lang,
+                items,
+                &self.req.glossary,
+                context,
+                &prompt,
             );
         }
 
@@ -663,25 +687,45 @@ impl ChunkRunConfig<'_> {
         prompt.chapter_brief.clear();
         prompt.qa_hints.clear();
         if !hints.is_empty() {
-            prompt.qa_hints.push("Check the exact glossary terms and preserve the source meaning.".into());
+            prompt
+                .qa_hints
+                .push("Check the exact glossary terms and preserve the source meaning.".into());
         }
-        prompt.custom_context_prompt = prompt.custom_context_prompt.lines()
+        prompt.custom_context_prompt = prompt
+            .custom_context_prompt
+            .lines()
             .filter(|s| !s.starts_with("Source title / folder:") && allowed(s))
-            .collect::<Vec<_>>().join("\n");
-        for field in [&mut prompt.custom_system_prompt, &mut prompt.anti_censorship_custom_prompt] {
+            .collect::<Vec<_>>()
+            .join("\n");
+        for field in [
+            &mut prompt.custom_system_prompt,
+            &mut prompt.anti_censorship_custom_prompt,
+        ] {
             if !allowed(field) {
                 field.clear();
             }
         }
-        let glossary: Vec<_> = self.req.glossary.iter()
-            .filter(|g| !g.note.starts_with("auto-lock")
-                && items.iter().any(|(_, src, _)| src.contains(g.src.trim()))
-                && allowed(&g.src) && allowed(&g.dst) && allowed(&g.note))
+        let glossary: Vec<_> = self
+            .req
+            .glossary
+            .iter()
+            .filter(|g| {
+                !g.note.starts_with("auto-lock")
+                    && items.iter().any(|(_, src, _)| src.contains(g.src.trim()))
+                    && allowed(&g.src)
+                    && allowed(&g.dst)
+                    && allowed(&g.note)
+            })
             .cloned()
             .collect();
         prompt.canon_overrides.retain(|entry| {
-            allowed(&entry.note) && allowed(&entry.en)
-                && entry.jp.iter().chain(&entry.forbid_en).all(|term| allowed(term))
+            allowed(&entry.note)
+                && allowed(&entry.en)
+                && entry
+                    .jp
+                    .iter()
+                    .chain(&entry.forbid_en)
+                    .all(|term| allowed(term))
         });
         build_translation_prompts_with_config(self.t_lang, items, &glossary, &context, &prompt)
     }
@@ -708,10 +752,14 @@ fn build_context_window(
 ) -> Vec<String> {
     let hybrid_cloud = for_cloud && cfg.req.split_nsfw_phrases_to_local;
     let mut ctx = if hybrid_cloud {
-        cfg.req.cloud_context_lines.as_ref().unwrap_or(&cfg.req.context_lines)
+        cfg.req
+            .cloud_context_lines
+            .as_ref()
+            .unwrap_or(&cfg.req.context_lines)
     } else {
         &cfg.req.context_lines
-    }.clone();
+    }
+    .clone();
     for item in &unique_items[..before_exclusive.min(unique_items.len())] {
         if let Some((ref tr, ref producer)) = item.translated {
             if hybrid_cloud && (item.is_nsfw || producer != cfg.cloud_model) {
@@ -746,7 +794,13 @@ fn commit_parsed_items_and_cache(
     chunk_orig_indices: &[usize],
     parsed_map: &HashMap<String, (String, String)>,
 ) {
-    commit_parsed_items_and_cache_with_skip(cfg, unique_items, chunk_orig_indices, parsed_map, None);
+    commit_parsed_items_and_cache_with_skip(
+        cfg,
+        unique_items,
+        chunk_orig_indices,
+        parsed_map,
+        None,
+    );
 }
 
 fn commit_parsed_items_and_cache_with_skip(
@@ -812,13 +866,13 @@ fn emit_chunk_progress_with_extra(
         .iter()
         .enumerate()
         .filter(|(pos, &orig_idx)| {
-            unique_items[orig_idx].translated.is_none()
-                && parsed_map.contains_key(&pos.to_string())
+            unique_items[orig_idx].translated.is_none() && parsed_map.contains_key(&pos.to_string())
         })
         .map(|(_, &orig_idx)| unique_items[orig_idx].block_indices.len())
         .sum();
-    let completed_phrases = (cfg.base_done_phrases + already_done + in_chunk_done + extra_completed)
-        .min(cfg.total_phrases);
+    let completed_phrases =
+        (cfg.base_done_phrases + already_done + in_chunk_done + extra_completed)
+            .min(cfg.total_phrases);
     cb(TranslateProgressEvent {
         stage,
         stage_label,
@@ -1062,7 +1116,10 @@ impl RustTranslator {
                     return Err(TranslatorError::Refused);
                 }
                 let is_transient = matches!(status, 408 | 429 | 500 | 502 | 503 | 504);
-                let err = TranslatorError::ApiStatus { status, body: String::new() };
+                let err = TranslatorError::ApiStatus {
+                    status,
+                    body: String::new(),
+                };
                 if is_transient && attempt == 0 {
                     last_err = Some(err);
                     continue;
@@ -1119,14 +1176,10 @@ impl RustTranslator {
                 {"role": "user", "content": user_prompt}
             ]
         });
-        local_activity("awaiting_response");
-        let resp = self.http_local.post(endpoint).json(&body).send().await?;
-        let status = resp.status().as_u16();
-        if !resp.status().is_success() {
-            let txt = resp.text().await.unwrap_or_default();
-            return Err(TranslatorError::ApiStatus { status, body: txt });
-        }
-        let val: Value = resp.json().await?;
+        let lease = self.ollama_lease(model).await?;
+        let val = self
+            .local_post(&lease, Resource::Ollama, &endpoint, &body)
+            .await?;
         Ok(val["message"]["content"].as_str().unwrap_or("").to_string())
     }
 
@@ -1162,14 +1215,120 @@ impl RustTranslator {
         let mut parts: Vec<Value> = images
             .iter()
             .map(|image| {
+                let url = if image.starts_with("data:") {
+                    (*image).to_string()
+                } else {
+                    format!("data:image/jpeg;base64,{image}")
+                };
                 json!({
                     "type": "image_url",
-                    "image_url": {"url": format!("data:image/jpeg;base64,{image}")}
+                    "image_url": {"url": url}
                 })
             })
             .collect();
         parts.push(json!({"type": "text", "text": user_prompt}));
         Value::Array(parts)
+    }
+
+    /// Проверяет реальную пару GGUF + mmproj + шаблон на двух различимых изображениях
+    /// (красный и синий квадраты) с `VisionDemand::Required` (MA-07.1).
+    pub async fn verify_local_vision_pair(
+        &self,
+        model_id: &str,
+        ctx: u32,
+        moe: u32,
+        red_image_b64: &str,
+        blue_image_b64: &str,
+    ) -> crate::VisionPairInfo {
+        let initial = self.llamacpp().inspect_vision_pair(model_id);
+        if !initial.model_supported || initial.projector_file.is_none() {
+            return initial;
+        }
+        let (provider, name) = strip_model_prefix(model_id);
+        if provider != Some("llamacpp") || name.trim().is_empty() {
+            return initial;
+        }
+        let sys = "You are a vision capability check. Look closely at the two attached solid-color images and return ONLY valid JSON: {\"first\":\"red|blue|other\",\"second\":\"red|blue|other\"}. No prose.";
+        let user = "Identify the dominant color of image 1 (first) and image 2 (second). Return JSON only.";
+        let res = self
+            .call_llamacpp_chat_with_images(
+                "Проверка Vision",
+                name,
+                sys,
+                user,
+                ctx,
+                moe,
+                &[red_image_b64, blue_image_b64],
+                VisionDemand::Required,
+                Some(0.0),
+            )
+            .await;
+        match res {
+            Ok(raw) => {
+                let proj_active = self
+                    .llamacpp()
+                    .runtime_profile()
+                    .is_some_and(|(_, _, _, proj)| proj);
+                let ok = proj_active && parse_vision_probe_verdict(&raw);
+                let err = if !proj_active {
+                    Some("Проектор mmproj не активировался при запуске модели".into())
+                } else if !ok {
+                    Some("Модель не различила два контрольных изображения (несовместимый проектор или шаблон)".into())
+                } else {
+                    None
+                };
+                self.llamacpp().record_vision_probe(model_id, ok, err);
+                self.llamacpp().inspect_vision_pair(model_id)
+            }
+            Err(e) => {
+                self.llamacpp().record_vision_probe(
+                    model_id,
+                    false,
+                    Some(format!("Ошибка запуска Vision-пары: {e}")),
+                );
+                self.llamacpp().inspect_vision_pair(model_id)
+            }
+        }
+    }
+
+    /// Строго локальный мультимодальный вызов через `llama.cpp` с `VisionDemand::Required` (MA-07.3–07.4).
+    /// Никогда не отправляет изображения в облако или Ollama и требует активный проектор.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_local_vision_prompt(
+        &self,
+        operation: &str,
+        model_id: &str,
+        sys_prompt: &str,
+        user_prompt: &str,
+        ctx: u32,
+        moe: u32,
+        images: &[&str],
+    ) -> Result<String, TranslatorError> {
+        let (provider, name) = strip_model_prefix(model_id);
+        if provider != Some("llamacpp") || name.trim().is_empty() || images.is_empty() {
+            return Err(TranslatorError::UnavailableOrRefused);
+        }
+        let raw = self
+            .call_llamacpp_chat_with_images(
+                operation,
+                name,
+                sys_prompt,
+                user_prompt,
+                ctx,
+                moe,
+                images,
+                VisionDemand::Required,
+                Some(0.15),
+            )
+            .await?;
+        let proj_active = self
+            .llamacpp()
+            .runtime_profile()
+            .is_some_and(|(_, _, _, proj)| proj);
+        if !proj_active {
+            return Err(TranslatorError::UnavailableOrRefused);
+        }
+        Ok(raw)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1215,8 +1374,9 @@ impl RustTranslator {
         local_activity("queued");
         let lease = self
             .llamacpp
-            .acquire_device(format!("{operation} · {model_ref} · ctx {num_ctx}"))
-            .await;
+            .admit(format!("{operation} · {model_ref} · ctx {num_ctx}"))
+            .await
+            .map_err(TranslatorError::Admission)?;
         let _req_guard = self.llamacpp.begin_request_guard();
         local_activity("loading_model");
         let has_images = !images.is_empty();
@@ -1261,10 +1421,7 @@ impl RustTranslator {
             });
             if use_strict_json {
                 if let Some(obj) = body.as_object_mut() {
-                    obj.insert(
-                        "response_format".into(),
-                        json!({"type": "json_object"}),
-                    );
+                    obj.insert("response_format".into(), json!({"type": "json_object"}));
                     obj.insert("reasoning_effort".into(), json!("none"));
                     obj.insert(
                         "chat_template_kwargs".into(),
@@ -1272,22 +1429,33 @@ impl RustTranslator {
                     );
                 }
             }
-            local_activity("awaiting_response");
-            let resp = self.http_local.post(&endpoint).json(&body).send().await?;
-            let status = resp.status().as_u16();
-            if resp.status().is_success() {
-                let val: Value = resp.json().await?;
-                self.llamacpp.record_inference_response(&val);
-                return Ok(val["choices"][0]["message"]["content"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string());
-            }
-            let txt = resp.text().await.unwrap_or_default();
-            if use_strict_json && matches!(status, 400 | 422) {
-                continue;
-            }
-            return Err(TranslatorError::ApiStatus { status, body: txt });
+            let val = match self
+                .local_post(&lease, Resource::Gguf, &endpoint, &body)
+                .await
+            {
+                Err(TranslatorError::ApiStatus {
+                    status: 400 | 422, ..
+                }) if use_strict_json => continue,
+                Err(TranslatorError::Admission(msg))
+                    if msg == crate::llamacpp::admission::SMALLER =>
+                {
+                    self.llamacpp
+                        .reject_profile(crate::llamacpp::admission::Footprint::gguf(
+                            model_ref,
+                            num_ctx,
+                            n_cpu_moe,
+                            effective_vision != VisionDemand::Off,
+                            self.llamacpp.reserve_mib(),
+                        ));
+                    return Err(TranslatorError::Admission(msg));
+                }
+                other => other?,
+            };
+            self.llamacpp.record_inference_response(&val);
+            return Ok(val["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap_or("")
+                .to_string());
         }
 
         Err(TranslatorError::UnavailableOrRefused)
@@ -1388,10 +1556,13 @@ impl RustTranslator {
         let (fb_prefix, fb_bare) = strip_model_prefix(fallback_model);
         let has_explicit_pref = !fb_bare.is_empty() && !fb_bare.eq_ignore_ascii_case("auto");
 
-        if matches!(fb_prefix, Some("llamacpp")) && has_explicit_pref
-            && self.llamacpp.is_installed() && self.llamacpp.resolve_gguf_path(fb_bare).is_ok() {
-                return (Some(LocalTarget::LlamaCpp(fb_bare.to_string())), None);
-            }
+        if matches!(fb_prefix, Some("llamacpp"))
+            && has_explicit_pref
+            && self.llamacpp.is_installed()
+            && self.llamacpp.resolve_gguf_path(fb_bare).is_ok()
+        {
+            return (Some(LocalTarget::LlamaCpp(fb_bare.to_string())), None);
+        }
 
         let mut tags = self.ensure_ollama_models().await;
         if has_explicit_pref && !matches!(fb_prefix, Some("llamacpp")) {
@@ -1460,10 +1631,11 @@ impl RustTranslator {
         }
 
         let chosen = best_target.map(|(_, t)| t).or_else(|| {
-            tags.first()
-                .cloned()
-                .map(LocalTarget::Ollama)
-                .or_else(|| ggufs.first().map(|g| LocalTarget::LlamaCpp(g.rel_path.clone())))
+            tags.first().cloned().map(LocalTarget::Ollama).or_else(|| {
+                ggufs
+                    .first()
+                    .map(|g| LocalTarget::LlamaCpp(g.rel_path.clone()))
+            })
         });
 
         let warn_msg = if has_explicit_pref {
@@ -1696,9 +1868,8 @@ impl RustTranslator {
         let is_explicit_ollama = matches!(req_prefix, Some("ollama"));
         let is_explicit_llamacpp = matches!(req_prefix, Some("llamacpp"));
         let is_explicit_local = is_explicit_ollama || is_explicit_llamacpp;
-        let has_cloud = !is_explicit_local
-            && !req.cloud_url.trim().is_empty()
-            && !self.cloud_breaker.is_open();
+        let has_cloud =
+            !is_explicit_local && !req.cloud_url.trim().is_empty() && !self.cloud_breaker.is_open();
         let cloud_model = Self::resolve_cloud_model(&req.model).to_string();
         let mut active_model = if has_cloud {
             cloud_model.clone()
@@ -1722,11 +1893,12 @@ impl RustTranslator {
         let mut missing_indices: Vec<usize> = Vec::new();
 
         let is_en = t_lang == "en";
-        let merged_canon_owned = if (is_en || req.split_nsfw_phrases_to_local) && !req.canon_overrides.is_empty() {
-            Some(merge_overrides(builtin_canon_en(), &req.canon_overrides))
-        } else {
-            None
-        };
+        let merged_canon_owned =
+            if (is_en || req.split_nsfw_phrases_to_local) && !req.canon_overrides.is_empty() {
+                Some(merge_overrides(builtin_canon_en(), &req.canon_overrides))
+            } else {
+                None
+            };
         let canon_db = merged_canon_owned
             .as_ref()
             .unwrap_or_else(|| builtin_canon_en());
@@ -1775,8 +1947,14 @@ impl RustTranslator {
                 }
             }
 
-            // Быстрый словарь однозначных коротких фраз манги и SFX без обращения к LLM
-            if req.fast_dict_enabled && !req.bypass_target_lang_skip {
+            // Быстрый словарь однозначных коротких фраз манги и SFX без обращения к LLM.
+            // MA-09.4 / R07.6: при активной памяти серии пропускаем FastDict для спорных обращений/терминов.
+            let memory_blocks_fast_dict = !req.series_memory_signature.is_empty()
+                && req
+                    .series_memory_ambiguous_terms
+                    .iter()
+                    .any(|term| !term.trim().is_empty() && src.contains(term.trim()));
+            if req.fast_dict_enabled && !req.bypass_target_lang_skip && !memory_blocks_fast_dict {
                 if let Some(fast_hit) =
                     builtin_fast_dict().lookup(&src, &t_lang, blk.is_free_text, &req.glossary)
                 {
@@ -1806,11 +1984,7 @@ impl RustTranslator {
                                     if qa.issues.iter().any(|i| i.fixed) {
                                         qa_fixed += 1;
                                         let _ = store.put_cached_translation(
-                                            ckey,
-                                            &src,
-                                            &t_lang,
-                                            &qa.text,
-                                            &producer,
+                                            ckey, &src, &t_lang, &qa.text, &producer,
                                         );
                                     }
                                     for iss in qa.issues {
@@ -1869,8 +2043,10 @@ impl RustTranslator {
             let allow_local = is_explicit_local || !req.cloud_only_no_local_fallback;
             let eff_ctx_u32 = self.effective_local_num_ctx(req.local_num_ctx);
             let eff_n_moe = self.effective_llamacpp_n_cpu_moe(req.llamacpp_n_cpu_moe);
-            let phrase_split_active =
-                has_cloud && allow_local && req.split_nsfw_phrases_to_local && !req.force_local_nsfw_bypass;
+            let phrase_split_active = has_cloud
+                && allow_local
+                && req.split_nsfw_phrases_to_local
+                && !req.force_local_nsfw_bypass;
             let total_batch_phrases = cache_hits + missing_indices.len();
 
             let mut local_target_resolved: Option<Option<LocalTarget>> = None;
@@ -2032,10 +2208,8 @@ impl RustTranslator {
 
                 if cloud_used_any {
                     if let Some(ref loc_m) = local_used_any {
-                        active_model = format!(
-                            "{cloud_model} + 18+:{}",
-                            strip_model_prefix(loc_m).1
-                        );
+                        active_model =
+                            format!("{cloud_model} + 18+:{}", strip_model_prefix(loc_m).1);
                     } else {
                         active_model = cloud_model.clone();
                     }
@@ -2186,12 +2360,7 @@ impl RustTranslator {
             let pre = pre_clouds[c_idx].take();
             if cfg.ctrl.is_cancelled() {
                 if let Some(ref pre_out) = pre {
-                    commit_parsed_items_and_cache(
-                        cfg,
-                        unique_items,
-                        sub_idxs,
-                        &pre_out.parsed_map,
-                    );
+                    commit_parsed_items_and_cache(cfg, unique_items, sub_idxs, &pre_out.parsed_map);
                 }
                 continue;
             }
@@ -2289,7 +2458,13 @@ impl RustTranslator {
 
         let mut stream = stream::iter(specs.into_iter().map(|spec| async move {
             if cfg.ctrl.is_cancelled() || self.cloud_breaker.is_open() {
-                return (spec.chunk_idx, spec.expected_keys, spec.chunk_phrases, None, 0.0);
+                return (
+                    spec.chunk_idx,
+                    spec.expected_keys,
+                    spec.chunk_phrases,
+                    None,
+                    0.0,
+                );
             }
             let t0 = Instant::now();
             let res = self
@@ -2422,15 +2597,24 @@ impl RustTranslator {
             })
             .collect();
 
-        let mut stream = stream::iter(specs.into_iter().map(|(sub_keys, sys_p, user_p)| async move {
-            if cfg.ctrl.is_cancelled() || self.cloud_breaker.is_open() {
-                return (sub_keys, None);
-            }
-            let res = self
-                .call_cloud_openai(cloud_url, cloud_api_key, cloud_model, &sys_p, &user_p, false)
-                .await;
-            (sub_keys, Some(res))
-        }))
+        let mut stream = stream::iter(specs.into_iter().map(
+            |(sub_keys, sys_p, user_p)| async move {
+                if cfg.ctrl.is_cancelled() || self.cloud_breaker.is_open() {
+                    return (sub_keys, None);
+                }
+                let res = self
+                    .call_cloud_openai(
+                        cloud_url,
+                        cloud_api_key,
+                        cloud_model,
+                        &sys_p,
+                        &user_p,
+                        false,
+                    )
+                    .await;
+                (sub_keys, Some(res))
+            },
+        ))
         .buffer_unordered(MAX_CLOUD_CONCURRENCY);
 
         let mut rescued_keys = 0usize;
@@ -2442,12 +2626,8 @@ impl RustTranslator {
             *st.api_calls += 1;
             match cloud_res {
                 Ok(raw) => {
-                    let parsed = parse_flat_json_translations_detailed(
-                        &raw,
-                        &sub_keys,
-                        cfg.t_lang,
-                        false,
-                    );
+                    let parsed =
+                        parse_flat_json_translations_detailed(&raw, &sub_keys, cfg.t_lang, false);
                     for rk in &parsed.refused_keys {
                         if let Ok(pos) = rk.parse::<usize>() {
                             if let Some(&oi) = chunk_orig_indices.get(pos) {
@@ -2550,12 +2730,8 @@ impl RustTranslator {
 
         match cloud_res {
             Ok(raw) => {
-                let parsed = parse_flat_json_translations_detailed(
-                    &raw,
-                    expected_keys,
-                    cfg.t_lang,
-                    false,
-                );
+                let parsed =
+                    parse_flat_json_translations_detailed(&raw, expected_keys, cfg.t_lang, false);
                 let refused_keys = parsed.refused_keys;
                 for rk in &refused_keys {
                     if let Ok(pos) = rk.parse::<usize>() {
@@ -2792,8 +2968,7 @@ impl RustTranslator {
         if chunk_orig_indices.is_empty() {
             return;
         }
-        let rolling_ctx =
-            build_context_window(cfg, try_cloud, unique_items, chunk_orig_indices[0]);
+        let rolling_ctx = build_context_window(cfg, try_cloud, unique_items, chunk_orig_indices[0]);
 
         let mut items = Vec::with_capacity(chunk_orig_indices.len());
         let mut expected_keys = Vec::with_capacity(chunk_orig_indices.len());
@@ -2870,12 +3045,7 @@ impl RustTranslator {
         };
 
         if !parsed_map.is_empty() {
-            commit_parsed_items_and_cache(
-                cfg,
-                unique_items,
-                chunk_orig_indices,
-                &parsed_map,
-            );
+            commit_parsed_items_and_cache(cfg, unique_items, chunk_orig_indices, &parsed_map);
         }
         if cfg.ctrl.is_cancelled() {
             return;
@@ -2979,15 +3149,18 @@ impl RustTranslator {
                         }
                         let t_label = target.active_label();
                         let short_t = strip_model_prefix(&t_label).1;
-                        let loc_icon = if try_cloud { "🔥 Локально 18+" } else { "🏠 Локально" };
+                        let loc_icon = if try_cloud {
+                            "🔥 Локально 18+"
+                        } else {
+                            "🏠 Локально"
+                        };
                         let planned_subs =
                             plan_local_item_subchunks(&fb_items, &t_label, cfg.eff_ctx_u32);
                         let mut fb_total = planned_subs.len().max(1);
-                        let mut work_queue: VecDeque<_> =
-                            planned_subs
-                                .into_iter()
-                                .map(|s| (s.to_vec(), 0u8))
-                                .collect();
+                        let mut work_queue: VecDeque<_> = planned_subs
+                            .into_iter()
+                            .map(|s| (s.to_vec(), 0u8))
+                            .collect();
                         let mut fb_done_idx = 0usize;
 
                         while let Some((fb_sub, split_depth)) = work_queue.pop_front() {
@@ -3064,10 +3237,7 @@ impl RustTranslator {
                                 }
                                 Ok(raw) => {
                                     let m = parse_flat_json_translations_for_lang(
-                                        &raw,
-                                        &fb_keys,
-                                        cfg.t_lang,
-                                        false,
+                                        &raw, &fb_keys, cfg.t_lang, false,
                                     );
                                     if !m.is_empty() {
                                         self.record_local_target_result(&target, true);
@@ -3268,10 +3438,7 @@ impl RustTranslator {
                     match cloud_res {
                         Ok(raw) => {
                             let parsed = parse_flat_json_translations_detailed(
-                                &raw,
-                                &sub_keys,
-                                cfg.t_lang,
-                                false,
+                                &raw, &sub_keys, cfg.t_lang, false,
                             );
                             for rk in &parsed.refused_keys {
                                 if let Ok(pos) = rk.parse::<usize>() {
@@ -3373,7 +3540,10 @@ impl RustTranslator {
                                 chunk_orig_indices,
                                 &parsed_map,
                                 "micro_retry",
-                                format!("🔄 Доперевод пропусков · {short_t} ({} фраз)", still_missing.len()),
+                                format!(
+                                    "🔄 Доперевод пропусков · {short_t} ({} фраз)",
+                                    still_missing.len()
+                                ),
                                 t_label.clone(),
                                 *st.censored_fallback || !cfg.is_explicit_local,
                                 true,
@@ -3776,10 +3946,7 @@ impl RustTranslator {
                                 }
                                 if let Ok(raw2) = loc_res2 {
                                     let m2 = parse_flat_json_translations_for_lang(
-                                        &raw2,
-                                        &r2_keys,
-                                        cfg.t_lang,
-                                        false,
+                                        &raw2, &r2_keys, cfg.t_lang, false,
                                     );
                                     for (k, v) in m2 {
                                         retry2_resolved.insert(k, (v, target.model_id()));
@@ -3962,6 +4129,51 @@ fn auto_translation_candidate(model: &str) -> bool {
         .any(|marker| name.contains(marker))
 }
 
+fn parse_vision_probe_verdict(raw: &str) -> bool {
+    let mut cleaned = raw.to_string();
+    while let Some(start) = cleaned.find("<think>") {
+        let after = &cleaned[start + "<think>".len()..];
+        if let Some(end) = after.find("</think>") {
+            cleaned = format!("{}{}", &cleaned[..start], &after[end + "</think>".len()..]);
+        } else {
+            cleaned.truncate(start);
+            break;
+        }
+    }
+    let trimmed = cleaned
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```JSON")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    let val: Value = serde_json::from_str(trimmed)
+        .ok()
+        .or_else(|| {
+            let s = trimmed.find('{')?;
+            let e = trimmed.rfind('}')?;
+            (e >= s)
+                .then(|| serde_json::from_str(&trimmed[s..=e]).ok())
+                .flatten()
+        })
+        .unwrap_or(Value::Null);
+    let first = val
+        .get("first")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let second = val
+        .get("second")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let is_red = |s: &str| s.contains("red") || s.contains("красн");
+    let is_blue = |s: &str| s.contains("blue") || s.contains("син") || s.contains("голуб");
+    is_red(&first) && is_blue(&second) && first != second
+}
+
 #[cfg(test)]
 mod tests {
     use super::{detect_cloud_json_refusal, is_safety_http_error};
@@ -3969,7 +4181,13 @@ mod tests {
 
     #[test]
     fn retired_qwen_tags_are_not_auto_translation_candidates() {
-        for old in ["Qwen3.6-Heretic.gguf", "hf.co/test/Huihui-Qwen3.5:9b", "qwen3:14b", "qwen3-vl:8b", "qwen-3.8-27b"] {
+        for old in [
+            "Qwen3.6-Heretic.gguf",
+            "hf.co/test/Huihui-Qwen3.5:9b",
+            "qwen3:14b",
+            "qwen3-vl:8b",
+            "qwen-3.8-27b",
+        ] {
             assert!(!super::auto_translation_candidate(old));
         }
         assert!(super::auto_translation_candidate("qwen4:35b-a3b"));
@@ -3991,6 +4209,7 @@ mod tests {
             result = listener.accept() => {
                 let (socket, _) = result.unwrap();
                 socket.readable().await.unwrap();
+                assert_eq!(rx.try_recv().unwrap(), "queued");
                 assert_eq!(rx.try_recv().unwrap(), "awaiting_response");
             }
             _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("local request timeout")

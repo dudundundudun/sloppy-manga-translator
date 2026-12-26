@@ -1,7 +1,7 @@
 pub mod detectors;
 pub mod filter;
 mod languages;
-mod strips;
+pub mod strips;
 pub use languages::{OcrCapabilities, OcrPlan, SourceOptions};
 pub mod nar;
 pub mod pipeline;
@@ -14,15 +14,16 @@ pub use detectors::{
     trace_concave_scanline_polygon, BalloonPolygon, BubbleDetection,
 };
 pub use filter::{
-    classify_filter_reason, is_dialogue_whitelist, is_drawn_sfx_text, is_drawn_sfx_with_shape,
-    is_hallucinated_ocr_text, is_likely_sfx_text, is_punct_only, is_pure_sigh_text,
-    is_screentone_dialogue_text, normalize_school_roman_numerals, sanitize_nar_stutter,
-    should_skip_sfx_block, FilterReason, OcrBackendInfo,
+    classify_filter_reason, classify_pre_filter_candidate, is_dialogue_whitelist,
+    is_drawn_sfx_text, is_drawn_sfx_with_shape, is_hallucinated_ocr_text, is_likely_sfx_text,
+    is_punct_only, is_pure_sigh_text, is_screentone_dialogue_text, normalize_school_roman_numerals,
+    sanitize_nar_stutter, should_skip_sfx_block, FilterReason, OcrBackendInfo, OcrCandidateKind,
+    OcrPreFilterCandidate,
 };
 pub use nar::{NarError, NarRecognizer, NarVocabulary};
 pub use pipeline::{
-    dedup_adjacent_text_overlaps, OcrOptions, OcrPageResult, OcrTimings, PipelineError,
-    RustOcrEngine,
+    dedup_adjacent_text_overlaps, ocr_candidates_to_redraw, separate_candidates_before_filter,
+    OcrOptions, OcrPageResult, OcrTimings, PipelineError, RustOcrEngine,
 };
 pub use preprocess::{
     crop_with_padding, letterbox_yolo_chw, pad_grid, preprocess_nar_crop, resize_rtdetr_chw,
@@ -697,5 +698,67 @@ mod tests {
             "dark inverted bubble must mask outside polygon with dark background, got {:?}",
             px_out
         );
+    }
+
+    #[test]
+    fn ma12_1_pre_filter_candidates_separated_without_altering_dialogue_blocks() {
+        let dialogue = BubbleDetection {
+            bbox: [40, 40, 180, 180],
+            text_bbox: Some([55, 55, 165, 165]),
+            bubble_polygon: Some(vec![[40, 40], [180, 40], [180, 180], [40, 180]]),
+            confidence: 0.92,
+            is_free_text: false,
+            has_enclosing_frame: true,
+            confirmed_by_two_detectors: true,
+        };
+        let large_sfx = BubbleDetection {
+            bbox: [220, 120, 380, 340],
+            text_bbox: None,
+            bubble_polygon: None,
+            confidence: 0.85,
+            is_free_text: true,
+            has_enclosing_frame: false,
+            confirmed_by_two_detectors: false,
+        };
+        let free_note = BubbleDetection {
+            bbox: [60, 260, 150, 310],
+            text_bbox: None,
+            bubble_polygon: None,
+            confidence: 0.72,
+            is_free_text: true,
+            has_enclosing_frame: false,
+            confirmed_by_two_detectors: false,
+        };
+        let opts = OcrOptions {
+            detect_free_text: false,
+            text_filter_mode: "dialogue_only".to_string(),
+            min_text_length: 1,
+            conf_threshold: 0.35,
+            rtl: true,
+            skip_sfx: true,
+            skip_sighs: true,
+        };
+        let (blocks, cands) = separate_candidates_before_filter(
+            &[
+                (dialogue, "おはようございます".to_string()),
+                (large_sfx, "ドクンッ".to_string()),
+                (free_note, "看板".to_string()),
+            ],
+            500,
+            600,
+            &opts,
+        );
+        assert_eq!(blocks.len(), 1, "only confirmed dialogue stays in blocks");
+        assert_eq!(blocks[0].original_text, "おはようございます");
+        assert!(
+            cands.iter().any(|c| c.kind == OcrCandidateKind::LargeSfx
+                && c.ocr_text == "ドクンッ"
+                && c.sfx_protect_suggested),
+            "large SFX must be captured before skip_sfx removes it: {cands:?}"
+        );
+        let redraw_cands = ocr_candidates_to_redraw(&cands, 500, 600);
+        let excls = miko_core::suggested_sfx_exclusions(&redraw_cands, true);
+        assert_eq!(excls.len(), 1);
+        assert_eq!(excls[0].rect, [220, 120, 380, 340]);
     }
 }

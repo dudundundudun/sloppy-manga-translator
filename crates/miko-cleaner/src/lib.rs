@@ -4,20 +4,39 @@ pub mod disk_cache;
 pub mod engine;
 pub mod lama;
 pub mod segmenter;
+pub mod smart;
+pub mod upscale;
 
-pub use cache::{compute_clean_state_hash, compute_clean_state_hash_opts};
+pub use cache::{
+    compute_clean_state_hash, compute_clean_state_hash_opts, compute_clean_state_hash_v2,
+};
 pub use cv::{
-    compute_rgb_median_and_std, connected_components, dilate_ellipse, distance_transform_l2,
-    draw_circle, draw_polyline, erode_ellipse, fill_polygon, hermite_wall_bridge,
-    inpaint_laplace_sor, otsu_threshold, CcComponent, CcResult,
+    blend_candidate_strict_a, compute_rgb_median_and_std, connected_components,
+    detect_interior_holes, detect_visual_candidates, dilate_ellipse, distance_transform_l2,
+    draw_circle, draw_polyline, erode_ellipse, estimate_rect_art_class_hint, fill_polygon,
+    hermite_wall_bridge, inpaint_laplace_sor, otsu_threshold, rasterize_explicit_mask_a,
+    rasterize_redraw_mask_a, CcComponent, CcResult, RedrawMaskRaster,
 };
 pub use disk_cache::CleanDiskCache;
 pub use engine::{
-    CleanOptions, CleanPageResult, CleanTimings, CleanerError, RustCleanerEngine,
+    preview_redraw_mask_a, CleanOptions, CleanPageResult, CleanTimings, CleanerError,
+    RedrawCandidateRequest, RedrawCandidateResult, RedrawExecutor, RedrawMaskInput,
+    RedrawMaskPreview, RedrawMethod, RedrawStrokeInput, RedrawTransform, RustCleanerEngine,
     CLEAN_ALGO_VERSION,
 };
 pub use lama::AnimeLamaInpainter;
 pub use segmenter::NeuralStrokeSegmenter;
+pub use smart::{
+    analyze_art_ring, choose_smart_auto_profile, compute_r035_metrics, method_label_ru,
+    run_smart_inpaint, ArtClass, ArtRingAnalysis, LocalMethodProfile, R035Metrics,
+    SmartAutoDecision, SmartMode,
+};
+pub use upscale::{
+    measure_edge_sharpness, resolve_and_validate_upscale_dims, upscale_image_tiled, UpscaleConfig,
+    UpscaleError, UpscaleMetrics, UpscaleMode, UpscaleResult, DEFAULT_TILE_OVERLAP,
+    DEFAULT_TILE_SIZE, MAX_UPSCALE_OUTPUT_DIM, MAX_UPSCALE_OUTPUT_PIXELS,
+    MAX_UPSCALE_SOURCE_PIXELS,
+};
 
 #[cfg(test)]
 mod tests {
@@ -45,10 +64,7 @@ mod tests {
 
         let dt = distance_transform_l2(&bin, 8, 8);
         let center_dt = dt[4 * 8 + 4];
-        assert!(
-            (1.9..=2.5).contains(&center_dt),
-            "center_dt={center_dt}"
-        );
+        assert!((1.9..=2.5).contains(&center_dt), "center_dt={center_dt}");
 
         let pts = hermite_wall_bridge([0.0, 0.0], [1.0, 0.0], [10.0, 0.0], [1.0, 0.0], 11);
         assert_eq!(pts.len(), 11);
@@ -585,7 +601,8 @@ mod tests {
             use_cache: false,
             ..Default::default()
         };
-        let res_cv = engine.clean_image_with_neural_mask(&img, std::slice::from_ref(&blk), None, &opts);
+        let res_cv =
+            engine.clean_image_with_neural_mask(&img, std::slice::from_ref(&blk), None, &opts);
         assert!(
             res_cv.cleaned.get_pixel(75, 80)[0] >= 245,
             "CV path must clean solid stroke"
@@ -820,8 +837,15 @@ mod tests {
             "balanced",
             true,
         );
-        let h_empty =
-            compute_clean_state_hash_opts(&[], "sign.png", 100, 9, CLEAN_ALGO_VERSION, "balanced", true);
+        let h_empty = compute_clean_state_hash_opts(
+            &[],
+            "sign.png",
+            100,
+            9,
+            CLEAN_ALGO_VERSION,
+            "balanced",
+            true,
+        );
         assert_eq!(
             h_unchanged, h_empty,
             "unchanged block must be excluded from clean hash"
@@ -840,5 +864,677 @@ mod tests {
             h_unchanged, h_translated,
             "editing an unchanged block must invalidate clean cache hash"
         );
+    }
+
+    #[test]
+    fn ma11_2_rejects_empty_and_fully_erased_mask_a() {
+        let img = image::RgbImage::from_pixel(96, 64, image::Rgb([240, 240, 240]));
+        let sha = miko_core::compute_rgb_pixels_sha256(img.as_raw(), 96, 64);
+        let dir = std::env::temp_dir().join(format!("miko_ma11_empty_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut engine = RustCleanerEngine::new_cv_only(dir.clone());
+
+        // 1. Нет мазков
+        let err = engine
+            .compute_redraw_candidate(
+                &img,
+                &RedrawCandidateRequest {
+                    page: "01.png".into(),
+                    page_revision: 1,
+                    base_pixels_sha256: sha.clone(),
+                    requested_rect: None,
+                    mask_version: 1,
+                    mask: RedrawMaskInput::Strokes(vec![]),
+                    expand_px: 0,
+                    context_pad_px: 32,
+                    generator_dilate_px: 2,
+                    feather_px: 2,
+                    method: RedrawMethod::FastAuto,
+                    variant_index: 0,
+                    shrink_cuda_arena: false,
+                    verified_profiles: vec![],
+                    speculative_confirmed: false,
+                },
+            )
+            .expect_err("empty strokes must be rejected");
+        assert!(matches!(err, CleanerError::EmptyMask));
+
+        // 2. Кисть полностью стёрта ластиком — даже с expand_px > 0 маска A должна быть пустой
+        let erased_all = vec![
+            RedrawStrokeInput {
+                tool: "brush".into(),
+                radius: 8,
+                points: vec![[40, 32], [50, 32]],
+            },
+            RedrawStrokeInput {
+                tool: "erase".into(),
+                radius: 20,
+                points: vec![[40, 32], [50, 32]],
+            },
+        ];
+        let err2 = preview_redraw_mask_a(96, 64, &RedrawMaskInput::Strokes(erased_all), 6, None)
+            .expect_err("fully erased mask must be rejected even with expand_px");
+        assert!(matches!(err2, CleanerError::EmptyMask));
+
+        // 3. Несовпадение base_pixels_sha256 отклоняется
+        let err3 = engine
+            .compute_redraw_candidate(
+                &img,
+                &RedrawCandidateRequest {
+                    page: "01.png".into(),
+                    page_revision: 1,
+                    base_pixels_sha256: "0".repeat(64),
+                    requested_rect: None,
+                    mask_version: 2,
+                    mask: RedrawMaskInput::Strokes(vec![RedrawStrokeInput {
+                        tool: "brush".into(),
+                        radius: 6,
+                        points: vec![[30, 30]],
+                    }]),
+                    expand_px: 0,
+                    context_pad_px: 32,
+                    generator_dilate_px: 2,
+                    feather_px: 2,
+                    method: RedrawMethod::FastAuto,
+                    variant_index: 0,
+                    shrink_cuda_arena: false,
+                    verified_profiles: vec![],
+                    speculative_confirmed: false,
+                },
+            )
+            .expect_err("base hash mismatch must fail");
+        assert!(matches!(err3, CleanerError::InvalidInput(_)));
+        assert!(
+            !dir.exists(),
+            "compute_redraw_candidate must not touch disk cache"
+        );
+    }
+
+    #[test]
+    fn ma11_2_grid_hole_and_thin_line_zero_changes_outside_a() {
+        // Эталонная геометрия MA-00 grid/: 96×64, область [22,74)×[14,50), отверстие [46,50)×[18,26)
+        let (w, h) = (96u32, 64u32);
+        let mut base = image::RgbImage::from_pixel(w, h, image::Rgb([245, 245, 245]));
+        // Тонкая горизонтальная линия y=37 (как в grid/)
+        for x in 0..w {
+            base.put_pixel(x, 37, image::Rgb([48, 48, 48]));
+        }
+        // Тёмный мусор/надпись внутри разрешённой области
+        for y in 26..36 {
+            for x in 26..42 {
+                base.put_pixel(x, y, image::Rgb([15, 20, 25]));
+            }
+        }
+        // Уникальный эталонный цвет в отверстии [46,50)×[18,26)
+        for y in 18..26 {
+            for x in 46..50 {
+                base.put_pixel(x, y, image::Rgb([250, 120, 42]));
+            }
+        }
+        let orig_bytes = base.as_raw().clone();
+        let sha = miko_core::compute_rgb_pixels_sha256(base.as_raw(), w, h);
+
+        let rw = 52usize;
+        let rh = 36usize;
+        let mut mask_a = vec![255u8; rw * rh];
+        for y in 18..26 {
+            for x in 46..50 {
+                mask_a[(y - 14) * rw + (x - 22)] = 0;
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("miko_ma11_grid_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut engine = RustCleanerEngine::new_cv_only(dir.clone());
+
+        // FastLama без ONNX обязан честно вернуть ошибку, а FastAuto — откат на CvLaplace
+        assert!(engine
+            .compute_redraw_candidate(
+                &base,
+                &RedrawCandidateRequest {
+                    page: "grid.png".into(),
+                    page_revision: 3,
+                    base_pixels_sha256: sha.clone(),
+                    requested_rect: Some([22, 14, 74, 50]),
+                    mask_version: 1,
+                    mask: RedrawMaskInput::ExplicitMask {
+                        rect: [22, 14, 74, 50],
+                        mask_a: mask_a.clone(),
+                    },
+                    expand_px: 4,
+                    context_pad_px: 24,
+                    generator_dilate_px: 2,
+                    feather_px: 2,
+                    method: RedrawMethod::FastLama,
+                    variant_index: 0,
+                    shrink_cuda_arena: false,
+                    verified_profiles: vec![],
+                    speculative_confirmed: false,
+                },
+            )
+            .is_err());
+
+        for vi in 0..4u8 {
+            let res = engine
+                .compute_redraw_candidate(
+                    &base,
+                    &RedrawCandidateRequest {
+                        page: "grid.png".into(),
+                        page_revision: 3,
+                        base_pixels_sha256: sha.clone(),
+                        requested_rect: None,
+                        mask_version: 1,
+                        mask: RedrawMaskInput::ExplicitMask {
+                            rect: [22, 14, 74, 50],
+                            mask_a: mask_a.clone(),
+                        },
+                        expand_px: 4,
+                        context_pad_px: 24,
+                        generator_dilate_px: 2,
+                        feather_px: 2,
+                        method: RedrawMethod::FastAuto,
+                        variant_index: vi,
+                        shrink_cuda_arena: false,
+                        verified_profiles: vec![],
+                        speculative_confirmed: false,
+                    },
+                )
+                .expect("candidate must succeed");
+            assert_eq!(res.executor, RedrawExecutor::CvLaplace);
+            assert!(res.fallback_reason.is_some());
+            assert_eq!(res.changed_outside_a, 0);
+            assert_eq!(res.transform.page_width, w);
+            assert_eq!(res.transform.page_height, h);
+            assert_eq!(res.transform.visible_rect, res.rect);
+            assert_eq!(
+                res.transform.padding,
+                [
+                    res.rect[0] - res.transform.context_rect[0],
+                    res.rect[1] - res.transform.context_rect[1],
+                    res.transform.context_rect[2] - res.rect[2],
+                    res.transform.context_rect[3] - res.rect[3],
+                ]
+            );
+
+            // Проверяем, что отверстие [46,50)×[18,26) защищено даже при expand_px=4!
+            let vw = (res.rect[2] - res.rect[0]) as usize;
+            for py in 18..26i32 {
+                for px in 46..50i32 {
+                    let lx = (px - res.rect[0]) as usize;
+                    let ly = (py - res.rect[1]) as usize;
+                    let idx = ly * vw + lx;
+                    assert_eq!(
+                        res.mask_a[idx], 0,
+                        "hole pixel ({px},{py}) leaked into mask A"
+                    );
+                    assert_eq!(
+                        &res.patch_rgb[idx * 3..idx * 3 + 3],
+                        &[250, 120, 42],
+                        "hole pixel ({px},{py}) modified!"
+                    );
+                }
+            }
+            // Внутри A тёмное пятно (32, 30) реально очистилось к светлому фону
+            let tx = (32 - res.rect[0]) as usize;
+            let ty = (30 - res.rect[1]) as usize;
+            let ti = (ty * vw + tx) * 3;
+            assert!(
+                res.patch_rgb[ti] > 170,
+                "variant {vi} did not clean dark patch: {:?}",
+                &res.patch_rgb[ti..ti + 3]
+            );
+        }
+
+        // Основа не мутировала, дисковый кэш не создавался
+        assert_eq!(base.as_raw(), &orig_bytes);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn ma11_2_four_corners_and_erased_hole_under_expand() {
+        let (w, h) = (120u32, 90u32);
+        let mut base = image::RgbImage::from_pixel(w, h, image::Rgb([230, 230, 230]));
+        // Ставим тёмные метки в 4 углах страницы
+        for &(cx, cy) in &[(0u32, 0u32), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+            for dy in 0..8u32 {
+                for dx in 0..8u32 {
+                    let px = if cx == 0 { dx } else { cx - dx };
+                    let py = if cy == 0 { dy } else { cy - dy };
+                    base.put_pixel(px, py, image::Rgb([15, 15, 15]));
+                }
+            }
+        }
+        let sha = miko_core::compute_rgb_pixels_sha256(base.as_raw(), w, h);
+        let mut engine =
+            RustCleanerEngine::new_cv_only(std::env::temp_dir().join("miko_ma11_corners"));
+
+        for &(cx, cy) in &[(2i32, 2i32), (117, 2), (2, 87), (117, 87)] {
+            let res = engine
+                .compute_redraw_candidate(
+                    &base,
+                    &RedrawCandidateRequest {
+                        page: "corners.png".into(),
+                        page_revision: 1,
+                        base_pixels_sha256: sha.clone(),
+                        requested_rect: None,
+                        mask_version: 1,
+                        mask: RedrawMaskInput::Strokes(vec![RedrawStrokeInput {
+                            tool: "brush".into(),
+                            radius: 9,
+                            points: vec![[cx, cy]],
+                        }]),
+                        expand_px: 2,
+                        context_pad_px: 32,
+                        generator_dilate_px: 2,
+                        feather_px: 3,
+                        method: RedrawMethod::FastCv,
+                        variant_index: 0,
+                        shrink_cuda_arena: false,
+                        verified_profiles: vec![],
+                        speculative_confirmed: false,
+                    },
+                )
+                .expect("corner redraw must succeed");
+            assert_eq!(res.changed_outside_a, 0);
+            // Пиксель самого угла страницы (на краю изображения) должен быть очищен, а не заглушён feathering'ом!
+            let corner_x = if cx < 10 { 0i32 } else { w as i32 - 1 };
+            let corner_y = if cy < 10 { 0i32 } else { h as i32 - 1 };
+            let vw = (res.rect[2] - res.rect[0]) as usize;
+            let lx = (corner_x - res.rect[0]) as usize;
+            let ly = (corner_y - res.rect[1]) as usize;
+            let idx = (ly * vw + lx) * 3;
+            assert!(
+                res.patch_rgb[idx] > 180,
+                "corner ({corner_x},{corner_y}) was not cleaned cleanly: {:?}",
+                &res.patch_rgb[idx..idx + 3]
+            );
+        }
+
+        // Проверка защиты стёртого ластиком отверстия при expand_px > 0
+        let preview = preview_redraw_mask_a(
+            w,
+            h,
+            &RedrawMaskInput::Strokes(vec![
+                RedrawStrokeInput {
+                    tool: "brush".into(),
+                    radius: 18,
+                    points: vec![[60, 45]],
+                },
+                RedrawStrokeInput {
+                    tool: "erase".into(),
+                    radius: 6,
+                    points: vec![[60, 45]],
+                },
+            ]),
+            8,
+            None,
+        )
+        .expect("donut preview");
+        assert!(preview.has_holes);
+        let vw = (preview.visible_rect[2] - preview.visible_rect[0]) as usize;
+        let cx = (60 - preview.visible_rect[0]) as usize;
+        let cy = (45 - preview.visible_rect[1]) as usize;
+        assert_eq!(
+            preview.mask_a[cy * vw + cx],
+            0,
+            "erased center must stay 0 even with expand_px=8"
+        );
+    }
+
+    #[test]
+    fn ma12_1_visual_candidates_true_positives_and_negative_controls() {
+        // 1. Negative controls: panel frames (рамки), grid/plaid (клетка), hatching (штриховка), screentone (растр)
+        // Panel frame
+        let mut frame_img = image::RgbImage::from_pixel(320, 320, image::Rgb([252, 252, 252]));
+        for x in 20..300 {
+            for dy in 0..8 {
+                frame_img.put_pixel(x, 20 + dy, image::Rgb([10, 10, 10]));
+                frame_img.put_pixel(x, 292 + dy, image::Rgb([10, 10, 10]));
+            }
+        }
+        for y in 20..300 {
+            for dx in 0..8 {
+                frame_img.put_pixel(20 + dx, y, image::Rgb([10, 10, 10]));
+                frame_img.put_pixel(292 + dx, y, image::Rgb([10, 10, 10]));
+            }
+        }
+        let c_frame = detect_visual_candidates(&frame_img, &[], &[]);
+        assert!(
+            c_frame.is_empty(),
+            "panel frame must yield 0 false candidates, got: {c_frame:?}"
+        );
+
+        // Grid / plaid (клетка)
+        let mut grid_img = image::RgbImage::from_pixel(240, 240, image::Rgb([246, 246, 246]));
+        for y in 0..240u32 {
+            for x in 0..240u32 {
+                if x % 12 < 2 || y % 12 < 2 {
+                    grid_img.put_pixel(x, y, image::Rgb([25, 25, 25]));
+                }
+            }
+        }
+        let c_grid = detect_visual_candidates(&grid_img, &[], &[]);
+        assert!(
+            c_grid.is_empty(),
+            "grid/plaid must yield 0 false candidates, got: {c_grid:?}"
+        );
+
+        // Diagonal hatching (штриховка)
+        let mut hatch_img = image::RgbImage::from_pixel(240, 240, image::Rgb([244, 244, 244]));
+        for y in 0..240u32 {
+            for x in 0..240u32 {
+                if (x + y) % 6 < 2 {
+                    hatch_img.put_pixel(x, y, image::Rgb([30, 30, 30]));
+                }
+            }
+        }
+        let c_hatch = detect_visual_candidates(&hatch_img, &[], &[]);
+        assert!(
+            c_hatch.is_empty(),
+            "hatching must yield 0 false candidates, got: {c_hatch:?}"
+        );
+
+        // Halftone screentone (растр)
+        let mut tone_img = image::RgbImage::from_pixel(240, 240, image::Rgb([242, 242, 242]));
+        for y in 0..240u32 {
+            for x in 0..240u32 {
+                if x % 4 < 2 && y % 4 < 2 {
+                    tone_img.put_pixel(x, y, image::Rgb([40, 40, 40]));
+                }
+            }
+        }
+        let c_tone = detect_visual_candidates(&tone_img, &[], &[]);
+        assert!(
+            c_tone.is_empty(),
+            "screentone must yield 0 false candidates, got: {c_tone:?}"
+        );
+
+        // 2. True positives: black censor bar on shaded artwork, multi-tone 8x8 mosaic, and vertical scan scratch
+        let mut pos_img = image::RgbImage::from_pixel(360, 360, image::Rgb([195, 185, 178]));
+        // Add subtle shading gradient so artwork is clearly non-blank
+        for y in 0..360u32 {
+            for x in 0..360u32 {
+                let v = (170 + ((x + y) % 40)) as u8;
+                pos_img.put_pixel(
+                    x,
+                    y,
+                    image::Rgb([v, v.saturating_sub(8), v.saturating_sub(14)]),
+                );
+            }
+        }
+        // Black censor bar [60..140, 50..66] (80×16)
+        for y in 50..66u32 {
+            for x in 60..140u32 {
+                pos_img.put_pixel(x, y, image::Rgb([6, 6, 6]));
+            }
+        }
+        // Multi-tone 8x8 mosaic patch at [160..240, 120..200] (10x10 cells, 8+ distinct tones)
+        for by in 0..10u32 {
+            for bx in 0..10u32 {
+                let tone = (45 + ((bx * 37 + by * 59) % 180)) as u8;
+                for dy in 0..8u32 {
+                    for dx in 0..8u32 {
+                        pos_img.put_pixel(
+                            160 + bx * 8 + dx,
+                            120 + by * 8 + dy,
+                            image::Rgb([tone, tone, tone]),
+                        );
+                    }
+                }
+            }
+        }
+        // Smooth margin band on left + vertical scan scratch at x=24, y=120..230
+        for y in 100..260u32 {
+            for x in 10..42u32 {
+                pos_img.put_pixel(x, y, image::Rgb([238, 238, 238]));
+            }
+        }
+        for y in 120..230u32 {
+            pos_img.put_pixel(24, y, image::Rgb([30, 30, 30]));
+        }
+
+        let found = detect_visual_candidates(&pos_img, &[], &[]);
+        assert!(
+            found
+                .iter()
+                .any(|c| c.kind == miko_core::RedrawCandidateKind::CensorBar
+                    && c.requires_adult_manual_confirm
+                    && c.speculative_reconstruction),
+            "censor bar must be detected with adult confirm & speculative flags, found: {found:?}"
+        );
+        assert!(
+            found
+                .iter()
+                .any(|c| c.kind == miko_core::RedrawCandidateKind::Mosaic
+                    && c.requires_adult_manual_confirm
+                    && c.speculative_reconstruction),
+            "mosaic must be detected with adult confirm & speculative flags, found: {found:?}"
+        );
+        assert!(
+            found
+                .iter()
+                .any(|c| c.kind == miko_core::RedrawCandidateKind::ScanDefect),
+            "scan defect scratch must be detected, found: {found:?}"
+        );
+    }
+
+    #[test]
+    fn ma12_2_smart_continue_lines_screentone_and_speculative_guard() {
+        // Test 1: Horizontal dark contour cut by white text inside mask A -> SmartContinueLines reconnects it!
+        let (w, h) = (128u32, 96u32);
+        let mut img = image::RgbImage::from_pixel(w, h, image::Rgb([244, 244, 244]));
+        for x in 0..w {
+            for y in 46..=49u32 {
+                img.put_pixel(x, y, image::Rgb([20, 20, 20]));
+            }
+        }
+        // Occlude center [48..80, 34..62] with white smudge
+        for y in 34..62u32 {
+            for x in 48..80u32 {
+                img.put_pixel(x, y, image::Rgb([244, 244, 244]));
+            }
+        }
+        let mask = vec![255u8; 32 * 28];
+        let sha = miko_core::compute_rgb_pixels_sha256(img.as_raw(), w, h);
+        let mut engine =
+            RustCleanerEngine::new_cv_only(std::env::temp_dir().join("miko_ma12_smart"));
+
+        let res = engine
+            .compute_redraw_candidate(
+                &img,
+                &RedrawCandidateRequest {
+                    page: "line.png".into(),
+                    page_revision: 1,
+                    base_pixels_sha256: sha.clone(),
+                    requested_rect: None,
+                    mask_version: 1,
+                    mask: RedrawMaskInput::ExplicitMask {
+                        rect: [48, 34, 80, 62],
+                        mask_a: mask.clone(),
+                    },
+                    expand_px: 0,
+                    context_pad_px: 24,
+                    generator_dilate_px: 0,
+                    feather_px: 1,
+                    method: RedrawMethod::SmartContinueLines,
+                    variant_index: 0,
+                    shrink_cuda_arena: false,
+                    verified_profiles: vec![],
+                    speculative_confirmed: false,
+                },
+            )
+            .expect("SmartContinueLines must succeed");
+        assert_eq!(res.changed_outside_a, 0);
+        assert_eq!(res.metrics.changed_outside_a, 0);
+        // Center of the bridged line (x=64, y=47 -> local 16, 13) must be dark ink again!
+        let mid_idx = (13 * 32 + 16) * 3;
+        assert!(
+            res.patch_rgb[mid_idx] < 90,
+            "SmartContinueLines must reconnect dark contour across mask, got {:?}",
+            &res.patch_rgb[mid_idx..mid_idx + 3]
+        );
+
+        // Test 2: SmartReconstructOccluded without speculative_confirmed MUST fail!
+        let err = engine
+            .compute_redraw_candidate(
+                &img,
+                &RedrawCandidateRequest {
+                    page: "line.png".into(),
+                    page_revision: 1,
+                    base_pixels_sha256: sha.clone(),
+                    requested_rect: None,
+                    mask_version: 1,
+                    mask: RedrawMaskInput::ExplicitMask {
+                        rect: [48, 34, 80, 62],
+                        mask_a: mask.clone(),
+                    },
+                    expand_px: 0,
+                    context_pad_px: 24,
+                    generator_dilate_px: 0,
+                    feather_px: 1,
+                    method: RedrawMethod::SmartReconstructOccluded,
+                    variant_index: 0,
+                    shrink_cuda_arena: false,
+                    verified_profiles: vec![],
+                    speculative_confirmed: false,
+                },
+            )
+            .expect_err("unconfirmed occluded reconstruction must be rejected");
+        assert!(matches!(err, CleanerError::InvalidInput(_)));
+
+        // Confirmed occluded reconstruction succeeds with mandatory speculative marker
+        let ok_occ = engine
+            .compute_redraw_candidate(
+                &img,
+                &RedrawCandidateRequest {
+                    page: "line.png".into(),
+                    page_revision: 1,
+                    base_pixels_sha256: sha,
+                    requested_rect: None,
+                    mask_version: 1,
+                    mask: RedrawMaskInput::ExplicitMask {
+                        rect: [48, 34, 80, 62],
+                        mask_a: mask,
+                    },
+                    expand_px: 0,
+                    context_pad_px: 24,
+                    generator_dilate_px: 0,
+                    feather_px: 1,
+                    method: RedrawMethod::SmartReconstructOccluded,
+                    variant_index: 0,
+                    shrink_cuda_arena: false,
+                    verified_profiles: vec![],
+                    speculative_confirmed: true,
+                },
+            )
+            .expect("confirmed occluded reconstruction succeeds");
+        assert!(ok_occ.speculative_reconstruction);
+        assert_eq!(
+            ok_occ.speculative_label.as_deref(),
+            Some("Предположительная дорисовка")
+        );
+
+        // Test 3: Screentone preservation with SmartRestoreBg preserves periodic texture better than flat blur
+        let mut tone = image::RgbImage::from_pixel(128, 128, image::Rgb([240, 240, 240]));
+        for y in 0..128u32 {
+            for x in 0..128u32 {
+                if x % 4 < 2 && y % 4 < 2 {
+                    tone.put_pixel(x, y, image::Rgb([60, 60, 60]));
+                }
+            }
+        }
+        // Put solid black box inside [48..76, 48..76]
+        for y in 48..76u32 {
+            for x in 48..76u32 {
+                tone.put_pixel(x, y, image::Rgb([0, 0, 0]));
+            }
+        }
+        let tone_sha = miko_core::compute_rgb_pixels_sha256(tone.as_raw(), 128, 128);
+        let tone_mask = vec![255u8; 28 * 28];
+        let res_tone = engine
+            .compute_redraw_candidate(
+                &tone,
+                &RedrawCandidateRequest {
+                    page: "tone.png".into(),
+                    page_revision: 1,
+                    base_pixels_sha256: tone_sha,
+                    requested_rect: None,
+                    mask_version: 1,
+                    mask: RedrawMaskInput::ExplicitMask {
+                        rect: [48, 48, 76, 76],
+                        mask_a: tone_mask,
+                    },
+                    expand_px: 0,
+                    context_pad_px: 24,
+                    generator_dilate_px: 0,
+                    feather_px: 0,
+                    method: RedrawMethod::SmartAuto,
+                    variant_index: 0,
+                    shrink_cuda_arena: false,
+                    verified_profiles: vec![],
+                    speculative_confirmed: false,
+                },
+            )
+            .expect("SmartAuto on screentone");
+        assert_eq!(res_tone.art_analysis.art_class, ArtClass::Screentone);
+        assert!(res_tone.auto_decision.is_some());
+        assert_eq!(res_tone.changed_outside_a, 0);
+        assert!(
+            res_tone.metrics.texture_phase_match.unwrap_or(0.0) >= 0.70,
+            "screentone phase match must stay high, got {:?}",
+            res_tone.metrics
+        );
+    }
+
+    #[test]
+    fn ma12_4_upscale_overlapping_tiles_lanczos_and_quota() {
+        // Diagonal lines + fine contrast pattern across a 2-tile tall strip (260x640 -> 520x1280)
+        let (w, h) = (260u32, 640u32);
+        let mut strip = image::RgbImage::from_pixel(w, h, image::Rgb([246, 246, 246]));
+        for y in 0..h {
+            let dx = (y / 2) % w;
+            for k in 0..3 {
+                strip.put_pixel((dx + k).min(w - 1), y, image::Rgb([18, 18, 18]));
+            }
+        }
+        let cfg_on = UpscaleConfig {
+            mode: UpscaleMode::DetailEnhance,
+            target_width: None,
+            target_height: None,
+            scale: 2.0,
+            local_correction: true,
+            correction_strength: 0.55,
+            tile_size: 256,
+            tile_overlap: 24,
+        };
+        let res_on = upscale_image_tiled(&strip, &cfg_on, true).expect("upscale on");
+        assert_eq!(res_on.output.dimensions(), (520, 1280));
+        assert!(res_on.metrics.tiles_processed >= 4);
+        assert!(res_on.metrics.local_correction_applied);
+        assert!(res_on.metrics.sharpness_output >= res_on.metrics.sharpness_lanczos);
+        assert!(res_on.metrics.mean_diff_vs_lanczos > 0.0);
+
+        // Local correction OFF must match pure Lanczos baseline byte-for-byte
+        let mut cfg_off = cfg_on.clone();
+        cfg_off.local_correction = false;
+        let res_off = upscale_image_tiled(&strip, &cfg_off, true).expect("upscale off");
+        assert!(!res_off.metrics.local_correction_applied);
+        assert_eq!(res_off.metrics.mean_diff_vs_lanczos, 0.0);
+        assert_eq!(
+            res_off.output.as_raw(),
+            res_off.lanczos_baseline.as_ref().unwrap().as_raw()
+        );
+
+        // Oversized decoded output quota MUST be rejected before allocation!
+        let err = resolve_and_validate_upscale_dims(
+            6000,
+            6000,
+            &UpscaleConfig {
+                scale: 3.0,
+                ..Default::default()
+            },
+        )
+        .expect_err("18000x18000 must violate decoded-size quota");
+        assert!(matches!(err, UpscaleError::QuotaExceeded(_)));
     }
 }

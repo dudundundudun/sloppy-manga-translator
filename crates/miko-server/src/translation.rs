@@ -56,14 +56,14 @@ impl Options {
     }
 }
 
-const FOLDER_GLOSSARY_FILES: &[&str] = &[
+pub(crate) const FOLDER_GLOSSARY_FILES: &[&str] = &[
     "glossary.json",
     "glossary.csv",
     "glossary.tsv",
     "glossary.txt",
     "miko_glossary.json",
 ];
-const MAX_GLOSSARY_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_GLOSSARY_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Автоматически подхватывает внешние файлы глоссария (`glossary.json`, `.csv`, `.tsv`, `.txt`)
 /// из родительской папки тайтла (если она в разрешённых корнях и не является корнем диска)
@@ -271,11 +271,14 @@ pub fn for_page(
                     .as_str()
                     .is_none_or(|l| l.eq_ignore_ascii_case(lang))
                 {
-                    names = serde_json::from_value(m["name_lock"].clone()).unwrap_or_default();
+                    if cfg.name_lock {
+                        names = serde_json::from_value(m["name_lock"].clone()).unwrap_or_default();
+                    }
                     if let Ok(analysis) =
                         serde_json::from_value::<ChapterAnalysis>(m["chapter_analysis"].clone())
                     {
-                        req.chapter_brief = analysis.chapter_brief(600);
+                        req.chapter_brief =
+                            analysis.chapter_brief_with_name_lock(600, cfg.name_lock);
                     }
                     if let Some(key) = src.and_then(|p| p.file_name()?.to_str()) {
                         set_history(&mut req, &previous(&m, dir, key));
@@ -293,6 +296,121 @@ pub fn details(req: &TranslateBatchRequest, cfg: &AppConfig, model: &str, image:
     json!({"active_model":model,"pipeline_mode":cfg.pipeline_mode,"glossary_count":req.glossary.len(),
         "chapter_brief_available":!req.chapter_brief.is_empty(),
         "image_requested":cfg.use_image_context || image,"image_used":image})
+}
+
+/// Детерминированный SHA-256 отпечаток эффективного глоссария (глобальный + файлы + папка + name_lock).
+/// Любое изменение словаря меняет дайджест и требует пересчёта редакторского предпросмотра (MA-06.2).
+pub(crate) fn glossary_digest(st: &AppState, cfg: &AppConfig, folder: Option<&Path>) -> String {
+    use sha2::{Digest, Sha256};
+    let dir = folder.map(unwrap_source_folder);
+    let mut entries = glossary(st, cfg, dir.as_deref(), &[]);
+    entries.sort_by(|a, b| {
+        a.src
+            .cmp(&b.src)
+            .then_with(|| a.dst.cmp(&b.dst))
+            .then_with(|| a.note.cmp(&b.note))
+    });
+    let mut hasher = Sha256::new();
+    let payload = serde_json::to_vec(&(cfg.name_lock, &entries)).unwrap_or_default();
+    hasher.update(payload);
+    hex::encode(hasher.finalize())
+}
+
+/// Собирает строго локальный запрос для редакторских черновиков (MA-06.1–06.2):
+/// без облака, без кэша переводов, с учётом `cfg.name_lock` и соседним контекстом
+/// исключительно в пределах разрешённых страниц (`allowed_pages`).
+pub(crate) fn local_editorial_request(
+    st: &AppState,
+    cfg: &AppConfig,
+    folder: &Path,
+    page: &str,
+    lang: &str,
+    pinned_local_model: &str,
+    allowed_pages: &[String],
+) -> TranslateBatchRequest {
+    let dir = unwrap_source_folder(folder);
+    let mut local_cfg = cfg.clone();
+    local_cfg.translation_profile = "local_only".to_string();
+    local_cfg.unsloth_api_key.clear();
+    local_cfg.cloud_only_no_local_fallback = false;
+    local_cfg.cloud_fallback_model = "none".to_string();
+    local_cfg.preflight_nsfw_split = false;
+    let model = if pinned_local_model.starts_with("llamacpp::") {
+        pinned_local_model.to_string()
+    } else {
+        format!("llamacpp::{pinned_local_model}")
+    };
+    let mut req = template(&local_cfg, Some(&dir), lang, model, true);
+    req.cloud_api_key.clear();
+    req.cloud_url.clear();
+    req.cloud_only_no_local_fallback = false;
+    req.split_nsfw_phrases_to_local = false;
+    req.use_cache = false;
+
+    let mut names = Vec::new();
+    let out = output_dir_for_folder(&dir, lang);
+    if st.allowed_roots.is_within_allowed_roots(&dir)
+        && st.allowed_roots.is_within_allowed_roots(&out)
+        && st
+            .allowed_roots
+            .is_within_allowed_roots(&out.join(".translation_state.json"))
+    {
+        if let Ok(m) = store::read(&out) {
+            if m["target_lang"]
+                .as_str()
+                .is_none_or(|l| l.eq_ignore_ascii_case(lang))
+            {
+                if local_cfg.name_lock {
+                    names = serde_json::from_value(m["name_lock"].clone()).unwrap_or_default();
+                }
+                if let Ok(analysis) =
+                    serde_json::from_value::<ChapterAnalysis>(m["chapter_analysis"].clone())
+                {
+                    req.chapter_brief =
+                        analysis.chapter_brief_with_name_lock(600, local_cfg.name_lock);
+                }
+                let allowed_set: std::collections::HashSet<&str> =
+                    allowed_pages.iter().map(String::as_str).collect();
+                let mut rows = Vec::new();
+                if let Some(pages_obj) = m["pages"].as_object() {
+                    let mut prev_names: Vec<&String> = pages_obj
+                        .keys()
+                        .filter(|k| {
+                            (allowed_set.is_empty() || allowed_set.contains(k.as_str()))
+                                && natural_cmp(k, page).is_le()
+                        })
+                        .collect();
+                    prev_names.sort_by(|a, b| natural_cmp(b, a));
+                    for name in prev_names {
+                        if let Some(blocks) = pages_obj[name]["blocks"].as_array() {
+                            for b in blocks.iter().rev() {
+                                let o = b["original_text"].as_str().unwrap_or("").trim();
+                                let t = b["translated_text"].as_str().unwrap_or("").trim();
+                                if b["is_deleted"] != true
+                                    && !o.is_empty()
+                                    && !t.is_empty()
+                                    && !miko_translator::is_refusal_response(t)
+                                {
+                                    rows.push((format!("{o} => {t}"), true));
+                                }
+                                if rows.len() == 10 {
+                                    break;
+                                }
+                            }
+                        }
+                        if rows.len() == 10 {
+                            break;
+                        }
+                    }
+                    rows.reverse();
+                }
+                set_history(&mut req, &rows);
+            }
+        }
+    }
+    req.glossary = glossary(st, &local_cfg, Some(&dir), &names);
+    req.canon_overrides = st.db.load_canon_overrides("en").unwrap_or_default();
+    req
 }
 
 pub async fn manual(
@@ -347,4 +465,116 @@ pub async fn read_region(
     };
     st.translator.read_local_region(local,&jpeg,cfg.local_num_ctx,cfg.llamacpp_n_cpu_moe).await
         .map_err(|_|"Для VLM OCR нужна локальная модель llama.cpp с поддержкой изображений и mmproj. Проверьте модель или отключите VLM OCR.".into())
+}
+
+#[cfg(test)]
+mod name_lock_tests {
+    use super::*;
+    use miko_translator::{
+        build_translation_prompts_with_config, builtin_canon_en, builtin_fandom_db,
+    };
+    use std::fs;
+
+    #[test]
+    fn for_page_agrees_with_name_lock_in_both_positions() {
+        let root = std::env::temp_dir().join(format!("miko-nl-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let book = root.join("book");
+        let out = root.join("book_RU");
+        fs::create_dir_all(&book).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        let p1 = book.join("1.png");
+        fs::write(&p1, b"png").unwrap();
+
+        let st = AppState::init_in_memory(root.clone()).unwrap();
+        st.allowed_roots.register_root(&book).unwrap();
+        st.allowed_roots.register_root(&out).unwrap();
+        st.db
+            .replace_glossary(
+                "global",
+                &[GlossaryEntry {
+                    src: "凛".into(),
+                    dst: "Рин".into(),
+                    note: String::new(),
+                }],
+            )
+            .unwrap();
+
+        let blocks = vec![
+            TextBlock {
+                original_text: "サンスケさんありがとう".into(),
+                ..Default::default()
+            },
+            TextBlock {
+                original_text: "サンスケさんは優しいな".into(),
+                ..Default::default()
+            },
+        ];
+        let analysis =
+            ChapterAnalysis::build(&blocks, None, builtin_canon_en(), builtin_fandom_db());
+        assert!(analysis.name_lock.iter().any(|g| g.src == "サンスケ"));
+        let manifest = json!({
+            "source_dir": book,
+            "target_lang": "ru",
+            "name_lock": analysis.name_lock,
+            "chapter_analysis": analysis,
+            "pages": {}
+        });
+        fs::write(
+            out.join(".translation_state.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let items = vec![("0".to_string(), "サンスケさん、凛さん".to_string(), None)];
+
+        let mut cfg_on = st.config.read().unwrap().clone();
+        cfg_on.name_lock = true;
+        let req_on = for_page(
+            &st,
+            &cfg_on,
+            Some(&p1),
+            None,
+            "ru",
+            "llamacpp::m.gguf".into(),
+            true,
+        );
+        assert!(req_on.glossary.iter().any(|g| g.src == "サンスケ"));
+        assert!(req_on.chapter_brief.contains("Locked names:"));
+        let (sys_on, user_on) = build_translation_prompts_with_config(
+            "ru",
+            &items,
+            &req_on.glossary,
+            &req_on.context_lines,
+            &req_on.prompt_config(),
+        );
+        assert!(sys_on.contains("Locked names:") && user_on.contains("サンスケ => Sansuke"));
+
+        let mut cfg_off = cfg_on.clone();
+        cfg_off.name_lock = false;
+        let req_off = for_page(
+            &st,
+            &cfg_off,
+            Some(&p1),
+            None,
+            "ru",
+            "llamacpp::m.gguf".into(),
+            true,
+        );
+        assert!(!req_off.glossary.iter().any(|g| g.src == "サンスケ"));
+        assert!(req_off.glossary.iter().any(|g| g.src == "凛"));
+        assert!(!req_off.chapter_brief.contains("Locked names:"));
+        assert!(!req_off.chapter_brief.contains("Sansuke"));
+        let (sys_off, user_off) = build_translation_prompts_with_config(
+            "ru",
+            &items,
+            &req_off.glossary,
+            &req_off.context_lines,
+            &req_off.prompt_config(),
+        );
+        assert!(!sys_off.contains("Sansuke") && !user_off.contains("Sansuke"));
+        assert!(user_off.contains("凛 => Рин"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

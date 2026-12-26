@@ -398,6 +398,20 @@ async function testMonitor() {
   assert.equal(widgets["lm-stall-banner"].style.display,"none");
   dom.renderLiveMonitor({status:"stopped",live:{run_id:"retry",memory_paused:true}});
   assert.match(widgets["lm-run-badge"].textContent,/памяти.*сохранён/);
+  const offer=widgets["miko-available-story"]={};
+  dom.currentFolder="chapter";
+  dom.targetLang="ru";
+  const run={source_dir:"chapter",target_lang:"ru",live:{run_id:"retry"}};
+  for (const status of ["partial","error","stopped"]) {
+    dom.renderLiveMonitor({...run,status});
+    assert.equal(offer.hidden,false);
+    assert.equal(offer.chapter.folder,"chapter");
+    dom.renderLiveMonitor({...run,status,target_lang:"en"});
+    assert.equal(offer.hidden,true);
+    assert.equal(offer.chapter,null);
+  }
+  dom.renderLiveMonitor({...run,status:"completed"});
+  assert.equal(offer.hidden,true);
   for(const [activity,label] of [["loading_model","Подготовка модели"],["awaiting_response","Ожидание ответа модели"],
     ["received","Ответ получен"],["saving","Сохранение страниц"],["saved","Запись завершена"]]) {
     dom.renderLiveMonitor({status:"running",live:{...stalled,activity,expected_keys:3,received_keys:1}});
@@ -441,6 +455,45 @@ async function testMonitor() {
   await previous.send(snap(6));
   await stream.send(snap(1,"B"));
   assert.deepEqual(seen,[1,3,4,1]);
+
+  // MA-05.5: sequence gap (> +1) triggers full status & index resync when no poll is pending
+  let gapFetches = 0, gapInspects = 0;
+  const gapCtx = {
+    pollTimer:null, folderMonitor:null, folderEventSource:null,
+    currentFolder:"ch_gap", targetLang:"ru",
+    setInterval:noop, clearInterval:noop, setTimeout, clearTimeout, AbortController,
+    Date:{now:()=>0}, handleFolderStatusSnapshot:noop,
+    inspectCurrentFolder:async ()=>{ gapInspects++; },
+    EventSource:class {
+      constructor(){ gapCtx.stream=this; }
+      addEventListener(ev,fn){ this.send=st=>fn({data:JSON.stringify(st)}); }
+      close(){}
+    },
+    fetch:async path=>{
+      assert.equal(path,"/folder_status");
+      gapFetches++;
+      return {ok:true,json:async()=>({sequence:5,source_dir:"ch_gap",target_lang:"ru",live:{run_id:"G"}})};
+    }
+  };
+  vm.runInNewContext(excerpt("    function acceptsSnapshot(", "    async function reattachRunningFolderJobIfAny(")
+    +excerpt("    function startFolderPolling(", "    async function pickWebSaveDirInStudio("),gapCtx);
+  gapCtx.connectFolderLiveStream("G");
+  await gapCtx.stream.send({sequence:1,source_dir:"ch_gap",target_lang:"ru",live:{run_id:"G"}});
+  assert.equal(gapFetches, 0);
+  assert.equal(gapCtx.folderMonitor.gapDetected, false);
+  await gapCtx.stream.send({sequence:4,source_dir:"ch_gap",target_lang:"ru",live:{run_id:"G"}});
+  assert.equal(gapCtx.folderMonitor.gapDetected, true);
+  await new Promise(r=>setTimeout(r,20));
+  assert.equal(gapFetches, 1, "gap must trigger /folder_status resync");
+  assert.equal(gapInspects, 1, "gap must trigger full index resync");
+
+  // MA-05.4: Live Monitor distinguishes pause_requested, paused, stopping, and stopped
+  dom.renderLiveMonitor({status:"running",phase:"pause_requested",live:{run_id:"R",pause_requested:true}});
+  assert.match(widgets["lm-run-badge"].textContent,/Запрошена пауза/);
+  dom.renderLiveMonitor({status:"running",phase:"paused",live:{run_id:"R"}});
+  assert.match(widgets["lm-run-badge"].textContent,/На паузе у границы/);
+  dom.renderLiveMonitor({status:"stopped",live:{run_id:"R",memory_paused:false}});
+  assert.match(widgets["lm-run-badge"].textContent,/нужен новый запуск/);
 
   const page={rel_path:"a.png",source_path:"a",dest_path:"b",version:{revision:1},blocks:[{translated_text:"draft"}]};
   let renders=0;
@@ -1066,5 +1119,826 @@ async function testUiAccessibilityAndModals() {
   assert.equal(ctx.recoveryPayload(job,true).force_retranslate,true);
 }
 
+async function testMikoReadiness() {
+  const fields = {}, calls = [];
+  let tick, phase = 'unknown', status = 200;
+  let conversation = 'c1', clipboard, current, now=0, stalled, enabled=true;
+  let grant, stale=false, delayed, scopeCount=0, selected=0, consent=false, saveOk=false;
+  const requests = [];
+  const node = () => ({
+    style:{}, classList:{toggle(){},remove(){}}, children:[], value:'', textContent:'',
+    scrollTop:0,scrollHeight:80,clientHeight:80, focus(){}, remove(){},
+    get firstChild(){return this.children[0];},querySelector(){return node();},
+    append(...nodes){this.children.push(...nodes);},
+    replaceChildren(...nodes){this.children=nodes;},
+    insertBefore(child, prior){this.children.splice(this.children.indexOf(prior),0,child);}
+  });
+  const get = id => fields[id] ||= node();
+  const el = id => get('miko-' + id);
+  el('panel').showModal = () => { el('panel').open = true; };
+  el('panel').close = () => { el('panel').open = false; el('panel').onclose(); };
+  const context = {
+    document:{getElementById:get, createElement:node}, window:{addEventListener(){}},
+    TextDecoder,TextEncoder,AbortController,Date:{now:()=>now},
+    navigator:{clipboard:{writeText:async text=>{clipboard=text;}}},
+    crypto:require('node:crypto').webcrypto, AbortSignal,
+    setTimeout(fn){tick=fn;}, clearTimeout(){tick=null;},
+    async fetch(path,options) {
+      calls.push(path);
+      assert.equal(options.redirect,'error');
+      assert.equal(options.method,'POST');
+      assert.match(options.headers['X-Miko-Tab'],/^[a-f0-9]{32}$/);
+      if (path==='/ai/session') return {ok:true,headers:{get:()=> 'mock-session'}};
+      assert.equal(options.headers['X-Miko-Session'],'mock-session');
+      if (path==='/ai/reconcile') {
+        assert.equal(options.headers['X-Miko-Review'],'test-op');
+        phase='stopped';
+        return {ok:true};
+      }
+      if (path.startsWith('/ai/reading/')) {
+        const p=JSON.parse(options.body);
+        assert.equal(p.conversation_id,conversation);
+        if (path.endsWith('/open')) {
+          assert.equal(p.choice.folder_path,'LOCAL_DIR');
+          conversation='scope'+(++scopeCount);
+          grant={conversation_id:conversation,snapshot_id:'snap'+scopeCount,version:'v'+scopeCount,
+            scope:p.choice.area.kind,language:'ru',lines:1,total:2,indexed:1,gaps:{empty:1},
+            partial:true,marker:p.choice.area.page==='10.png'?'B':'A'};
+          stale=false;
+        } else {
+          assert.deepEqual(p,{conversation_id:conversation,snapshot_id:grant.snapshot_id});
+          if (stale) return {ok:false,status:412};
+        }
+        return {ok:true,json:async()=>grant};
+      }
+      if (path.startsWith('/ai/chat/')) {
+        const payload=JSON.parse(options.body);
+        assert.equal(payload.conversation_id,conversation);
+        const result = data => ({ok:true,json:async()=>data});
+        if (path.endsWith('/reset')) {
+          conversation='c2';
+          return result({conversation_id:conversation});
+        }
+        if (path.endsWith('/start')) {
+          if (payload.snapshot_id) {
+            assert.deepEqual(Object.keys(payload).sort(),['allow_partial','conversation_id','request_id','snapshot_id','text']);
+            assert.equal(payload.snapshot_id,grant.snapshot_id);
+            assert.equal(payload.allow_partial,true);
+            const quote='MARK_'+grant.marker;
+            const answer=result({...payload,job_id:'job_'+scopeCount,seq:2,terminal:true,phase:'done',
+              text:quote,citations:[{snapshot_id:grant.snapshot_id,block:7,revision:6,
+                target_lang:'ru',filename:grant.marker==='A'?'1.png':'10.png',page:grant.marker==='A'?1:3,
+                kind:'translation',quote}]});
+            if (payload.text==='late') return new Promise(resolve=>{delayed=()=>resolve(answer);});
+            return answer;
+          }
+          assert.deepEqual(Object.keys(payload).sort(),['conversation_id','request_id','text']);
+          requests.push(payload.request_id);
+          current={conversation_id:conversation,job_id:'job'+requests.length,request_id:payload.request_id};
+          if(requests.length===2) throw Error('lost response before ID');
+          return result({...current,seq:1,text:'',phase:'queued'});
+        }
+        if (path.endsWith('/status')) {
+          assert.equal(payload.request_id,current.request_id);
+          if (payload.job_id) assert.equal(payload.job_id,current.job_id);
+          return result({...current,seq:5,phase:'done',terminal:true,text:'Привет <b>мир</b>',
+            budget:{context:4096,prompt:323,answer:1024,margin:64},omitted:1});
+        }
+        if (path.endsWith('/cancel')) {
+          assert.deepEqual(payload,current);
+          return result({...current,seq:3,phase:'cancelled',terminal:true,text:''});
+        }
+        assert.equal(path,'/ai/chat/stream');
+        if (requests.length>=3) {
+          stalled=options.signal;
+          return new Promise((resolve,reject)=>stalled.addEventListener('abort',()=>reject(Error('lost heartbeat'))));
+        }
+        const frame = obj => 'data: '+JSON.stringify({...current,...obj})+'\r\n\r\n';
+        const raw=frame({seq:2,phase:'running',delta:'Привет'})+
+          frame({seq:2,delta:'повтор'})+frame({job_id:'foreign',seq:3,delta:'чужой'})+
+          frame({seq:4,delta:'разрыв'})+frame({seq:6,delta:'поздно'});
+        const chunks=new TextEncoder().encode(raw);
+        return new Response(new ReadableStream({start(c){
+          for(const byte of chunks) c.enqueue(Uint8Array.of(byte));
+          c.close();
+        }}));
+      }
+      assert.equal(path,'/ai/capabilities');
+      return {ok:status===200,status,json:async()=>({
+        profile:{model:'<model>.gguf',context:4096},queue:{busy:false,waiting:0},
+        chat_enabled:enabled,features:{chat:enabled,reading:enabled},conversation_id:conversation,
+        device:{kind:'gguf',state:phase,review:phase==='unknown'?'test-op':null}
+      })};
+    }
+  };
+  const script=ui.slice(ui.lastIndexOf('<script>')+8,ui.lastIndexOf('</script>'));
+  assert(!/localStorage|sessionStorage|innerHTML/.test(script));
+  vm.runInNewContext(script,context);
+  assert.equal(calls.length,0);
+  el('open').onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(el('recover').hidden,false);
+  assert.equal(el('queue').textContent,'Допуск закрыт');
+  assert.match(el('model').textContent,/<model>/);
+  await el('recover').onclick();
+  assert.equal(el('recover').hidden,true);
+  assert.equal(calls.filter(p=>p==='/ai/reconcile').length,1);
+  const input=el('input');
+  let scheduled=0;
+  Object.assign(context,{hasPendingUnsavedPageEdits:true, idleAutoSaveTimer:null,
+    saveInFlight:null, isSavingEdits:false, scheduleIdleAutoSave(){scheduled++;}});
+  get('page-conflict').hidden=true;
+  input.onfocus();
+  assert.equal(scheduled,1);
+  get('page-conflict').hidden=false;
+  input.value='hello';
+  input.oninput();
+  assert.equal(scheduled,1,'chat typing should not repeat a refused page save');
+  const enter={key:'Enter',preventDefault(){},stopPropagation(){}};
+  input.oncompositionstart();
+  input.onkeydown(enter);
+  input.oncompositionend();
+  input.onkeydown({...enter,shiftKey:true});
+  input.onkeydown({...enter,isComposing:true});
+  assert.equal(requests.length,0);
+  input.onkeydown(enter);
+  await new Promise(resolve=>setImmediate(resolve));
+  const row=el('thread').children.at(-1);
+  assert.equal(row.children[2].textContent,'Привет <b>мир</b>');
+  assert.equal(calls.filter(p=>p==='/ai/chat/status').length,1);
+  assert.equal(el('boundary').hidden,false);
+  assert.match(el('budget').textContent,/323 \/ 4096/);
+  const [copy,retry]=row.children[4].children;
+  await copy.onclick();
+  assert.equal(clipboard,'Привет <b>мир</b>');
+  input.value='draft';
+  await retry.onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(input.value,'draft');
+  assert.equal(requests.length,2);
+  assert.notEqual(requests[0],requests[1]);
+  assert.equal(calls.filter(p=>p==='/ai/chat/status').length,2);
+  el('refresh').onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  await retry.onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(stalled.aborted,false);
+  now+=25000;
+  await tick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(stalled.aborted,true);
+  assert.equal(calls.filter(p=>p==='/ai/chat/status').length,3);
+  assert.equal(requests.length,3);
+  assert.equal(el('stop').hidden,true);
+  // A pending chat may be behind a chapter job. Closing just detaches
+  // this reader, then reopening fetches status without restarting either job.
+  await retry.onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(el('stop').hidden,false);
+  const atClose=calls.length;
+  el('close').onclick();
+  assert.equal(stalled.aborted,true);
+  el('open').onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(calls.slice(atClose),['/ai/capabilities','/ai/chat/status']);
+  assert.equal(el('thread').children.at(-1).children[2].textContent,'Привет <b>мир</b>');
+  await retry.onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  await el('stop').onclick();
+  assert.equal(el('stop').hidden,true);
+  assert.equal(el('thread').children.at(-1).children[3].textContent,'Ответ остановлен');
+  assert.equal(calls.filter(p=>p==='/ai/chat/cancel').length,1);
+  assert(calls.every(p=>p.startsWith('/ai/')));
+  await el('new').onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(el('thread').children.length,1);
+  assert.equal(el('empty').hidden,false);
+  assert.equal(input.value,'draft');
+  el('close').onclick();
+  el('open').onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(input.value,'draft');
+  // A delayed terminal response must not enter B, even after selecting A again.
+  const settle=()=>new Promise(resolve=>setImmediate(resolve));
+  const pages=['1.png','2.png','10.png'].map((filename,i)=>({index:i+1,filename,version:{revision:4}}));
+  Object.assign(context,{currentFolder:'LOCAL_DIR',targetLang:'ru',selectedPage:pages[0],folderPages:pages,
+    currentBlocks:[{id:7}],activeBlockId:7,popupBlockId:null,navigationSeq:1,clientEditRevision:3,
+    pageSavePending:()=>context.hasPendingUnsavedPageEdits,confirm:()=>consent,
+    flushPendingPageSaveBeforeLeave:async()=>{context.hasPendingUnsavedPageEdits=!saveOk;return saveOk;},
+    async loadSavedPage(p){assert.equal(p.blocks,null);p.blocks=[{id:7,translated_text:'MARK_A'}];p.version={revision:6};return true;},
+    rememberVersion(p,version){p.version=version;},async selectPage(p){selected++;context.selectedPage=p;context.currentBlocks=p.blocks;},
+    focusBlockEditorCard(id){assert.equal(id,7);},scrollMangaStageToPin(id){assert.equal(id,7);}});
+  const choose=async p=>{
+    context.selectedPage=p;
+    el('area').value='line';
+    await el('area').onchange();
+    await settle();
+    assert.equal(el('thread').children.length,1);
+    assert.equal(el('partial').checked,false);
+    assert.equal(el('send').disabled,true);
+    el('partial').checked=true;
+    el('partial').onchange();
+  };
+  await choose(pages[0]);
+  assert.match(el('coverage').textContent,/несохранённые правки/);
+  input.value='late';const late=el('send').onclick();
+  const old=grant.snapshot_id;
+  await choose(pages[2]);
+  input.value='B?';await el('send').onclick();
+  delayed();
+  await late;await settle();
+  const recorded=()=>el('thread').children.at(-1);
+  assert.equal(recorded().children[2].textContent,'MARK_B');
+  assert.equal(recorded().children.at(-1).firstChild.children[1].textContent,'«MARK_B»');
+  await choose(pages[0]);
+  assert.notEqual(grant.snapshot_id,old);
+  input.value='A?';await el('send').onclick();
+  assert.equal(recorded().children[2].textContent,'MARK_A');
+  const link=recorded().children.at(-1).firstChild;
+  input.value='draft';
+  await link.onclick();
+  assert.equal(selected,0);
+  consent=true;
+  await link.onclick();
+  assert.equal(selected,0);
+  assert.match(el('status').textContent,/остались/);
+  stale=true;
+  await tick();
+  assert.equal(link.disabled,true);
+  assert.equal(el('send').disabled,true);
+  assert.equal(input.value,'draft');
+  await el('reread').onclick();await settle();
+  assert.equal(el('thread').children.length,1);
+  assert.equal(input.value,'draft');
+  el('partial').checked=true;
+  el('partial').onchange();
+  saveOk=true;
+  await el('send').onclick();
+  await recorded().children.at(-1).firstChild.onclick();
+  assert.equal(selected,1);
+  assert.equal(context.selectedPage.version.revision,6);
+  el('open').onclick();await settle();
+  await el('new').onclick();await settle();
+  assert.equal(el('area').value,'none');
+  assert.equal(el('thread').children.length,1);
+  phase='oom';
+  await tick();
+  assert.match(el('note').textContent,/меньшую модель/);
+  enabled=false;
+  phase='idle';
+  await tick();
+  assert.equal(el('send').disabled,true);
+  assert.equal(el('new').disabled,true);
+  assert.match(el('note').textContent,/отключён/);
+  status=409;
+  await tick();
+  assert.match(el('note').textContent,/Профиль изменился/);
+  assert.equal(el('model').textContent,'—');
+  el('close').onclick();
+  assert.equal(tick,null);
+}
+
+// Exercise the real panel closure with a fresh DOM and tab secret for each client.
+// Requests are intercepted before they leave this process.
+async function testMikoStory() {
+  const script=ui.slice(ui.lastIndexOf("<script>")+8,ui.lastIndexOf("</script>"));
+  const nextTurn=()=>new Promise(resolve=>setImmediate(resolve));
+  const reply=(data,status=200)=>({ok:status<400,status,json:async()=>structuredClone(data)});
+  const waitForReply=()=>{
+    let send;
+    const promise=new Promise(resolve=>{send=resolve;});
+    return {promise,send};
+  };
+  const tabs=new Set(), failures=[];
+  function tab(name) {
+    const fields={}, listeners={}, prompts=[], requests=[];
+    const node=()=>({
+      style:{},dataset:{},classList:{toggle(){},remove(){}},children:[],value:"",textContent:"",
+      focus(){},querySelector:()=>node(),setAttribute(k,v){this[k]=v;},
+      append(...children){this.children.push(...children);},replaceChildren(...children){this.children=children;}
+    });
+    const get=id=>fields[id] ||= node();
+    const el=id=>get("miko-"+id), story=id=>el("story-"+id);
+    el("panel").showModal=()=>{el("panel").open=true;};
+    el("panel").close=()=>{el("panel").open=false;el("panel").onclose();};
+    story("kind").value="annotation";
+    story("format").value="txt";
+    let conversation=name, grant=null, serial=0, active, tabId;
+    const handlers={}, server={ready:false,reading:true,consent:true,partial:false,version:"v1",items:[]};
+    const context={
+      document:{getElementById:get,createElement:node},window:{addEventListener(type,fn){listeners[type]=fn;}},
+      crypto:require("node:crypto").webcrypto, AbortSignal,clearTimeout(){},setTimeout(){return 1;},
+      currentFolder:"TEST_"+name, targetLang:"ru",
+      folderPages:["1.png","2.png","10.png"].map((filename,i)=>({filename,index:i+1})),
+      confirm(message){prompts.push(message);return server.consent;},
+      async fetch(path,options){
+        try {
+          assert.equal(options.method,"POST");
+          assert.equal(options.mode,"same-origin");
+          assert.equal(options.redirect,"error");
+          if (path==="/ai/session") {
+            tabId=options.headers["X-Miko-Tab"];
+            assert(!tabs.has(tabId));
+            tabs.add(tabId);
+            return {ok:true,headers:{get:()=>name+"-secret"}};
+          }
+          assert.equal(options.headers["X-Miko-Tab"],tabId);
+          assert.equal(options.headers["X-Miko-Session"],name+"-secret");
+          if (path==="/ai/capabilities") return reply({profile:null,queue:{busy:false,waiting:0},
+            chat_enabled:true,features:{chat:server.ready,reading:server.reading},conversation_id:conversation,
+            device:{state:"idle"}});
+          const data=JSON.parse(options.body);
+          assert.equal(data.conversation_id,conversation);
+          if (path==="/ai/chat/reset") {grant=null;conversation+="2";return reply({conversation_id:conversation});}
+          assert(path.startsWith("/ai/story/"));
+          const op=path.slice("/ai/story/".length);
+          requests.push({op,data});
+          if (handlers[op]) return handlers[op](data);
+          if (op==="close") {
+            assert.equal(data.scope_id,grant.scope_id);
+            grant=null;
+            return reply({closed:true});
+          }
+          if (op==="open") {
+            assert.equal(data.boundary_page,data.through);
+            assert.equal(data.expected_end,data.through ? context.folderPages.find(p=>p.filename===data.through).index : context.folderPages.length);
+            assert.equal(data.folder_path,context.currentFolder);
+            assert.equal(data.target_lang,context.targetLang);
+            grant={scope_id:name+(++serial),conversation_id:conversation,snapshot_version:server.version,
+              boundary_known:!!data.through,boundary_page:data.through,pages:data.expected_end,lines:10,
+              empty_pages:server.emptyPages||0,partial:server.partial};
+            return reply(grant);
+          }
+          assert(grant);
+          if (op==="list") return reply({...grant,items:server.items});
+          if (op==="get") return reply(server.items.find(item=>item.id===data.id));
+          if (op==="generate" || op==="repeat") {
+            assert.equal(data.scope_id,grant.scope_id);
+            assert.equal(data.allow_partial,grant.partial);
+            active={...data,job_id:"job"+serial,seq:1,phase:"queued"};
+            if (op==="repeat") throw new Error("lost job ID");
+            return reply(active);
+          }
+          if (op==="status" || op==="cancel") {
+            assert.equal(data.request_id,active.request_id);
+            if (op==="cancel") assert.equal(data.job_id,active.job_id);
+            return reply({...active,seq:++active.seq,phase:op==="cancel"?"cancelled":"running",
+              terminal:op==="cancel",text:"preview"});
+          }
+          assert.fail("unexpected operation "+op);
+        } catch (error) {
+          if (error.message!=="lost job ID") failures.push(error);
+          throw error;
+        }
+      }
+    };
+    vm.runInNewContext(script,context);
+    return {el,story,server,handlers,requests,prompts,context,listeners,
+      issue:(op)=>requests.filter(r=>r.op===op),list:()=>story("listbox").children,
+      open:async()=>{el("chapter-story").onclick();await nextTurn();},
+      choose:async(value)=>{story("boundary").value=value;await story("boundary").onchange();},
+      type:value=>{story("text").value=value;story("text").oninput();}};
+  }
+  const a=tab("first"), b=tab("second");
+  a.el("available-story").chapter={folder:a.context.currentFolder,lang:"ru"};
+  a.el("available-story").onclick();
+  await nextTurn();
+  assert.match(a.story("status").textContent,/только после подтверждения/);
+  await b.open();
+  const {el,story,server,handlers,issue,list,choose,type}=a;
+  assert.equal(tabs.size,2);
+  assert.equal(a.requests.length,0,"no chapter read until explicit open");
+  assert.equal(story("boundary").children[0].value,"");
+  assert.equal(story("open").disabled,false,"reading saved editions needs no loaded model");
+  const original={id:"old",kind:"retelling",generation:1,text:"Исходный текст",expected_revision:"v1",
+    total_lines:10,processed_lines:8,total_pages:3,processed_pages:2,partial:true};
+  server.items=[original];
+  await story("open").onclick();
+  assert.equal(issue("open")[0].data.through,null);
+  assert.equal(story("generate").disabled,true);
+  await list()[0].onclick();
+  assert.match(story("version").textContent,/8 из 10.*2 из 3/);
+  assert.equal(story("text").value,original.text);
+  type("Правка");
+  let warned=false;
+  a.listeners.beforeunload({preventDefault(){warned=true;}});
+  assert(warned);
+  server.consent=false;
+  el("available-story").onclick();
+  assert.equal(story("text").value,"Правка");
+  assert.equal(issue("close").length,0);
+  await choose("1.png");
+  assert.equal(story("boundary").value,"");
+  assert.equal(story("text").value,"Правка");
+  assert.equal(story("export").disabled,true);
+  const save=waitForReply();
+  handlers.edit=()=>save.promise;
+  const saving=story("save").onclick();
+  type("Ещё правка");
+  const updated={...original,id:"new",text:"Правка",generation:2};
+  server.items=[updated,original];
+  save.send(reply({edition:updated}));
+  await saving;
+  assert.equal(story("text").value,"Ещё правка");
+  assert.equal(story("unsaved").hidden,false);
+  assert.equal(issue("edit")[0].data.id,"old");
+  server.consent=true;
+  const draft={...updated,id:"draft",draft:true,text:story("text").value};
+  server.items=[draft,updated];
+  handlers.edit=()=>reply({data:{draft_id:draft.id,expected_revision:"v1"}},409);
+  await story("save").onclick();
+  assert.match(story("status").textContent,/Черновик сохранён/);
+  assert.equal(story("export").disabled,true);
+  assert.match(list()[0].textContent,/черновик/);
+  server.version="v2";
+  await story("open").onclick();
+  await list()[0].onclick();
+  assert.equal(story("text").value,draft.text);
+  handlers.edit=()=>reply({edition:{...draft,draft:false,id:"healed",generation:3,expected_revision:"v2"}});
+  await story("save").onclick();
+  assert.equal(issue("edit").at(-1).data.id,draft.id);
+  assert.equal(issue("edit").at(-1).data.expected_generation,2);
+  assert.equal(issue("edit").at(-1).data.expected_revision,"v2");
+  assert.equal(story("export").disabled,false);
+  assert.equal(b.story("text").value,"");
+  let done=false;
+  handlers["export/prepare"]=data=>reply({status:done?"done":"ready",format:data.format,
+    token:"once",target:"retelling.json",fields:["текст","заголовок"],operation_id:"op"});
+  handlers.export=()=>{done=true;throw new Error("lost job ID");};
+  story("format").value="json";
+  await story("export").onclick();
+  assert.match(a.prompts.at(-1),/retelling\.json[\s\S]*текст, заголовок/);
+  assert.match(story("status").textContent,/неизвестен/);
+  await story("export").onclick();
+  assert.equal(issue("export").length,1);
+  assert.match(story("status").textContent,/уже сохранён/);
+  await list()[1].onclick();
+  assert.equal(story("export").textContent,"Сверить экспорт");
+  assert.equal(story("export").disabled,false);
+  const promptCount=a.prompts.length;
+  await story("export").onclick();
+  assert.equal(issue("export/prepare").at(-1).data.expected_revision,"v1");
+  assert.equal(issue("export/prepare").at(-1).data.id,updated.id);
+  assert.match(story("status").textContent,/уже сохранён/);
+  done=false;
+  await story("export").onclick();
+  assert.equal(a.prompts.length,promptCount);
+  assert.equal(issue("export").length,1);
+  assert.match(story("status").textContent,/актуальную версию/);
+  const parent={...updated,id:"parent",expected_revision:"v2"};
+  server.items=[parent,{...parent,id:"child",parent_id:parent.id,generation:3}];
+  await story("list").onclick();
+  await list()[0].onclick();
+  assert.equal(story("export").textContent,"Сверить экспорт");
+  await story("export").onclick();
+  assert.equal(issue("export").length,1);
+  assert.equal(a.prompts.length,promptCount);
+  server.ready=true;
+  await el("refresh").onclick();
+  story("kind").value="annotation";story("kind").onchange();
+  await story("generate").onclick();
+  assert.equal(issue("generate").length,0);
+  await choose("2.png");
+  assert.equal(story("generate").disabled,true);
+  assert.equal(story("text").value,"");
+  assert.equal(list().length,0);
+  handlers.open=()=>reply({},409);
+  await story("open").onclick();
+  assert.equal(story("repeat").disabled,true);
+  assert.equal(issue("open").at(-1).data.expected_end,2);
+  assert.match(story("status").textContent,/выберите границу заново/);
+  delete handlers.open;
+  server.items=[];
+  server.partial=true;
+  server.emptyPages=1;
+  await story("open").onclick();
+  assert.match(story("coverage").textContent,/без реплик 1.*Автозапуск пропускает/);
+  server.consent=false;
+  await story("generate").onclick();
+  assert.equal(issue("generate").length,0);
+  server.consent=true;
+  await story("generate").onclick();
+  assert.equal(issue("generate").length,1);
+  assert.equal(story("preview").textContent,"preview");
+  await story("stop").onclick();
+  assert.equal(issue("cancel").length,1);
+  assert.equal(story("preview").textContent,"");
+  handlers.generate=data=>reply({...data,job_id:"too-large",seq:2,phase:"failed",terminal:true,error:"Limit"});
+  await story("generate").onclick();
+  assert.match(story("status").textContent,/Уменьшите область/);
+  delete handlers.generate;
+  await story("repeat").onclick();
+  assert.equal(issue("repeat").length,1);
+  assert.equal(issue("status").at(-1).data.request_id,issue("repeat")[0].data.request_id);
+  assert.equal(story("preview").textContent,"preview");
+  const delayed=waitForReply();
+  handlers.status=()=>delayed.promise;
+  el("close").onclick();await a.open();
+  await choose("1.png");
+  delayed.send(reply({...issue("repeat")[0].data,job_id:"job3",phase:"done",terminal:true,
+    seq:99,text:"late",edition_id:"wrong"}));
+  await nextTurn();
+  assert.equal(story("text").value,"");
+  assert.equal(issue("get").some(row=>row.data.id==="wrong"),false);
+  delete handlers.status;
+  server.items=[updated];
+  await story("open").onclick();
+  await list()[0].onclick();
+  type("Черновик для первой главы");
+  a.context.targetLang="en";
+  a.context.window.mikoStoryContextChanged();
+  assert.equal(story("text").value,"");
+  assert.equal(story("generate").disabled,true);
+  a.context.currentFolder="OTHER";
+  a.context.window.mikoStoryContextChanged();
+  await story("open").onclick();
+  await list()[0].onclick();
+  assert.equal(story("text").value,updated.text);
+  a.context.currentFolder="TEST_first";a.context.targetLang="ru";
+  a.context.window.mikoStoryContextChanged();
+  await choose("1.png");
+  await story("open").onclick();
+  await list()[0].onclick();
+  assert.equal(story("text").value,"Черновик для первой главы");
+  a.context.folderPages=["0.png","1.png","2.png","10.png"].map((filename,i)=>({filename,index:i+1}));
+  a.context.window.mikoStoryContextChanged();
+  await nextTurn();
+  assert.equal(story("text").value,"");
+  assert.equal(story("generate").disabled,true);
+  await story("open").onclick();
+  assert.equal(issue("open").at(-1).data.expected_end,2);
+  await list()[0].onclick();
+  assert.equal(story("text").value,"Черновик для первой главы");
+  await el("new").onclick();await nextTurn();
+  assert.equal(story("text").value,"");
+  assert.equal(story("generate").disabled,true);
+  assert.equal(b.requests.length,0);
+  if(failures.length) throw failures[0];
+}
+
+async function testAiRedrawManualMask() {
+  const code = excerpt(
+    "    /* ==================== AI REDRAW MANUAL MASK (MA-11.1) ==================== */",
+    "    function attachManualDrawHandlers()"
+  );
+  const elems = new Map();
+  const makeEl = () => ({
+    classList: {
+      set: new Set(),
+      toggle(c, v) { if (v) this.set.add(c); else this.set.delete(c); },
+      contains(c) { return this.set.has(c); },
+    },
+    textContent: "",
+    value: "",
+    disabled: false,
+    hidden: true,
+    style: {},
+    querySelector: () => null,
+    appendChild: noop,
+    click: noop,
+    remove: noop,
+  });
+  const listeners = new Map();
+  let confirmResult = false;
+  let blockMaskExited = 0;
+  const pageObj = { source_path: "ch/01.png", filename: "01.png", rel_path: "01.png", version: { revision: 3 } };
+  const rctx = {
+    selectedPage: pageObj,
+    currentBlocks: [],
+    targetLang: "ru",
+    isMaskBrushMode: true,
+    isDrawRegionMode: false,
+    isFrameEraserMode: false,
+    toggleMaskBrushMode: (_id, state) => { if (state === false) { rctx.isMaskBrushMode = false; blockMaskExited++; } },
+    toggleDrawRegionMode: noop,
+    toggleFrameEraserMode: noop,
+    closeInlineBubblePopup: noop,
+    sayMiko: noop,
+    confirm: () => confirmResult,
+    URL: { createObjectURL: () => "blob:test", revokeObjectURL: noop },
+    Blob,
+    window: {
+      addEventListener(ev, fn) { listeners.set(ev, fn); },
+    },
+    document: {
+      hidden: false,
+      getElementById(id) { if (!elems.has(id)) elems.set(id, makeEl()); return elems.get(id); },
+      querySelectorAll: () => [],
+      createElement: () => makeEl(),
+      body: { appendChild: noop },
+      addEventListener(ev, fn) { listeners.set("doc:" + ev, fn); },
+    },
+  };
+  vm.runInNewContext(code + "\nthis.aiRedraw = aiRedraw;", rctx);
+
+  // 1. Fractional zoom + scrolled offset + 4 corners map accurately to original pixels
+  const rectFrac = { left: 112.5, top: 47.25, width: 337.5, height: 450.0 }; // 135% zoom of 250x333.33 -> 1000x800 original
+  assert.equal(JSON.stringify(rctx.aiRedrawMapClientToOriginal(112.5, 47.25, rectFrac, 1000, 800)), '{"x":0,"y":0}');
+  assert.equal(JSON.stringify(rctx.aiRedrawMapClientToOriginal(450.0, 47.25, rectFrac, 1000, 800)), '{"x":999,"y":0}');
+  assert.equal(JSON.stringify(rctx.aiRedrawMapClientToOriginal(112.5, 497.25, rectFrac, 1000, 800)), '{"x":0,"y":799}');
+  assert.equal(JSON.stringify(rctx.aiRedrawMapClientToOriginal(450.0, 497.25, rectFrac, 1000, 800)), '{"x":999,"y":799}');
+  const mid = rctx.aiRedrawMapClientToOriginal(112.5 + 168.75, 47.25 + 225.0, rectFrac, 1000, 800);
+  assert.equal(JSON.stringify(mid), '{"x":500,"y":400}');
+
+  // 2. Mutual exclusion with block toggleMaskBrushMode AND works on silent page (0 blocks!)
+  assert.equal(rctx.toggleAiRedrawMode(true), true);
+  assert.equal(rctx.isMaskBrushMode, false);
+  assert.equal(blockMaskExited, 1);
+
+  // 3. Pointercancel & blur discard temporary points without committing
+  rctx.aiRedraw.draft.naturalWidth = 400;
+  rctx.aiRedraw.draft.naturalHeight = 300;
+  rctx.aiRedraw.activeStroke = { id: "tmp1", tool: "brush", radius: 10, points: [{ x: 50, y: 50 }, { x: 60, y: 60 }] };
+  listeners.get("pointercancel")();
+  assert.equal(rctx.aiRedraw.activeStroke, null);
+  assert.equal(rctx.aiRedraw.draft.strokes.length, 0);
+  assert.equal(rctx.aiRedraw.draft.maskVersion, 0);
+
+  rctx.aiRedraw.activeStroke = { id: "tmp2", tool: "brush", radius: 10, points: [{ x: 70, y: 70 }] };
+  listeners.get("blur")();
+  assert.equal(rctx.aiRedraw.activeStroke, null);
+  assert.equal(rctx.aiRedraw.draft.strokes.length, 0);
+
+  // 4. Committed strokes, expand rect clamping, visibility preserves draft, undo & clear
+  rctx.aiRedraw.draft.strokes.push({ id: "s1", tool: "brush", radius: 12, points: [{ x: 20, y: 30 }] });
+  rctx.aiRedraw.draft.maskVersion = 1;
+  assert.equal(JSON.stringify(rctx.aiRedrawComputeDraftRect(rctx.aiRedraw.draft, 0)), "[8,18,33,43]");
+  rctx.setAiRedrawExpand(10);
+  assert.equal(JSON.stringify(rctx.aiRedrawComputeDraftRect(rctx.aiRedraw.draft, rctx.aiRedraw.expandPx)), "[0,8,43,53]");
+  rctx.toggleAiRedrawMaskVisibility(false);
+  assert.equal(rctx.aiRedraw.visible, false);
+  assert.equal(rctx.aiRedraw.draft.strokes.length, 1);
+
+  // 5. Revision conflict detection & draft export JSON
+  pageObj.version.revision = 4;
+  rctx.aiRedrawCheckRevisionConflict(pageObj);
+  assert.equal(rctx.aiRedraw.draft.conflict, true);
+  assert.equal(elems.get("redraw-conflict-banner").hidden, false);
+  const exported = rctx.exportAiRedrawMaskDraft();
+  assert.equal(exported.schema, "miko-redraw-mask-draft-v1");
+  assert.equal(exported.page_revision, 3);
+  assert.equal(exported.expand_px, 10);
+  assert.equal(JSON.stringify(exported.rect), "[0,8,43,53]");
+
+  // 6. Leave confirmation guard protects dirty draft when user cancels, clears when user confirms
+  confirmResult = false;
+  assert.equal(rctx.confirmLeaveAiRedrawMask("тесте"), false);
+  assert.equal(rctx.aiRedraw.draft.strokes.length, 1);
+  confirmResult = true;
+  assert.equal(rctx.confirmLeaveAiRedrawMask("тесте"), true);
+  assert.equal(rctx.aiRedraw.draft.strokes.length, 0);
+
+  // 7. К21 fix: fully erased brush returns null rect (empty A), even with expandPx > 0;
+  //    erased interior hole stays protected under expandPx > 0; stale job disables accept button
+  rctx.aiRedraw.draft.strokes = [
+    { id: "b1", tool: "brush", radius: 10, points: [{ x: 100, y: 100 }] },
+    { id: "e1", tool: "erase", radius: 22, points: [{ x: 100, y: 100 }] },
+  ];
+  assert.equal(rctx.aiRedrawComputeDraftRect(rctx.aiRedraw.draft, 8), null);
+
+  rctx.aiRedraw.draft.strokes = [
+    { id: "b2", tool: "brush", radius: 20, points: [{ x: 100, y: 100 }] },
+    { id: "e2", tool: "erase", radius: 8, points: [{ x: 100, y: 100 }] },
+  ];
+  const donutRect = rctx.aiRedrawComputeDraftRect(rctx.aiRedraw.draft, 6);
+  assert(Array.isArray(donutRect) && donutRect.length === 4);
+
+  // Fast methods keep prompt wrap hidden (MA-11.3: hide unsupported parameters)
+  rctx.aiRedraw.methodsCatalog = [
+    { id: "fast_auto", resolved_executor: "cv_laplace", resolved_executor_label: "CV Laplace", supports_prompt: false },
+  ];
+  rctx.document.getElementById("redraw-method-sel").value = "fast_auto";
+  rctx.aiRedrawOnMethodChange();
+  assert.equal(rctx.document.getElementById("redraw-prompt-wrap").hidden, true);
+
+  // Stale invalidation disables Accept when maskVersion changes
+  rctx.aiRedraw.draft.maskVersion = 5;
+  rctx.aiRedraw.job = { id: "rd_1", page: "01.png", revision: 4, maskVersion: 4, stale: false, pollTimer: null };
+  rctx.aiRedrawInvalidateCompareIfStale();
+  assert.equal(rctx.aiRedraw.job.stale, true);
+  assert.equal(rctx.document.getElementById("redraw-cmp-accept-btn").disabled, true);
+
+  // MA-11.3 & MA-11.4 compare DOM elements present
+  for (const id of [
+    "redraw-method-sel", "redraw-variants-sel", "redraw-feather-rng", "redraw-preview-a-btn",
+    "redraw-run-btn", "redraw-cancel-btn", "ai-redraw-compare", "redraw-cmp-orig",
+    "redraw-cmp-base", "redraw-cmp-var", "redraw-cmp-mask", "redraw-confirm-card",
+  ]) {
+    assert(ui.includes(`id="${id}"`), `Missing MA-11 DOM element #${id}`);
+  }
+
+  // MA-12 panels, adult guard bar, R03.5 metrics/rating controls, and SFX/Upscale UI
+  for (const id of [
+    "redraw-btn-candidates", "redraw-btn-sfx", "redraw-btn-upscale",
+    "redraw-adult-guard-bar", "redraw-chk-adult", "redraw-chk-manual", "redraw-chk-speculative",
+    "redraw-speculative-badge", "redraw-r035-metrics", "redraw-auto-explain", "redraw-rate-better-btn", "redraw-rate-worse-btn",
+    "ai-smart-candidates-panel", "smart-candidates-list", "smart-gallery-list", "smart-profiles-box",
+    "ai-sfx-panel", "sfx-outcome-sel", "sfx-replace-controls", "sfx-bg-layer-sel", "sfx-compare-grid", "sfx-confirm-card",
+    "ai-upscale-panel", "upscale-scale-sel", "upscale-corr-chk", "upscale-compare-grid", "upscale-confirm-card",
+  ]) {
+    assert(ui.includes(`id="${id}"`), `Missing MA-12 DOM element #${id}`);
+  }
+
+  // Adult guard bar toggles on smart_reconstruct_occluded and stays hidden for fast_auto
+  rctx.aiRedraw.methodsCatalog = [
+    { id: "fast_auto", resolved_executor: "cv_laplace", resolved_executor_label: "CV", supports_prompt: false },
+    { id: "smart_reconstruct_occluded", resolved_executor: "smart_local", resolved_executor_label: "Smart", supports_prompt: false, requires_adult_manual_confirm: true },
+  ];
+  rctx.document.getElementById("redraw-method-sel").value = "smart_reconstruct_occluded";
+  rctx.aiRedrawOnMethodChange();
+  assert.equal(rctx.document.getElementById("redraw-adult-guard-bar").hidden, false);
+  rctx.document.getElementById("redraw-method-sel").value = "fast_auto";
+  rctx.aiRedrawOnMethodChange();
+  assert.equal(rctx.document.getElementById("redraw-adult-guard-bar").hidden, true);
+
+  // SFX outcome toggle exposes Cyrillic controls ONLY for replace_russian
+  rctx.document.getElementById("sfx-outcome-sel").value = "keep_japanese";
+  rctx.aiSfxSyncOutcomeUi();
+  assert.equal(rctx.document.getElementById("sfx-replace-controls").hidden, true);
+  rctx.document.getElementById("sfx-outcome-sel").value = "remove";
+  rctx.aiSfxSyncOutcomeUi();
+  assert.equal(rctx.document.getElementById("sfx-replace-controls").hidden, true);
+  rctx.document.getElementById("sfx-outcome-sel").value = "replace_russian";
+  rctx.aiSfxSyncOutcomeUi();
+  assert.equal(rctx.document.getElementById("sfx-replace-controls").hidden, false);
+
+  // --no-ai-smart rollback hides MA-12 toolbar buttons when smart_enabled === false
+  rctx.document.getElementById("redraw-method-sel").replaceChildren = noop;
+  rctx.window.mikoAiBridge = {
+    ensureSessionOnly: async () => ({
+      conversationId: "conv-1",
+      request: async () => ({
+        json: async () => ({
+          editor_enabled: true,
+          smart_enabled: false,
+          rollback_note: "Режим Smart отключён (--no-ai-smart)",
+          methods: [{ id: "fast_cv", label: "Fast · CV", available: true, resolved_executor: "cv_laplace", resolved_executor_label: "CV", supports_prompt: false }],
+        }),
+      }),
+    }),
+  };
+  await rctx.aiRedrawLoadMethods();
+  assert.equal(rctx.aiRedraw.smartEnabled, false);
+  assert.equal(rctx.document.getElementById("redraw-btn-candidates").hidden, true);
+  assert.equal(rctx.document.getElementById("redraw-btn-sfx").hidden, true);
+  assert.equal(rctx.document.getElementById("redraw-btn-upscale").hidden, true);
+
+  // MA-13 Local Workflows UI DOM & rollback controls
+  for (const id of [
+    "miko-workflows", "miko-wf-rollback", "miko-wf-create-wrap",
+    "miko-wf-chat-input", "miko-wf-chat-preview-btn",
+    "miko-wf-preset", "miko-wf-lang", "miko-wf-sfx", "miko-wf-boundary",
+    "miko-wf-step-p1", "miko-wf-step-p2", "miko-wf-step-p3", "miko-wf-step-p4", "miko-wf-step-p5", "miko-wf-step-p6",
+    "miko-wf-opt-address", "miko-wf-opt-qa", "miko-wf-opt-memory", "miko-wf-opt-vision", "miko-wf-opt-partial", "miko-wf-opt-report",
+    "miko-wf-st-annotation", "miko-wf-st-retelling", "miko-wf-st-characters", "miko-wf-st-synopsis", "miko-wf-st-timeline",
+    "miko-wf-preview-btn", "miko-wf-tpl-name", "miko-wf-tpl-save-btn", "miko-wf-tpl-sel", "miko-wf-tpl-load-btn", "miko-wf-tpl-del-btn",
+    "miko-wf-preview-card", "miko-wf-preview-head", "miko-wf-preview-meta", "miko-wf-preview-steps", "miko-wf-preview-unavail",
+    "miko-wf-confirm-btn", "miko-wf-cancel-preview-btn",
+    "miko-wf-status-card", "miko-wf-active-head", "miko-wf-active-meta", "miko-wf-steps-list",
+    "miko-wf-choice-box", "miko-wf-choice-list", "miko-wf-decide-btn",
+    "miko-wf-qa-links", "miko-wf-reconcile-alert", "miko-wf-repreview-wrap", "miko-wf-repreview-chk",
+    "miko-wf-report-summary", "miko-wf-refresh-btn", "miko-wf-stop-btn", "miko-wf-reconcile-btn", "miko-wf-resume-btn",
+    "miko-wf-list-refresh-btn", "miko-wf-list", "miko-wf-status",
+  ]) {
+    assert(ui.includes(`id="${id}"`), `Missing MA-13 DOM element #${id}`);
+  }
+  assert(ui.includes("async function wfRequest("), "Missing MA-13 wfRequest helper");
+  assert(ui.includes("async function wfPreview("), "Missing MA-13 wfPreview helper");
+  assert(ui.includes("async function wfConfirm("), "Missing MA-13 wfConfirm helper");
+  assert(ui.includes("async function wfDecide("), "Missing MA-13 wfDecide helper");
+  assert(ui.includes("async function wfReconcile("), "Missing MA-13 wfReconcile helper");
+  assert(ui.includes("async function wfResume("), "Missing MA-13 wfResume helper");
+
+  // MA-14 Optional Local ComfyUI UI DOM & rollback controls
+  for (const id of [
+    "miko-comfyui", "miko-cf-rollback", "miko-cf-unresolved-alert", "miko-cf-unresolved-text", "miko-cf-reconcile-btn",
+    "miko-cf-config-wrap", "miko-cf-enabled", "miko-cf-host", "miko-cf-port", "miko-cf-checkpoint",
+    "miko-cf-save-btn", "miko-cf-check-btn", "miko-cf-calibrate-btn", "miko-cf-probe-box",
+    "miko-cf-page", "miko-cf-prompt", "miko-cf-steps", "miko-cf-cfg", "miko-cf-denoise", "miko-cf-preview-btn",
+    "miko-cf-disclosure-card", "miko-cf-disclosure-head", "miko-cf-disclosure-meta", "miko-cf-disclosure-remains",
+    "miko-cf-crop-img", "miko-cf-mask-img", "miko-cf-consent-chk", "miko-cf-start-btn", "miko-cf-cancel-preview-btn",
+    "miko-cf-job-card", "miko-cf-job-head", "miko-cf-job-meta", "miko-cf-out-wrap", "miko-cf-out-img",
+    "miko-cf-refresh-btn", "miko-cf-cancel-btn", "miko-cf-status",
+  ]) {
+    assert(ui.includes(`id="${id}"`), `Missing MA-14 DOM element #${id}`);
+  }
+  assert(ui.includes("async function cfRequest("), "Missing MA-14 cfRequest helper");
+  assert(ui.includes("async function cfCheckConnection("), "Missing MA-14 cfCheckConnection helper");
+  assert(ui.includes("async function cfPreviewTransfer("), "Missing MA-14 cfPreviewTransfer helper");
+  assert(ui.includes("async function cfStartConfirmed("), "Missing MA-14 cfStartConfirmed helper");
+  assert(ui.includes("async function cfReconcile("), "Missing MA-14 cfReconcile helper");
+
+  // MA-15 Artist, Visual QA (7 classes), Benchmark R03.5 & Full Workflow UI controls
+  for (const id of [
+    "redraw-neg-prompt-inp", "redraw-denoise-inp", "redraw-vision-hint-btn",
+    "redraw-artist-consent-chk", "redraw-artist-caps-note", "redraw-benchmark-btn",
+    "miko-qa-vision-chk", "miko-wf-opt-artist", "miko-wf-opt-update-memory",
+  ]) {
+    assert(ui.includes(`id="${id}"`), `Missing MA-15 DOM element #${id}`);
+  }
+  assert(ui.includes("async function aiRedrawRequestVisionHint("), "Missing MA-15 aiRedrawRequestVisionHint helper");
+  assert(ui.includes("async function aiRedrawRunBenchmark("), "Missing MA-15 aiRedrawRunBenchmark helper");
+}
+
 const watchdog=setTimeout(()=>{throw Error("UI test timeout");},15000);
-Promise.all([testSavedPage(), testMonitor(), testFolderRecovery(), testModelCatalogAndQwen4(), testEditor(), testChapterEditor(), testChapterFont(), testReadings(), testExtension(), testUiAccessibilityAndModals()]).then(()=>console.log("OK: SSE and polling, folder recovery, Qwen4 catalog, draft protection, editor, kana and kanji, chapter import and render, find, reports, extension, UI accessibility, modals, syntax and unique IDs")).catch(e=>{console.error(e);process.exitCode=1}).finally(()=>clearTimeout(watchdog));
+Promise.all([testMikoReadiness(), testMikoStory(), testSavedPage(), testMonitor(), testFolderRecovery(), testModelCatalogAndQwen4(), testEditor(), testChapterEditor(), testChapterFont(), testReadings(), testExtension(), testUiAccessibilityAndModals(), testAiRedrawManualMask()]).then(()=>console.log("OK: Miko readiness and chat, Story scopes, drafts and export, SSE and polling, folder recovery, Qwen4 catalog, draft protection, editor, AI Redraw & Smart/SFX/Upscale, kana and kanji, chapter import and render, find, reports, extension, UI accessibility, modals, syntax and unique IDs")).catch(e=>{console.error(e);process.exitCode=1}).finally(()=>clearTimeout(watchdog));

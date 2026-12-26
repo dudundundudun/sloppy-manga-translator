@@ -2,9 +2,10 @@ use crate::detectors::{
     box_iou, fuse_detections, RtDetrDetector, YoloBubbleDetector, YoloSegDetector,
 };
 use crate::filter::{
-    classify_filter_reason, is_hallucinated_ocr_text, is_likely_sfx_text,
-    is_oversized_unanchored_single_char_noise, is_punct_only, is_pure_sigh_text,
-    sanitize_nar_stutter, should_skip_sfx_block,
+    classify_filter_reason, classify_pre_filter_candidate, is_hallucinated_ocr_text,
+    is_likely_sfx_text, is_oversized_unanchored_single_char_noise, is_punct_only,
+    is_pure_sigh_text, sanitize_nar_stutter, should_skip_sfx_block, OcrCandidateKind,
+    OcrPreFilterCandidate,
 };
 use crate::nar::{NarError, NarRecognizer};
 use crate::preprocess::crop_with_padding;
@@ -72,7 +73,151 @@ pub struct OcrPageResult {
     pub width: u32,
     pub height: u32,
     pub blocks: Vec<TextBlock>,
+    /// MA-12.1: Pre-filter candidates (large SFX / free text) separated before dialogue filters
+    /// discard them, without altering `blocks`.
+    #[serde(default)]
+    pub candidates: Vec<OcrPreFilterCandidate>,
     pub timings: OcrTimings,
+}
+
+/// Converts OCR pre-filter candidates into shared `miko_core::RedrawCandidate` entries.
+pub fn ocr_candidates_to_redraw(
+    candidates: &[OcrPreFilterCandidate],
+    page_w: u32,
+    page_h: u32,
+) -> Vec<miko_core::RedrawCandidate> {
+    let mut out = Vec::with_capacity(candidates.len());
+    for c in candidates {
+        let x0 = c.bbox[0].clamp(0, page_w as i32) as u32;
+        let y0 = c.bbox[1].clamp(0, page_h as i32) as u32;
+        let x1 = c.bbox[2].clamp(x0 as i32, page_w as i32) as u32;
+        let y1 = c.bbox[3].clamp(y0 as i32, page_h as i32) as u32;
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let kind = match c.kind {
+            OcrCandidateKind::LargeSfx => miko_core::RedrawCandidateKind::LargeSfx,
+            OcrCandidateKind::FreeText => miko_core::RedrawCandidateKind::FreeText,
+        };
+        let rect = [x0, y0, x1, y1];
+        out.push(miko_core::RedrawCandidate {
+            id: miko_core::make_redraw_candidate_id(kind, &c.source, rect),
+            kind,
+            reason: c.reason.clone(),
+            source: c.source.clone(),
+            rect,
+            state: miko_core::RedrawCandidateState::Proposed,
+            confidence: c.confidence,
+            ocr_text: (!c.ocr_text.is_empty()).then(|| c.ocr_text.clone()),
+            requires_adult_manual_confirm: false,
+            speculative_reconstruction: false,
+            crosses_strip_seam: c.crosses_strip_seam,
+            sfx_protect_suggested: c.sfx_protect_suggested,
+            art_class_hint: None,
+        });
+    }
+    out
+}
+
+/// Pure deterministic MA-12.1 separation helper: splits raw recognized detections into
+/// translatable dialogue blocks (unchanged rules) and pre-filter candidates (SFX / free text)
+/// BEFORE filtering discards them.
+pub fn separate_candidates_before_filter(
+    items: &[(crate::detectors::BubbleDetection, String)],
+    page_w: u32,
+    page_h: u32,
+    opts: &OcrOptions,
+) -> (Vec<TextBlock>, Vec<OcrPreFilterCandidate>) {
+    let mode_lc = opts.text_filter_mode.trim().to_ascii_lowercase();
+    let mut blocks = Vec::new();
+    let mut pre_candidates = Vec::new();
+
+    for (det, recognized) in items {
+        let trimmed = recognized.trim();
+        if trimmed.is_empty() || is_punct_only(trimmed) {
+            continue;
+        }
+        let seam = crate::strips::crosses_strip_seam(det.bbox, page_w, page_h);
+        let mut dropped_reason: Option<&str> = None;
+
+        if opts.skip_sfx
+            && should_skip_sfx_block(
+                trimmed,
+                det.bbox,
+                det.is_free_text,
+                det.has_enclosing_frame,
+                det.confidence,
+            )
+        {
+            dropped_reason = Some("skip_sfx");
+        } else if opts.skip_sighs && det.is_free_text && is_pure_sigh_text(trimmed) {
+            dropped_reason = Some("skip_sighs");
+        } else {
+            let is_confirmed_bubble = !det.is_free_text
+                && det.has_enclosing_frame
+                && (det.confidence >= 0.42
+                    || det.bubble_polygon.is_some()
+                    || det.confirmed_by_two_detectors);
+            if mode_lc == "dialogue_only"
+                && !is_confirmed_bubble
+                && det.bubble_polygon.is_none()
+                && is_likely_sfx_text(trimmed)
+            {
+                dropped_reason = Some("dialogue_only_sfx");
+            } else if let Some(fr) = classify_filter_reason(
+                trimmed,
+                det.is_free_text,
+                &opts.text_filter_mode,
+                opts.min_text_length,
+                det.confidence,
+                det.has_enclosing_frame,
+            ) {
+                dropped_reason = Some(if fr.code == "free_text" {
+                    "free_text"
+                } else {
+                    "filtered"
+                });
+            }
+        }
+
+        if let Some(cand) = classify_pre_filter_candidate(
+            trimmed,
+            det.bbox,
+            det.text_bbox,
+            det.is_free_text,
+            det.has_enclosing_frame,
+            det.bubble_polygon.is_some(),
+            det.confidence,
+            dropped_reason,
+            seam,
+        ) {
+            if !pre_candidates
+                .iter()
+                .any(|prev: &OcrPreFilterCandidate| box_iou(prev.bbox, cand.bbox) > 0.55)
+            {
+                pre_candidates.push(cand);
+            }
+        }
+
+        if dropped_reason.is_some() {
+            continue;
+        }
+        let mut blk = TextBlock {
+            id: (blocks.len() + 1) as i64,
+            bbox: det.bbox,
+            clean_bbox: Some(det.bbox),
+            text_bbox: det.text_bbox.or(Some(det.bbox)),
+            bubble_polygon: det.bubble_polygon.clone(),
+            confidence: det.confidence,
+            original_text: trimmed.to_string(),
+            is_free_text: det.is_free_text,
+            ..Default::default()
+        };
+        normalize_clean_bbox(&mut blk);
+        blocks.push(blk);
+    }
+
+    (blocks, pre_candidates)
 }
 
 /// Полный нативный GPU OCR-движок на Rust (`RT-DETR-v2 + YOLOv8m + YOLO26s-seg + manga-ocr-nar-small`).
@@ -205,9 +350,18 @@ impl RustOcrEngine {
             .map(|d| d.bbox)
             .collect();
         let mut blocks: Vec<TextBlock> = Vec::new();
+        let mut pre_filter_candidates: Vec<OcrPreFilterCandidate> = Vec::new();
         let mut candidates = spare.finish();
         sort_detections_reading_order(&mut candidates, opts.rtl);
         let mut ordered = fused.clone();
+        let mut push_pre_candidate = |cand: OcrPreFilterCandidate| {
+            if !pre_filter_candidates
+                .iter()
+                .any(|prev| box_iou(prev.bbox, cand.bbox) > 0.55)
+            {
+                pre_filter_candidates.push(cand);
+            }
+        };
         for mut det in fused {
             // Если YOLO26s-seg не нашёл полигон баббла, отбрасываем слабые одиночные срабатывания
             // (убирает галлюцинации по лицам `112.webp #7 "ドる"` с conf=0.41 и т.п.),
@@ -240,10 +394,37 @@ impl RustOcrEngine {
                 }
             }
             if det.is_free_text {
-                if !allow_free_pass {
-                    continue;
-                }
-                if !opts.detect_free_text && det.confidence < 0.45 {
+                let skip_free_dialogue =
+                    !allow_free_pass || (!opts.detect_free_text && det.confidence < 0.45);
+                if skip_free_dialogue {
+                    // MA-12.1: Capture free-text / large SFX candidate before skipping from dialogue
+                    let bw = det.bbox[2] - det.bbox[0];
+                    let bh = det.bbox[3] - det.bbox[1];
+                    if det.confidence >= 0.40 && bw >= 24 && bh >= 24 {
+                        let raw_crop = crop_bubble_for_ocr(img, det.bbox, 0, None);
+                        let (has_ink, ink_px) = has_meaningful_ink(&raw_crop, true);
+                        if has_ink {
+                            let padded_crop = crop_bubble_for_ocr(img, det.bbox, 8, None);
+                            if let Ok(rec) = recognize_nar_adaptive(&mut self.nar, &padded_crop) {
+                                if !is_hallucinated_ocr_text(&rec, ink_px, true) {
+                                    let seam = crate::strips::crosses_strip_seam(det.bbox, w, h);
+                                    if let Some(cand) = classify_pre_filter_candidate(
+                                        &rec,
+                                        det.bbox,
+                                        det.text_bbox,
+                                        true,
+                                        false,
+                                        false,
+                                        det.confidence,
+                                        Some("free_text_mode"),
+                                        seam,
+                                    ) {
+                                        push_pre_candidate(cand);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
             }
@@ -328,6 +509,7 @@ impl RustOcrEngine {
             ) {
                 continue;
             }
+            let crosses_seam = crate::strips::crosses_strip_seam(det.bbox, w, h);
             if opts.skip_sfx
                 && should_skip_sfx_block(
                     &recognized,
@@ -337,9 +519,35 @@ impl RustOcrEngine {
                     det.confidence,
                 )
             {
+                if let Some(cand) = classify_pre_filter_candidate(
+                    &recognized,
+                    det.bbox,
+                    Some(tight_tb),
+                    det.is_free_text,
+                    det.has_enclosing_frame,
+                    det.bubble_polygon.is_some(),
+                    det.confidence,
+                    Some("skip_sfx"),
+                    crosses_seam,
+                ) {
+                    push_pre_candidate(cand);
+                }
                 continue;
             }
             if opts.skip_sighs && det.is_free_text && is_pure_sigh_text(&recognized) {
+                if let Some(cand) = classify_pre_filter_candidate(
+                    &recognized,
+                    det.bbox,
+                    Some(tight_tb),
+                    det.is_free_text,
+                    det.has_enclosing_frame,
+                    det.bubble_polygon.is_some(),
+                    det.confidence,
+                    Some("skip_sighs"),
+                    crosses_seam,
+                ) {
+                    push_pre_candidate(cand);
+                }
                 continue;
             }
             let is_confirmed_bubble = !det.is_free_text
@@ -352,20 +560,62 @@ impl RustOcrEngine {
                 && det.bubble_polygon.is_none()
                 && is_likely_sfx_text(&recognized)
             {
+                if let Some(cand) = classify_pre_filter_candidate(
+                    &recognized,
+                    det.bbox,
+                    Some(tight_tb),
+                    det.is_free_text,
+                    det.has_enclosing_frame,
+                    det.bubble_polygon.is_some(),
+                    det.confidence,
+                    Some("dialogue_only_sfx"),
+                    crosses_seam,
+                ) {
+                    push_pre_candidate(cand);
+                }
                 continue;
             }
 
-            if classify_filter_reason(
+            if let Some(fr) = classify_filter_reason(
                 &recognized,
                 det.is_free_text,
                 &opts.text_filter_mode,
                 opts.min_text_length,
                 det.confidence,
                 det.has_enclosing_frame,
-            )
-            .is_some()
-            {
+            ) {
+                if let Some(cand) = classify_pre_filter_candidate(
+                    &recognized,
+                    det.bbox,
+                    Some(tight_tb),
+                    det.is_free_text,
+                    det.has_enclosing_frame,
+                    det.bubble_polygon.is_some(),
+                    det.confidence,
+                    Some(fr.code.as_str()),
+                    crosses_seam,
+                ) {
+                    push_pre_candidate(cand);
+                }
                 continue;
+            }
+
+            // Also register large free-text SFX candidates even when kept in `all` mode
+            // so the artist can protect or localize them cleanly.
+            if det.is_free_text {
+                if let Some(cand) = classify_pre_filter_candidate(
+                    &recognized,
+                    det.bbox,
+                    Some(tight_tb),
+                    det.is_free_text,
+                    det.has_enclosing_frame,
+                    det.bubble_polygon.is_some(),
+                    det.confidence,
+                    None,
+                    crosses_seam,
+                ) {
+                    push_pre_candidate(cand);
+                }
             }
 
             let mut blk = TextBlock {
@@ -456,6 +706,7 @@ impl RustOcrEngine {
             width: w,
             height: h,
             blocks,
+            candidates: pre_filter_candidates,
             timings: OcrTimings {
                 detect_ms,
                 seg_ms,

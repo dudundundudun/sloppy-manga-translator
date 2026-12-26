@@ -1,12 +1,10 @@
 //! Chapter text exchange. The chapter fingerprint binds edits to the exported
 //! revisions. page_store rechecks each source and revision at publication.
 use crate::{
-    folder_job::{
-        collect_folder_images, file_stamp_ns, natural_cmp, output_dir_for_folder,
-        unwrap_source_folder,
-    },
+    folder_job::{collect_folder_images, natural_cmp, output_dir_for_folder, unwrap_source_folder},
     page_store as store, AppState,
 };
+pub(crate) mod snapshot;
 use axum::{
     extract::{Query, State},
     http::StatusCode,
@@ -325,12 +323,22 @@ pub async fn render_folder(
         let mut rendered=0;
         let mut failures=Vec::new();
         for page in chapter.pages {
-            if page.meta["pending_review_ids"].as_array().is_some_and(|v|!v.is_empty()) ||
-                !page.blocks.iter().any(|b|!b.is_deleted&&!b.translated_text.trim().is_empty()){continue}
-            let name=page.name.clone();
-            match render(&st,&chapter.src,&chapter.out,&chapter.lang,page,Some(&cfg)){
-                Ok(())=>rendered+=1,
-                Err(e)=>failures.push(json!({"page":name,"detail":e})),
+            let has_layers = crate::redraw_store::page_has_layers(&page.meta);
+            let has_text = page
+                .blocks
+                .iter()
+                .any(|b| !b.is_deleted && !b.translated_text.trim().is_empty());
+            if page.meta["pending_review_ids"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty())
+                || (!has_text && !has_layers)
+            {
+                continue;
+            }
+            let name = page.name.clone();
+            match render(&st, &chapter.src, &chapter.out, &chapter.lang, page, Some(&cfg)) {
+                Ok(()) => rendered += 1,
+                Err(e) => failures.push(json!({"page":name,"detail":e})),
             }
         }
         let status=if failures.is_empty(){"ok"}else if rendered>0{"partial"}else{"error"};
@@ -362,17 +370,23 @@ fn render(
     let cfg = style_override
         .cloned()
         .unwrap_or_else(|| st.config.read().unwrap_or_else(|e| e.into_inner()).clone());
-    let clean = {
-        let blocks_for_clean = page.blocks.clone();
+    let prepared = {
         let mut clean_opts = crate::translation::clean_options(&cfg.pipeline_mode, true);
         clean_opts.shrink_cuda_arena = true;
-        let src_str = source.to_string_lossy().to_string();
-        let mtime = file_stamp_ns(&source);
-        st.with_cleaner_engine("Книга главы · очистка", move |eng| {
-            eng.clean_image(&rgb, &blocks_for_clean, &clean_opts, Some(&src_str), mtime)
-                .map_err(|e| e.to_string())
-        })?
+        crate::redraw_store::prepare_page_canvas(
+            st,
+            "Книга главы · очистка",
+            Some(&source),
+            Some(out),
+            Some(&page.meta),
+            &rgb,
+            &page.blocks,
+            clean_opts,
+        )?
     };
+    let page_sfx_layers = crate::redraw_store::parse_page_sfx_layers(&page.meta);
+    let page_sfx_excl: Vec<miko_core::SfxExclusionRect> =
+        serde_json::from_value(page.meta["sfx_exclusions"].clone()).unwrap_or_default();
     if let Some(cfg) = style_override {
         page.meta = json!({"default_font":cfg.default_font,"min_font_size":cfg.min_font_size,
             "max_font_size":cfg.max_font_size,"font_scale_pct":cfg.font_scale_pct,
@@ -383,26 +397,40 @@ fn render(
     if let Some(font) = m["default_font"].as_str() {
         style.default_font = font.to_owned()
     }
-    let render = st
+    let min_fs = m["min_font_size"]
+        .as_i64()
+        .unwrap_or(cfg.min_font_size as i64) as i32;
+    let max_fs = m["max_font_size"]
+        .as_i64()
+        .unwrap_or(cfg.max_font_size as i64) as i32;
+    let scale_pct = m["font_scale_pct"]
+        .as_u64()
+        .unwrap_or(cfg.font_scale_pct as u64) as u32;
+    let uppercase = m["uppercase"].as_bool().unwrap_or(cfg.uppercase);
+    let overflow_mode = m["overflow_mode"]
+        .as_str()
+        .unwrap_or(&cfg.overflow_mode)
+        .to_owned();
+    let typo_sig = json!({
+        "font": style.default_font,
+        "min": min_fs,
+        "max": max_fs,
+        "scale": scale_pct,
+        "upper": uppercase,
+        "ovf": overflow_mode,
+    });
+    let (render, _) = st
         .renderer
-        .render_page(
-            &clean.cleaned,
+        .render_page_with_sfx(
+            &prepared.canvas,
             &mut page.blocks,
+            &page_sfx_layers,
             &RenderOptions {
-                min_font_size: m["min_font_size"]
-                    .as_i64()
-                    .unwrap_or(cfg.min_font_size as i64) as i32,
-                max_font_size: m["max_font_size"]
-                    .as_i64()
-                    .unwrap_or(cfg.max_font_size as i64) as i32,
-                font_scale_pct: m["font_scale_pct"]
-                    .as_u64()
-                    .unwrap_or(cfg.font_scale_pct as u64) as _,
-                uppercase: m["uppercase"].as_bool().unwrap_or(cfg.uppercase),
-                overflow_mode: m["overflow_mode"]
-                    .as_str()
-                    .unwrap_or(&cfg.overflow_mode)
-                    .to_owned(),
+                min_font_size: min_fs,
+                max_font_size: max_fs,
+                font_scale_pct: scale_pct,
+                uppercase,
+                overflow_mode,
                 default_font_path: style.resolve_default_font_path(&st.base_dir),
             },
         )
@@ -414,6 +442,15 @@ fn render(
         }
     }
     data["target_lang"] = json!(lang);
+    data["source_sha256"] = json!(prepared.source_sha256);
+    data["composite_hash"] = json!(prepared.composite_hash);
+    data["final_render_key"] = json!(crate::redraw_store::compute_final_render_key_with_sfx(
+        &prepared.composite_hash,
+        &page.blocks,
+        &typo_sig,
+        &page_sfx_excl,
+        &page_sfx_layers,
+    ));
     store::publish(
         &source,
         &dest,
@@ -669,4 +706,395 @@ pub async fn proofread(
     v["suggested_count"] = json!(count);
     v["checked_count"] = json!(checked);
     Ok(Json(v))
+}
+
+/// Чистый `dry_run` поиска и замены по разрешённым страницам с поддержкой индивидуальных исключений
+/// (`exclude_keys` формата `"<page>#<block_id>"`) и вычислением стабильного `preview_id` (MA-06.3).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn preview_replace_scoped(
+    st: &AppState,
+    folder: &str,
+    lang: &str,
+    allowed_pages: &[String],
+    find_text: &str,
+    replace_text: &str,
+    match_case: bool,
+    search_in: &str,
+    exclude_keys: &HashSet<String>,
+) -> Result<Value> {
+    if find_text.is_empty() {
+        return Err(bad("Пустая строка поиска"));
+    }
+    let orig = match search_in {
+        "original" => true,
+        "translated" | "translation" => false,
+        _ => return Err(bad("Неизвестное поле поиска")),
+    };
+    let re = regex::RegexBuilder::new(&regex::escape(find_text))
+        .case_insensitive(!match_case)
+        .build()
+        .map_err(bad)?;
+    let chapter = Chapter::open(st, folder, Some(lang))?;
+    let allowed_set: HashSet<&str> = allowed_pages.iter().map(String::as_str).collect();
+    let mut all_matches = Vec::new();
+    let mut active_matches = Vec::new();
+    let mut excluded_matches = Vec::new();
+    let mut page_revisions = std::collections::BTreeMap::<String, u64>::new();
+    let mut all_blocks = Vec::new();
+
+    for p in &chapter.pages {
+        if !allowed_set.is_empty() && !allowed_set.contains(p.name.as_str()) {
+            continue;
+        }
+        all_blocks.extend(p.blocks.iter().cloned());
+        for b in p.blocks.iter().filter(|b| !b.is_deleted) {
+            let from = if orig {
+                &b.original_text
+            } else {
+                &b.translated_text
+            };
+            let to = re
+                .replace_all(from, regex::NoExpand(replace_text))
+                .into_owned();
+            if to == *from {
+                continue;
+            }
+            let key = format!("{}#{}", p.name, b.id);
+            let is_excluded = exclude_keys.contains(&key);
+            let item = json!({
+                "key": key,
+                "page": p.name,
+                "page_index": p.index,
+                "block_id": b.id,
+                "revision": p.rev,
+                "field": if orig { "original" } else { "translated" },
+                "original_text": b.original_text,
+                "before": from,
+                "after": to,
+                "excluded": is_excluded,
+            });
+            if is_excluded {
+                excluded_matches.push(item.clone());
+            } else {
+                page_revisions.insert(p.name.clone(), p.rev);
+                active_matches.push(item.clone());
+            }
+            all_matches.push(item);
+        }
+    }
+
+    let preview_id = hex::encode(Sha256::digest(
+        serde_json::to_vec(&(&chapter.header, &active_matches)).map_err(failed)?,
+    ));
+    let affected_pages: Vec<Value> = page_revisions
+        .iter()
+        .map(|(page, rev)| json!({"page": page, "expected_revision": rev}))
+        .collect();
+    let cfg = st.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let glossary = crate::translation::glossary(st, &cfg, Some(&chapter.src), &[]);
+    let ambiguous_names = miko_translator::detect_ambiguous_names(&glossary, &all_blocks);
+
+    Ok(json!({
+        "status": "ok",
+        "dry_run": true,
+        "header": chapter.header,
+        "preview_id": preview_id,
+        "total_matches": all_matches.len(),
+        "active_matches_count": active_matches.len(),
+        "excluded_matches_count": excluded_matches.len(),
+        "matches": all_matches,
+        "active_matches": active_matches,
+        "excluded_matches": excluded_matches,
+        "affected_pages": affected_pages,
+        "page_revisions": page_revisions,
+        "glossary_digest": crate::translation::glossary_digest(st, &cfg, Some(&chapter.src)),
+        "ambiguous_names": ambiguous_names,
+    }))
+}
+
+/// Один элемент подтверждённой пакетной правки или вычитки (MA-06.3–06.4).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ScopedBlockEdit {
+    pub page: String,
+    pub block_id: i64,
+    pub expected_revision: u64,
+    pub before_text: String,
+    pub after_text: String,
+    #[serde(default)]
+    pub is_original: bool,
+}
+
+/// Вычисляет детерминированный `preview_id` для набора редакторских правок (вычитка / замена).
+pub(crate) fn compute_edits_preview_id(
+    st: &AppState,
+    folder: &str,
+    lang: &str,
+    edits: &[ScopedBlockEdit],
+) -> Result<(String, HashMap<String, u64>)> {
+    let chapter = Chapter::open(st, folder, Some(lang))?;
+    let mut revs = HashMap::new();
+    let mut normalized = Vec::new();
+    for e in edits {
+        let page = chapter
+            .pages
+            .iter()
+            .find(|p| p.name == e.page)
+            .ok_or_else(|| bad(format!("Страница {} не найдена в манифесте", e.page)))?;
+        if page.rev != e.expected_revision {
+            return Err(conflict());
+        }
+        let blk = page
+            .blocks
+            .iter()
+            .find(|b| b.id == e.block_id && !b.is_deleted)
+            .ok_or_else(|| bad(format!("Реплика #{} на {} не найдена", e.block_id, e.page)))?;
+        let cur = if e.is_original {
+            &blk.original_text
+        } else {
+            &blk.translated_text
+        };
+        if cur != &e.before_text {
+            return Err(conflict());
+        }
+        revs.insert(e.page.clone(), page.rev);
+        normalized.push(json!({
+            "page": e.page,
+            "block_id": e.block_id,
+            "revision": page.rev,
+            "is_original": e.is_original,
+            "before": e.before_text,
+            "after": e.after_text,
+        }));
+    }
+    let preview_id = hex::encode(Sha256::digest(
+        serde_json::to_vec(&(&chapter.header, &normalized)).map_err(failed)?,
+    ));
+    Ok((preview_id, revs))
+}
+
+/// Публикует подтверждённый набор правок постранично через `page_store`, проверяя `expected_revision`
+/// каждой страницы независимо: конфликт на одной странице оставляет её в `failed_pages`, не блокируя
+/// публикацию остальных (X01 / X11 / MA-06.4).
+pub(crate) async fn apply_scoped_edits(
+    st: Arc<AppState>,
+    folder: &str,
+    lang: &str,
+    allowed_pages: &[String],
+    edits: &[ScopedBlockEdit],
+    reviewed: bool,
+) -> Result<Value> {
+    let start = Instant::now();
+    let (src, out) = paths(&st, folder, lang)?;
+    let manifest = store::read(&out).map_err(failed)?;
+    if manifest["target_lang"]
+        .as_str()
+        .is_some_and(|l| !l.eq_ignore_ascii_case(lang))
+    {
+        return Err(conflict());
+    }
+    let allowed_set: HashSet<&str> = allowed_pages.iter().map(String::as_str).collect();
+    let mut by_page: std::collections::BTreeMap<String, Vec<&ScopedBlockEdit>> =
+        std::collections::BTreeMap::new();
+    for e in edits {
+        if !allowed_set.is_empty() && !allowed_set.contains(e.page.as_str()) {
+            return Err(error(
+                StatusCode::FORBIDDEN,
+                "Страница выходит за пределы открытой области",
+            ));
+        }
+        by_page.entry(e.page.clone()).or_default().push(e);
+    }
+
+    let mut succeeded_pages = Vec::new();
+    let mut failed_pages = Vec::new();
+    let mut updated_blocks = 0usize;
+
+    for (page_name, page_edits) in by_page {
+        let Some(expected_rev) = page_edits.first().map(|e| e.expected_revision) else {
+            continue;
+        };
+        if page_edits
+            .iter()
+            .any(|e| e.expected_revision != expected_rev)
+        {
+            failed_pages.push(json!({
+                "page": page_name,
+                "conflict": true,
+                "detail": "Несогласованная expected_revision внутри страницы",
+            }));
+            continue;
+        }
+        let source_path = src.join(&page_name);
+        let dest_path = out.join(&page_name);
+        if source_path.file_name().and_then(|x| x.to_str()) != Some(page_name.as_str())
+            || !source_path.is_file()
+        {
+            failed_pages.push(json!({
+                "page": page_name,
+                "conflict": true,
+                "detail": "Исходный файл страницы изменился или отсутствует",
+            }));
+            continue;
+        }
+        if !st.allowed_roots.is_within_allowed_roots(&source_path) {
+            failed_pages.push(json!({
+                "page": page_name,
+                "conflict": false,
+                "detail": "Путь вне разрешённых папок",
+            }));
+            continue;
+        }
+        let live_rev = match store::edit_snapshot(&source_path, &dest_path, Some(expected_rev)) {
+            Ok(r) => r,
+            Err(e) => {
+                failed_pages.push(json!({
+                    "page": page_name,
+                    "conflict": e.starts_with("Конфликт"),
+                    "detail": e,
+                }));
+                continue;
+            }
+        };
+        let live_manifest = match store::read(&out) {
+            Ok(m) => m,
+            Err(e) => {
+                failed_pages.push(json!({
+                    "page": page_name,
+                    "conflict": false,
+                    "detail": e.to_string(),
+                }));
+                continue;
+            }
+        };
+        let Some(meta) = live_manifest["pages"].get(&page_name).cloned() else {
+            failed_pages.push(json!({
+                "page": page_name,
+                "conflict": true,
+                "detail": "Страница отсутствует в манифесте",
+            }));
+            continue;
+        };
+        let mut blocks: Vec<TextBlock> = match serde_json::from_value(meta["blocks"].clone()) {
+            Ok(b) => b,
+            Err(e) => {
+                failed_pages.push(json!({
+                    "page": page_name,
+                    "conflict": false,
+                    "detail": e.to_string(),
+                }));
+                continue;
+            }
+        };
+        let mut mismatch: Option<String> = None;
+        let mut applied_here = 0usize;
+        for e in &page_edits {
+            let Some(blk) = blocks
+                .iter_mut()
+                .find(|b| b.id == e.block_id && !b.is_deleted)
+            else {
+                mismatch = Some(format!(
+                    "Конфликт: реплика #{} больше не существует",
+                    e.block_id
+                ));
+                break;
+            };
+            let current = if e.is_original {
+                &blk.original_text
+            } else {
+                &blk.translated_text
+            };
+            if current != &e.before_text {
+                mismatch = Some(format!(
+                    "Конфликт: текст реплики #{} изменился до подтверждения",
+                    e.block_id
+                ));
+                break;
+            }
+            if e.is_original {
+                blk.original_text = e.after_text.clone();
+            } else {
+                blk.translated_text = e.after_text.clone();
+                blk.translation_local |= reviewed;
+            }
+            applied_here += 1;
+        }
+        if let Some(detail) = mismatch {
+            failed_pages.push(json!({
+                "page": page_name,
+                "conflict": true,
+                "detail": detail,
+            }));
+            continue;
+        }
+        let stamp = store::stamp(&source_path);
+        let page_obj = Page {
+            index: 0,
+            name: page_name.clone(),
+            rev: live_rev,
+            stamp,
+            blocks: blocks.clone(),
+            meta,
+        };
+        let st_c = st.clone();
+        let src_c = src.clone();
+        let out_c = out.clone();
+        let lang_c = lang.to_string();
+        match tokio::task::spawn_blocking(move || {
+            render(&st_c, &src_c, &out_c, &lang_c, page_obj, None)
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r)
+        {
+            Ok(()) => {
+                let new_rev = store::read(&out)
+                    .ok()
+                    .and_then(|m| m["pages"].get(&page_name).map(store::revision))
+                    .unwrap_or(live_rev + 1);
+                updated_blocks += applied_here;
+                succeeded_pages.push(json!({
+                    "page": page_name,
+                    "previous_revision": live_rev,
+                    "revision": new_rev,
+                    "updated_blocks": applied_here,
+                    "blocks": blocks,
+                }));
+            }
+            Err(e) => {
+                failed_pages.push(json!({
+                    "page": page_name,
+                    "conflict": e.starts_with("Конфликт"),
+                    "detail": e,
+                }));
+            }
+        }
+    }
+
+    let status = if failed_pages.is_empty() {
+        "ok"
+    } else if succeeded_pages.is_empty() {
+        "error"
+    } else {
+        "partial"
+    };
+    let data = json!({
+        "status": status,
+        "succeeded_pages": succeeded_pages,
+        "failed_pages": failed_pages,
+        "rerendered_pages_count": succeeded_pages.len(),
+        "updated_blocks_count": updated_blocks,
+        "processing_time_sec": start.elapsed().as_secs_f64(),
+    });
+    if status == "error" {
+        let code = if failed_pages
+            .iter()
+            .all(|f| f["conflict"].as_bool() == Some(true))
+        {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        return Err((code, Json(data)));
+    }
+    Ok(data)
 }

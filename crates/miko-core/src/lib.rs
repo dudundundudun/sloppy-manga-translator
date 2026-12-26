@@ -4,10 +4,15 @@ pub mod security;
 pub mod storage;
 
 pub use models::{
-    clip_polygon_to_rect, complete_romaji, has_cjk_kana_or_hangul, is_cjk_kana_or_hangul_char,
-    is_text_already_in_target_lang, is_translation_effectively_unchanged, normalize_clean_bbox,
-    polygon_area_abs, AppConfig, AutoFixRaw, CanonOverride, FolderJobState, GlossaryEntry,
-    MaskStroke, TextBlock,
+    clip_polygon_to_rect, complete_romaji, compute_l8_pixels_sha256,
+    compute_predecessor_chain_sha256, compute_rgb_pixels_sha256, compute_sfx_exclusion_hash,
+    compute_sfx_layers_hash, has_cjk_kana_or_hangul, is_cjk_kana_or_hangul_char,
+    is_text_already_in_target_lang, is_translation_effectively_unchanged, make_redraw_candidate_id,
+    normalize_clean_bbox, polygon_area_abs, sanitize_layer_params, suggested_sfx_exclusions,
+    validate_comfyui_checkpoint_id, validate_comfyui_endpoint, validate_redraw_artifact_name,
+    AppConfig, AutoFixRaw, CanonOverride, CleanBaseRef, FolderJobState, GlossaryEntry, MaskStroke,
+    RedrawCandidate, RedrawCandidateKind, RedrawCandidateState, RedrawLayerRef, SfxExclusionRect,
+    SfxLayerItem, SfxOutcome, TextBlock,
 };
 pub use security::{
     is_blocked_ip, is_filesystem_root, is_trusted_host_header, is_trusted_local_origin,

@@ -390,4 +390,96 @@ impl AnimeLamaInpainter {
         }
         Ok(())
     }
+
+    /// Вычисляет кандидат ретуши на независимом буфере для контекстного кропа `context_rect`
+    /// с рабочей маской `mask_g` (размера `cw * ch`, `0`/`255`).
+    /// Не модифицирует `base`; возвращает `(crop_rgb, scale_x, scale_y)` для обратного преобразования R03.
+    pub fn inpaint_candidate_crop(
+        &mut self,
+        base: &RgbImage,
+        context_rect: [i32; 4],
+        mask_g: &[u8],
+    ) -> Result<(Vec<u8>, f64, f64), OrtError> {
+        let (pw, ph) = base.dimensions();
+        let rx0 = context_rect[0].clamp(0, pw as i32);
+        let ry0 = context_rect[1].clamp(0, ph as i32);
+        let rx1 = context_rect[2].clamp(rx0, pw as i32);
+        let ry1 = context_rect[3].clamp(ry0, ph as i32);
+        let cw = (rx1 - rx0) as usize;
+        let ch = (ry1 - ry0) as usize;
+        let mut out = vec![0u8; cw * ch * 3];
+        if cw == 0 || ch == 0 || mask_g.len() < cw * ch {
+            return Ok((out, 1.0, 1.0));
+        }
+
+        let pwi = pw as usize;
+        let phi = ph as usize;
+        let raw_page = base.as_raw();
+        for ry in 0..ch {
+            let py = (ry0 as usize) + ry;
+            let src_off = (py * pwi + (rx0 as usize)) * 3;
+            let dst_off = ry * cw * 3;
+            out[dst_off..dst_off + cw * 3].copy_from_slice(&raw_page[src_off..src_off + cw * 3]);
+        }
+
+        if !mask_g[..cw * ch].iter().any(|&v| v > 0) {
+            return Ok((out, 1.0, 1.0));
+        }
+
+        if cw <= LAMA_SIZE && ch <= LAMA_SIZE {
+            let plane = LAMA_SIZE * LAMA_SIZE;
+            let wx0 = rx0 - ((LAMA_SIZE as i32 - cw as i32) / 2);
+            let wy0 = ry0 - ((LAMA_SIZE as i32 - ch as i32) / 2);
+
+            let mut img_chw = vec![0.0f32; 3 * plane];
+            let mut mask_chw = vec![0.0f32; plane];
+            for ty in 0..LAMA_SIZE {
+                let py_i = wy0 + ty as i32;
+                let py_ref = reflect_idx(py_i as isize, phi);
+                let in_y = py_i >= ry0 && py_i < ry1;
+                for tx in 0..LAMA_SIZE {
+                    let px_i = wx0 + tx as i32;
+                    let px_ref = reflect_idx(px_i as isize, pwi);
+                    let src_idx = (py_ref * pwi + px_ref) * 3;
+                    let dst_idx = ty * LAMA_SIZE + tx;
+                    img_chw[dst_idx] = raw_page[src_idx] as f32 / 255.0;
+                    img_chw[plane + dst_idx] = raw_page[src_idx + 1] as f32 / 255.0;
+                    img_chw[2 * plane + dst_idx] = raw_page[src_idx + 2] as f32 / 255.0;
+
+                    if in_y && px_i >= rx0 && px_i < rx1 {
+                        let mx = (px_i - rx0) as usize;
+                        let my = (py_i - ry0) as usize;
+                        if mask_g[my * cw + mx] > 0 {
+                            mask_chw[dst_idx] = 1.0;
+                        }
+                    }
+                }
+            }
+
+            let pred = self.run_512(img_chw, mask_chw)?;
+            if pred.len() >= 3 * plane {
+                for ry in 0..ch {
+                    let ty = (ry0 + ry as i32 - wy0) as usize;
+                    for rx in 0..cw {
+                        let ci = ry * cw + rx;
+                        if mask_g[ci] > 0 {
+                            let tx = (rx0 + rx as i32 - wx0) as usize;
+                            let si = ty * LAMA_SIZE + tx;
+                            let di = ci * 3;
+                            out[di] = (pred[si].clamp(0.0, 1.0) * 255.0).round() as u8;
+                            out[di + 1] = (pred[plane + si].clamp(0.0, 1.0) * 255.0).round() as u8;
+                            out[di + 2] =
+                                (pred[2 * plane + si].clamp(0.0, 1.0) * 255.0).round() as u8;
+                        }
+                    }
+                }
+            }
+            return Ok((out, 1.0, 1.0));
+        }
+
+        self.inpaint_crop_rgb(&mut out, &mask_g[..cw * ch], cw, ch)?;
+        let scale_x = (LAMA_SIZE as f64) / (cw as f64);
+        let scale_y = (LAMA_SIZE as f64) / (ch as f64);
+        Ok((out, scale_x, scale_y))
+    }
 }

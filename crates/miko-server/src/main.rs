@@ -27,6 +27,18 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut base_dir: Option<PathBuf> = None;
     let mut open_browser: Option<bool> = None;
     let mut self_check = false;
+    let mut auto_setup = true;
+    let mut no_chat = false;
+    let mut no_reading = false;
+    let mut no_actions = false;
+    let mut no_editorial = false;
+    let mut no_vision = false;
+    let mut no_qa = false;
+    let mut no_memory = false;
+    let mut no_layers = false;
+    let mut no_smart = false;
+    let mut no_workflows = false;
+    let mut no_comfyui = false;
     let mut verify_onnx = None;
     let mut ocr_image: Option<PathBuf> = None;
     let mut clean_image: Option<PathBuf> = None;
@@ -67,6 +79,18 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "--no-browser" => {
                 open_browser = Some(false);
             }
+            "--no-auto-setup" => auto_setup = false,
+            "--no-ai-chat" => no_chat = true,
+            "--no-ai-reading" => no_reading = true,
+            "--no-ai-actions" => no_actions = true,
+            "--no-ai-editorial" => no_editorial = true,
+            "--no-ai-vision" => no_vision = true,
+            "--no-ai-qa" => no_qa = true,
+            "--no-ai-memory" => no_memory = true,
+            "--no-ai-layers" => no_layers = true,
+            "--no-ai-smart" => no_smart = true,
+            "--no-ai-workflows" => no_workflows = true,
+            "--no-ai-comfyui" => no_comfyui = true,
             "--package-inventory" => {
                 #[cfg(windows)]
                 let dirs = miko_ort::auto_discover_cuda_dll_dirs();
@@ -172,19 +196,91 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
 
     let canon_base = std::fs::canonicalize(&resolved_base).unwrap_or(resolved_base);
+    // canonicalize adds a verbatim prefix on Windows. Only normalize a local drive.
+    #[cfg(windows)]
+    let canon_base = if matches!(canon_base.components().next(), Some(std::path::Component::Prefix(p))
+        if matches!(p.kind(), std::path::Prefix::VerbatimDisk(_)))
+    {
+        PathBuf::from(
+            canon_base
+                .to_str()
+                .ok_or("Недопустимая папка студии")?
+                .trim_start_matches(r"\\?\"),
+        )
+    } else {
+        canon_base
+    };
+    miko_core::security::reject_unc_path(canon_base.to_str(), "base")?;
+    let delegated = (!self_check || verify_onnx.is_some())
+        && miko_server::device_process::reserve(verify_onnx.is_some())?;
     if let Some(mode) = verify_onnx {
-        miko_server::verification::verify(
-            &canon_base,
-            mode != "--verify-onnx-cpu",
-            mode == "--verify-onnx-cuda",
-        )?;
+        let verify = || {
+            miko_server::verification::verify(
+                &canon_base,
+                mode != "--verify-onnx-cpu",
+                mode == "--verify-onnx-cuda",
+            )
+        };
+        if delegated {
+            verify()?;
+        } else {
+            let db = miko_core::StudioDb::open(&canon_base.join(".miko/miko_studio.db"))?;
+            let id = db.operations.begin(
+                miko_core::storage::operations::Resource::Verify,
+                std::process::id(),
+            )?;
+            let result = verify();
+            use miko_core::storage::operations::Outcome;
+            db.operations.finish(
+                &id,
+                if result.is_ok() {
+                    Outcome::Done
+                } else {
+                    Outcome::Failed
+                },
+            )?;
+            result?;
+        }
         return Ok(());
     }
     let cfg_json_path = canon_base.join("config.json");
+    let state = AppState::init(canon_base)?;
+    if no_chat {
+        state.disable_chat();
+    }
+    if no_reading {
+        state.disable_reading();
+    }
+    if no_actions {
+        state.disable_actions();
+    }
+    if no_editorial {
+        state.disable_editorial();
+    }
+    if no_vision {
+        state.disable_vision();
+    }
+    if no_qa {
+        state.disable_qa();
+    }
+    if no_memory {
+        state.disable_memory();
+    }
+    if no_layers {
+        state.disable_layers_editor();
+    }
+    if no_smart {
+        state.disable_smart_redraw();
+    }
+    if no_workflows {
+        state.disable_workflows();
+    }
+    if no_comfyui {
+        state.disable_comfyui();
+    }
     if !cfg_json_path.exists() && !self_check {
         let _ = std::fs::write(&cfg_json_path, miko_server::EMBEDDED_CONFIG_EXAMPLE_JSON);
     }
-    let state = AppState::init(canon_base)?;
 
     if self_check {
         let ui_exists = state.base_dir.join("web_studio.html").exists()
@@ -203,6 +299,22 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return Ok(());
     }
 
+    let cli_lease = if ocr_image.is_some() || clean_image.is_some() {
+        let lease = state.translator.llamacpp().acquire_device("CLI ONNX").await;
+        lease.check_ready()?;
+        Some(lease)
+    } else {
+        None
+    };
+    let cli_work = cli_lease
+        .as_ref()
+        .map(|lease| {
+            lease.start(
+                miko_core::storage::operations::Resource::Onnx,
+                std::process::id(),
+            )
+        })
+        .transpose()?;
     if let Some(img_path) = ocr_image {
         let t_load = std::time::Instant::now();
         let mut engine = miko_ocr::RustOcrEngine::load(&state.base_dir, true)?;
@@ -237,6 +349,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     b.id, b.bbox, b.text_bbox, poly_pts, b.confidence, b.original_text
                 );
             }
+        }
+        if let Some(work) = cli_work {
+            work.finish(miko_core::storage::operations::Outcome::Done)?;
         }
         return Ok(());
     }
@@ -321,9 +436,13 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             cleaned_img.save(&op)?;
             println!("SAVED CLEANED -> {}", op.display());
         }
+        if let Some(work) = cli_work {
+            work.finish(miko_core::storage::operations::Outcome::Done)?;
+        }
         return Ok(());
     }
-
+    drop(cli_work);
+    drop(cli_lease);
     if let Some(img_path) = translate_image {
         let img_path = std::path::absolute(img_path)?;
         let input = std::fs::canonicalize(&img_path)?;
@@ -462,52 +581,58 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         });
     }
 
-    tokio::spawn(async move {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(std::time::Duration::from_millis(900))
-            .build()
-            .unwrap_or_default();
-        if client
-            .get("http://127.0.0.1:11434/api/tags")
-            .send()
-            .await
-            .is_err()
-        {
-            #[cfg(windows)]
+    if auto_setup && state.db.operations.current()?.is_none() {
+        tokio::spawn(async move {
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_millis(900))
+                .build()
+                .expect("loopback Ollama client");
+            if client
+                .get("http://127.0.0.1:11434/api/tags")
+                .send()
+                .await
+                .is_err()
             {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                let _ = std::process::Command::new("ollama")
-                    .arg("serve")
-                    .env("LLAMA_ARG_CTX_CHECKPOINTS", "0")
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .spawn();
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    let _ = std::process::Command::new("ollama")
+                        .arg("serve")
+                        .env("OLLAMA_HOST", "127.0.0.1:11434")
+                        .env("LLAMA_ARG_CTX_CHECKPOINTS", "0")
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn();
+                }
             }
-        }
-    });
+        });
 
-    let bg_state = state.clone();
-    tokio::spawn(async move {
-        let fonts_dir = bg_state.base_dir.join("fonts");
-        if !miko_server::fonts::has_cyrillic_custom_font(&fonts_dir) {
-            let base_ids: Vec<String> = miko_server::fonts::BASE_CYRILLIC_IDS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect();
-            let rep =
-                miko_server::fonts::download_and_install_fonts(&fonts_dir, Some(&base_ids), false)
-                    .await;
-            bg_state.refresh_fonts();
-            tracing::info!(
-                "Автозагрузка базовых манга-шрифтов: installed={:?}, skipped={:?}, failed={:?}",
-                rep.installed,
-                rep.skipped,
-                rep.failed
-            );
-        }
-    });
-
+        let bg_state = state.clone();
+        tokio::spawn(async move {
+            let fonts_dir = bg_state.base_dir.join("fonts");
+            if !miko_server::fonts::has_cyrillic_custom_font(&fonts_dir) {
+                let base_ids: Vec<String> = miko_server::fonts::BASE_CYRILLIC_IDS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+                let rep = miko_server::fonts::download_and_install_fonts(
+                    &fonts_dir,
+                    Some(&base_ids),
+                    false,
+                )
+                .await;
+                bg_state.refresh_fonts();
+                tracing::info!(
+                    "Автозагрузка базовых манга-шрифтов: installed={:?}, skipped={:?}, failed={:?}",
+                    rep.installed,
+                    rep.skipped,
+                    rep.failed
+                );
+            }
+        });
+    }
     let shutdown_state = state.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
@@ -515,6 +640,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 _ = state.shutdown_notify.notified() => {},
                 _ = tokio::signal::ctrl_c() => {},
             }
+            state.disable_chat();
         })
         .await?;
 

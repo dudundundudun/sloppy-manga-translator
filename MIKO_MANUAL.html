@@ -1,0 +1,1166 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Miko-chan Manga Studio 8.0 — Простое руководство с примерами</title>
+  <style>
+    :root {
+      --bg: #FAF6EE;
+      --surface: #F1EAE0;
+      --surface-card: #FFFDF8;
+      --ink: #1B1815;
+      --ink-muted: #585047;
+      --accent: #C7441B;
+      --accent-hover: #A83512;
+      --accent-tint: rgba(199, 68, 27, 0.09);
+      --jade: #1F5E4B;
+      --jade-tint: rgba(31, 94, 75, 0.10);
+      --line: rgba(27, 24, 21, 0.13);
+      --line-strong: rgba(27, 24, 21, 0.24);
+      --shadow: 0 12px 32px rgba(27, 24, 21, 0.07);
+      --font-display: "Georgia", "Times New Roman", serif;
+      --font-sans: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+      --text-h: clamp(1.45rem, 2.2vw, 1.85rem);
+      --text-body: 1.03rem;
+      --text-sm: 0.875rem;
+      --radius: 10px;
+      --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    [data-theme="dark"] {
+      --bg: #151311;
+      --surface: #1F1C18;
+      --surface-card: #24201C;
+      --ink: #F4EFE6;
+      --ink-muted: #B6ADA0;
+      --accent: #EA6A3E;
+      --accent-hover: #F58159;
+      --accent-tint: rgba(234, 106, 62, 0.14);
+      --jade: #5AC2A0;
+      --jade-tint: rgba(90, 194, 160, 0.13);
+      --line: rgba(244, 239, 230, 0.13);
+      --line-strong: rgba(244, 239, 230, 0.26);
+      --shadow: 0 14px 36px rgba(0, 0, 0, 0.38);
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: var(--text-body);
+      line-height: 1.65;
+      font-variant-numeric: tabular-nums;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    img { max-width: 100%; height: auto; display: block; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    /* Single-line sticky navigation */
+    .site-nav {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: transparent;
+      border-bottom: 1px solid transparent;
+    }
+    .site-nav.scrolled {
+      background: color-mix(in srgb, var(--bg) 93%, transparent);
+      backdrop-filter: blur(10px);
+      border-bottom-color: var(--line);
+    }
+    .nav-inner {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 0.9rem 1.5rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1.25rem;
+    }
+    .brand {
+      font-family: var(--font-display);
+      font-size: 1.22rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+      white-space: nowrap;
+      text-decoration: none;
+    }
+    .brand:hover { text-decoration: none; color: var(--accent); }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 1.35rem;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .nav-links::-webkit-scrollbar { display: none; }
+    .nav-links a {
+      font-size: var(--text-sm);
+      font-weight: 500;
+      color: var(--ink-muted);
+      white-space: nowrap;
+      transition: color 160ms var(--ease);
+    }
+    .nav-links a:hover { color: var(--ink); text-decoration: none; }
+    .theme-btn {
+      appearance: none;
+      border: 1px solid var(--line-strong);
+      background: var(--surface-card);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: var(--text-sm);
+      font-weight: 500;
+      padding: 0.4rem 0.85rem;
+      border-radius: 999px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: border-color 160ms var(--ease), background-color 160ms var(--ease);
+    }
+    .theme-btn:hover { border-color: var(--accent); }
+
+    /* Hero section bleeding cleanly to y=0 */
+    .hero {
+      position: relative;
+      margin-top: -64px;
+      padding-top: 64px;
+      overflow: hidden;
+      border-bottom: 1px solid var(--line);
+      background: #FAF6EE;
+    }
+    [data-theme="dark"] .hero {
+      background: #1A1714;
+    }
+    .hero-stage {
+      position: relative;
+      max-width: 1200px;
+      margin: 0 auto;
+      min-height: min(76vh, 660px);
+      display: flex;
+      align-items: center;
+      padding: 4.5rem 1.5rem 4rem;
+    }
+    .hero-art {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      overflow: hidden;
+    }
+    .hero-art img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: right center;
+      opacity: 0.96;
+    }
+    .hero-art::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(
+        90deg,
+        var(--bg) 0%,
+        color-mix(in srgb, var(--bg) 96%, transparent) 38%,
+        color-mix(in srgb, var(--bg) 55%, transparent) 58%,
+        transparent 78%
+      );
+    }
+    [data-theme="dark"] .hero-art img { opacity: 0.42; }
+    [data-theme="dark"] .hero-art::after {
+      background: linear-gradient(
+        90deg,
+        var(--bg) 0%,
+        color-mix(in srgb, var(--bg) 92%, transparent) 46%,
+        color-mix(in srgb, var(--bg) 45%, transparent) 100%
+      );
+    }
+    .hero-copy {
+      position: relative;
+      z-index: 2;
+      max-width: 34rem;
+    }
+    .hero h1 {
+      margin: 0 0 1.15rem;
+      font-family: var(--font-display);
+      font-size: clamp(2.4rem, 5vw, 4.1rem);
+      font-weight: 700;
+      line-height: 1.06;
+      letter-spacing: -0.03em;
+      color: var(--ink);
+    }
+    .hero p {
+      margin: 0 0 1.8rem;
+      font-size: var(--text-body);
+      color: var(--ink-muted);
+      max-width: 46ch;
+    }
+    .primary-cta {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      background: var(--accent);
+      color: #FFFDF8;
+      font-family: var(--font-sans);
+      font-size: var(--text-body);
+      font-weight: 600;
+      padding: 0.85rem 1.55rem;
+      border: 0;
+      border-radius: 8px;
+      cursor: pointer;
+      text-decoration: none;
+      transition: background-color 170ms var(--ease), transform 170ms var(--ease);
+    }
+    .primary-cta:hover {
+      background: var(--accent-hover);
+      text-decoration: none;
+      transform: translateY(-1px);
+    }
+
+    /* Main editorial layout */
+    main { max-width: 1200px; margin: 0 auto; padding: 0 1.5rem; }
+    section {
+      padding: 4.5rem 0;
+      border-bottom: 1px solid var(--line);
+      scroll-margin-top: 76px;
+    }
+    section:last-of-type { border-bottom: 0; }
+    h2 {
+      margin: 0 0 0.75rem;
+      font-family: var(--font-display);
+      font-size: var(--text-h);
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      line-height: 1.2;
+      color: var(--ink);
+    }
+    h3 {
+      margin: 0 0 0.5rem;
+      font-family: var(--font-sans);
+      font-size: var(--text-body);
+      font-weight: 700;
+      color: var(--ink);
+    }
+    .section-intro {
+      margin: 0 0 2.25rem;
+      color: var(--ink-muted);
+      max-width: 62ch;
+    }
+    p { margin: 0 0 1rem; max-width: 65ch; }
+    p:last-child { margin-bottom: 0; }
+    ul, ol { margin: 0 0 1rem; padding-left: 1.35rem; max-width: 65ch; }
+    li { margin-bottom: 0.45rem; }
+    code {
+      font-family: Consolas, "Cascadia Mono", monospace;
+      font-size: 0.92em;
+      background: var(--surface);
+      padding: 0.12rem 0.38rem;
+      border-radius: 4px;
+      color: var(--ink);
+    }
+
+    /* Connected segmented controls (non-button walls) */
+    .segment-bar {
+      display: inline-flex;
+      flex-wrap: wrap;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 4px;
+      gap: 4px;
+      margin-bottom: 1.75rem;
+    }
+    .segment-bar input[type="radio"] {
+      position: absolute;
+      opacity: 0;
+      pointer-events: none;
+    }
+    .segment-bar label {
+      padding: 0.52rem 1rem;
+      font-size: var(--text-sm);
+      font-weight: 600;
+      color: var(--ink-muted);
+      border-radius: 7px;
+      cursor: pointer;
+      user-select: none;
+      transition: background-color 160ms var(--ease), color 160ms var(--ease);
+    }
+    .segment-bar input[type="radio"]:checked + label {
+      background: var(--surface-card);
+      color: var(--ink);
+      box-shadow: 0 1px 4px rgba(27, 24, 21, 0.10);
+    }
+    .segment-bar label:hover { color: var(--ink); }
+
+    /* Asymmetric editorial splits */
+    .split-editorial {
+      display: grid;
+      grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+      gap: 2.5rem;
+      align-items: start;
+    }
+    .split-wide-media {
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+      gap: 2.5rem;
+      align-items: center;
+    }
+    .artwork-frame {
+      margin: 0;
+      border-radius: var(--radius);
+      overflow: hidden;
+      border: 1px solid var(--line);
+      background: var(--surface-card);
+      box-shadow: var(--shadow);
+    }
+    .artwork-frame figcaption {
+      padding: 0.8rem 1rem;
+      font-size: var(--text-sm);
+      color: var(--ink-muted);
+      border-top: 1px solid var(--line);
+      background: var(--surface);
+    }
+
+    /* Before / After comparison surface */
+    .compare-box {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      overflow: hidden;
+      background: var(--surface-card);
+    }
+    .compare-col {
+      padding: 1.5rem;
+    }
+    .compare-col + .compare-col {
+      border-left: 1px solid var(--line);
+      background: var(--accent-tint);
+    }
+    .compare-title {
+      font-size: var(--text-sm);
+      font-weight: 700;
+      color: var(--ink-muted);
+      margin-bottom: 0.65rem;
+    }
+    .compare-col + .compare-col .compare-title {
+      color: var(--accent);
+    }
+
+    /* Mode Explorer workspace */
+    .mode-panel {
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+      gap: 2rem;
+      background: var(--surface-card);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      padding: 2rem;
+      box-shadow: var(--shadow);
+    }
+    .prompt-sample {
+      margin: 1.25rem 0;
+      padding: 1.1rem 1.25rem;
+      background: var(--surface);
+      border-left: 3px solid var(--accent);
+      border-radius: 0 8px 8px 0;
+    }
+    .prompt-sample p {
+      font-family: var(--font-display);
+      font-style: italic;
+      color: var(--ink);
+      margin-bottom: 0.75rem;
+    }
+    .copy-link {
+      appearance: none;
+      border: 1px solid var(--line-strong);
+      background: var(--surface-card);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: var(--text-sm);
+      font-weight: 600;
+      padding: 0.42rem 0.9rem;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: border-color 150ms var(--ease), color 150ms var(--ease);
+    }
+    .copy-link:hover { border-color: var(--accent); color: var(--accent); }
+    .mode-side {
+      padding-left: 1.75rem;
+      border-left: 1px solid var(--line);
+    }
+    .meta-note {
+      margin-top: 1.15rem;
+      padding-top: 1rem;
+      border-top: 1px solid var(--line);
+      font-size: var(--text-sm);
+      color: var(--ink-muted);
+    }
+    .meta-note strong { color: var(--jade); }
+
+    /* Real screenshot showcase */
+    .screen-stage {
+      background: var(--surface-card);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      overflow: hidden;
+      box-shadow: var(--shadow);
+    }
+    .screen-stage img {
+      width: 100%;
+      border-bottom: 1px solid var(--line);
+    }
+    .screen-legend {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 1.25rem;
+      padding: 1.5rem;
+    }
+    .legend-item {
+      padding-right: 0.5rem;
+    }
+    .legend-num {
+      display: inline-block;
+      font-weight: 700;
+      color: var(--accent);
+      margin-right: 0.35rem;
+    }
+    .legend-item p {
+      font-size: var(--text-sm);
+      color: var(--ink-muted);
+      margin: 0.25rem 0 0;
+    }
+
+    /* Interactive goal chooser */
+    .chooser-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr);
+      gap: 2rem;
+      align-items: start;
+    }
+    .goal-list {
+      display: flex;
+      flex-direction: column;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      overflow: hidden;
+      background: var(--surface-card);
+    }
+    .goal-option {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      padding: 0.95rem 1.15rem;
+      border-bottom: 1px solid var(--line);
+      cursor: pointer;
+      transition: background-color 150ms var(--ease);
+    }
+    .goal-option:last-child { border-bottom: 0; }
+    .goal-option:hover { background: var(--surface); }
+    .goal-option input { accent-color: var(--accent); width: 17px; height: 17px; }
+    .goal-answer {
+      padding: 1.75rem;
+      background: var(--surface);
+      border-radius: var(--radius);
+      border: 1px solid var(--line);
+    }
+    .goal-answer h3 {
+      font-family: var(--font-display);
+      font-size: 1.25rem;
+      margin-bottom: 0.75rem;
+      color: var(--accent);
+    }
+
+    /* 6 phases horizontal rail */
+    .phase-rail {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      overflow: hidden;
+      background: var(--surface-card);
+      margin-top: 2rem;
+    }
+    .phase-cell {
+      padding: 1.15rem 1rem;
+      border-right: 1px solid var(--line);
+    }
+    .phase-cell:last-child { border-right: 0; }
+    .phase-cell.pause-phase { background: var(--jade-tint); }
+    .phase-step {
+      font-size: var(--text-sm);
+      font-weight: 700;
+      color: var(--accent);
+      margin-bottom: 0.35rem;
+    }
+    .phase-cell.pause-phase .phase-step { color: var(--jade); }
+    .phase-cell p {
+      font-size: var(--text-sm);
+      color: var(--ink-muted);
+      margin: 0.35rem 0 0;
+    }
+
+    /* Clean tables */
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--surface-card);
+      margin-top: 1.25rem;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      text-align: left;
+    }
+    th, td {
+      padding: 0.85rem 1rem;
+      border-bottom: 1px solid var(--line);
+      font-size: var(--text-sm);
+      vertical-align: top;
+    }
+    th {
+      font-weight: 700;
+      background: var(--surface);
+      color: var(--ink);
+    }
+    tr:last-child td { border-bottom: 0; }
+
+    /* Accordion for troubleshooting */
+    .faq-list {
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--surface-card);
+      overflow: hidden;
+    }
+    .faq-list details {
+      border-bottom: 1px solid var(--line);
+    }
+    .faq-list details:last-child { border-bottom: 0; }
+    .faq-list summary {
+      padding: 1.1rem 1.25rem;
+      font-weight: 600;
+      cursor: pointer;
+      list-style: none;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 1rem;
+    }
+    .faq-list summary::-webkit-details-marker { display: none; }
+    .faq-list summary::after {
+      content: "+";
+      font-size: 1.25rem;
+      color: var(--accent);
+      font-weight: 400;
+      flex-shrink: 0;
+    }
+    .faq-list details[open] summary::after { content: "−"; }
+    .faq-body {
+      padding: 0 1.25rem 1.2rem;
+      color: var(--ink-muted);
+      font-size: var(--text-body);
+    }
+
+    footer {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 2.5rem 1.5rem 4rem;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 1rem;
+      font-size: var(--text-sm);
+      color: var(--ink-muted);
+    }
+
+    @media (max-width: 960px) {
+      .split-editorial, .split-wide-media, .mode-panel, .chooser-grid {
+        grid-template-columns: 1fr;
+      }
+      .mode-side {
+        padding-left: 0;
+        padding-top: 1.25rem;
+        border-left: 0;
+        border-top: 1px solid var(--line);
+      }
+      .screen-legend { grid-template-columns: 1fr; }
+      .phase-rail { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .phase-cell { border-bottom: 1px solid var(--line); }
+    }
+    @media (max-width: 640px) {
+      .nav-links { display: none; }
+      .hero-stage { min-height: 440px; padding: 3rem 1.1rem 2.5rem; }
+      .hero-art::after {
+        background: linear-gradient(180deg, color-mix(in srgb, var(--bg) 92%, transparent) 0%, color-mix(in srgb, var(--bg) 82%, transparent) 100%);
+      }
+      .compare-box { grid-template-columns: 1fr; }
+      .compare-col + .compare-col { border-left: 0; border-top: 1px solid var(--line); }
+      .phase-rail { grid-template-columns: 1fr; }
+      main { padding: 0 1.1rem; }
+      section { padding: 3rem 0; }
+      .mode-panel { padding: 1.25rem; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      *, *::before, *::after { transition: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <header class="site-nav" id="site-nav">
+    <div class="nav-inner">
+      <a class="brand" href="#top">Miko-chan Studio 8.0</a>
+      <nav class="nav-links" aria-label="Разделы руководства">
+        <a href="#evolution">Было и стало</a>
+        <a href="#interface">Экран студии</a>
+        <a href="#modes">6 режимов Мико</a>
+        <a href="#redraw">Ретушь и звуки</a>
+        <a href="#memory">Память и сценарии</a>
+        <a href="#safety">ComfyUI и спасение</a>
+      </nav>
+      <button class="theme-btn" id="theme-toggle" type="button">Тёмная тема</button>
+    </div>
+  </header>
+
+  <div class="hero" id="top">
+    <div class="hero-art" aria-hidden="true">
+      <img src="docs/guide_assets/hero_miko_studio.jpg" alt="">
+    </div>
+    <div class="hero-stage">
+      <div class="hero-copy">
+        <h1>Твоя программа выросла в полноценную манга-студию</h1>
+        <p>Раньше она просто переводила облачка. Теперь внутри живёт локальный ассистент Мико: читатель, редактор, контролёр качества, художник по слоям и хранитель памяти всей серии.</p>
+        <a class="primary-cta" href="#modes">Посмотреть все 6 режимов</a>
+      </div>
+    </div>
+  </div>
+
+  <main>
+    <!-- 1. EVOLUTION -->
+    <section id="evolution">
+      <h2>Что случилось с твоей программкой</h2>
+      <p class="section-intro">Нажми на любую задачу ниже, чтобы простым языком увидеть, как программа работала раньше и что именно она теперь умеет в версии 8.0.0 на чистом Rust.</p>
+
+      <div class="segment-bar" role="radiogroup" aria-label="Сравнение было и стало">
+        <input type="radio" name="evo" id="evo-translate" value="translate" checked>
+        <label for="evo-translate">Перевод</label>
+        <input type="radio" name="evo" id="evo-story" value="story">
+        <label for="evo-story">Сюжет и тексты</label>
+        <input type="radio" name="evo" id="evo-redraw" value="redraw">
+        <label for="evo-redraw">Ретушь и звуки</label>
+        <input type="radio" name="evo" id="evo-qa" value="qa">
+        <label for="evo-qa">Контроль качества</label>
+        <input type="radio" name="evo" id="evo-memory" value="memory">
+        <label for="evo-memory">Память серии</label>
+        <input type="radio" name="evo" id="evo-safety" value="safety">
+        <label for="evo-safety">Защита и откат</label>
+      </div>
+
+      <div class="split-editorial">
+        <div class="compare-box" id="evo-output">
+          <div class="compare-col">
+            <div class="compare-title">Как было раньше</div>
+            <p id="evo-before"></p>
+          </div>
+          <div class="compare-col">
+            <div class="compare-title">Как стало в версии 8.0.0</div>
+            <p id="evo-after"></p>
+          </div>
+        </div>
+        <figure class="artwork-frame">
+          <img src="docs/guide_assets/six_modes_panorama.jpg" alt="Рабочий стол студии с мангой, блокнотом героев и лупой">
+          <figcaption>Всё собрано в одном локальном окне: перевод, разбор сюжета, проверка качества, ретушь и порядок в главах.</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <!-- 2. LIVE UI SHOWCASE -->
+    <section id="interface">
+      <h2>Как выглядит экран и куда нажимать</h2>
+      <p class="section-intro">Запусти двойным кликом <code>start_rust_studio.bat</code> (или <code>MikoStudio.exe</code> в портативной папке). Откроется браузер с адресом <code>http://127.0.0.1:8000</code>. Переключай реальные снимки интерфейса ниже.</p>
+
+      <div class="segment-bar" role="radiogroup" aria-label="Выбор скриншота интерфейса">
+        <input type="radio" name="screen" id="scr-main" value="main" checked>
+        <label for="scr-main">Главный экран студии</label>
+        <input type="radio" name="screen" id="scr-miko" value="miko">
+        <label for="scr-miko">Открытая панель Мико</label>
+      </div>
+
+      <div class="screen-stage">
+        <img id="screen-img" src="docs/guide_assets/ui_studio_main.png" alt="Скриншот интерфейса Miko-chan Manga Studio 8.0.0">
+        <div class="screen-legend" id="screen-legend"></div>
+      </div>
+    </section>
+
+    <!-- 3. INTERACTIVE 6-MODE EXPLORER -->
+    <section id="modes">
+      <h2>Шесть режимов Мико с готовыми примерами</h2>
+      <p class="section-intro">Выбери любой режим в переключателе ниже. Все текстовые и графические функции Мико работают локально на твоём компьютере, без отправки переписки и картинок в облако.</p>
+
+      <div class="segment-bar" role="radiogroup" aria-label="Шесть режимов работы Мико">
+        <input type="radio" name="mode" id="m-1" value="0" checked>
+        <label for="m-1">1. Собеседник</label>
+        <input type="radio" name="mode" id="m-2" value="1">
+        <label for="m-2">2. Читатель и История</label>
+        <input type="radio" name="mode" id="m-3" value="2">
+        <label for="m-3">3. Редактор</label>
+        <input type="radio" name="mode" id="m-4" value="3">
+        <label for="m-4">4. Зрение, QA и Память</label>
+        <input type="radio" name="mode" id="m-5" value="4">
+        <label for="m-5">5. Художник и сценарии</label>
+        <input type="radio" name="mode" id="m-6" value="5">
+        <label for="m-6">6. ComfyUI Artist</label>
+      </div>
+
+      <div class="mode-panel" id="mode-panel">
+        <div>
+          <h3 id="mode-title"></h3>
+          <p id="mode-desc"></p>
+          <div class="prompt-sample">
+            <p id="mode-prompt"></p>
+            <button class="copy-link" id="copy-prompt-btn" type="button">Скопировать пример запроса</button>
+          </div>
+          <p id="mode-extra"></p>
+        </div>
+        <div class="mode-side">
+          <h3>Пошагово: куда нажать</h3>
+          <ol id="mode-steps"></ol>
+          <div class="meta-note" id="mode-disk"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. REDRAW & SFX -->
+    <section id="redraw">
+      <h2>Ретушь без риска испортить рисунок</h2>
+      <p class="section-intro">Если на рисунке остался крупный японский звук, свободная надпись поверх фона или дефект скана, включи отдельный режим ручной маски AI Redraw. Программа работает через слои без потерь и гарантирует ноль изменённых пикселей за границей твоей маски.</p>
+
+      <div class="split-wide-media">
+        <figure class="artwork-frame">
+          <img src="docs/guide_assets/redraw_before_after.jpg" alt="Сравнение до и после очистки звука на скринтоне по маске A">
+          <figcaption>Слева закрашена только область A поверх штрихов и неба; справа восстановлен чистый скринтон, а крыши и линии снаружи маски остались нетронутыми.</figcaption>
+        </figure>
+        <div>
+          <h3>Три уровня ретуши на выбор</h3>
+          <ul>
+            <li><strong>Fast (Anime-LaMa на CUDA):</strong> самый быстрый и часто самый аккуратный способ на скринтонах. Работает прямо на твоей видеокарте без ComfyUI.</li>
+            <li><strong>Smart (контуры и фон):</strong> режимы «Убрать надпись», «Восстановить фон», «Продолжить линии», а также автоматический поиск свободных надписей и звуков с пакетной галереей до 12 мест.</li>
+            <li><strong>Artist (через твой ComfyUI):</strong> подключается только по желанию для сложной перерисовки по текстовому описанию. Кнопка сравнения на одной маске честно покажет, кто победил, и отсеет проигравший вариант.</li>
+          </ul>
+          <h3>Три судьбы для японских звуков (SFX)</h3>
+          <p>Для каждого крупного звука ты сам выбираешь исход: <strong>оставить японский</strong> (защитив его от очистки), <strong>удалить</strong> (только после выбора чистого фона) или <strong>заменить русским</strong> с наклоном, контуром и проверкой, чтобы звук не наехал на соседний баббл.</p>
+          <p>Отдельная вкладка <strong>«Увеличение»</strong> позволяет улучшить чёткость готовой страницы и сохранить её в отдельную папку <code>.miko/exports/</code>, не ломая координаты облачков.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. SERIES MEMORY, WORKFLOWS & GOAL HELPER -->
+    <section id="memory">
+      <h2>Память серий без спойлеров и умный сценарий</h2>
+      <p class="section-intro">Объединяй главы одного тайтла в серию, чтобы герои не меняли имена и манеру речи между томами, а спойлеры из будущих глав никогда не просачивались назад.</p>
+
+      <div class="split-editorial">
+        <div>
+          <h3>Как работает память произведения</h3>
+          <ul>
+            <li>Серии полностью изолированы: тёзка из другой манги никогда не попадёт в твой перевод.</li>
+            <li>Если ты открыл главу 1, факты из главы 2 скрываются ещё до начала поиска.</li>
+            <li>Новеллизация и догадки не могут стать фактами. Если два ручных источника спорят, программа честно покажет обе версии.</li>
+            <li>Память передаётся в перевод только по твоей галочке и только локальной модели. В облако она не уходит.</li>
+          </ul>
+          <h3>Один сценарий из чата или кнопки</h3>
+          <p>Напиши большое поручение в чат или нажми один из четырёх пресетов в разделе «Сценарии» («Перевод и история», «Проверка готовой главы», «Только предложения ретуши», «Полная обработка»). План будет полностью одинаковым, а перед стартом ты увидишь все шаги и файлы.</p>
+        </div>
+        <figure class="artwork-frame">
+          <img src="docs/guide_assets/memory_and_workflow.jpg" alt="Два тома манги с нитями памяти и защитой от спойлеров">
+          <figcaption>Факты из прошлых глав помогают переводу, а матовый барьер не даёт будущим главам выдать развязку раньше времени.</figcaption>
+        </figure>
+      </div>
+
+      <div class="phase-rail" aria-label="Шесть фаз сценария">
+        <div class="phase-cell">
+          <div class="phase-step">Фаза 1. Проверка</div>
+          <p>Сверяет страницы, несохранённые правки, модель и место на диске.</p>
+        </div>
+        <div class="phase-cell">
+          <div class="phase-step">Фаза 2. Чтение</div>
+          <p>Распознаёт текст, отделяет звуки SFX, подгружает разрешённую память.</p>
+        </div>
+        <div class="phase-cell">
+          <div class="phase-step">Фаза 3. Перевод</div>
+          <p>Переводит, вычитывает, очищает и верстает только локальной моделью.</p>
+        </div>
+        <div class="phase-cell pause-phase">
+          <div class="phase-step">Фаза 4. Пауза выбора</div>
+          <p>Предлагает ретушь и звуки и ждёт тебя. Видеокарта в это время свободна.</p>
+        </div>
+        <div class="phase-cell">
+          <div class="phase-step">Фаза 5. Контроль</div>
+          <p>Публикует выбранное и запускает 7-классовую визуальную проверку QA.</p>
+        </div>
+        <div class="phase-cell">
+          <div class="phase-step">Фаза 6. Итог</div>
+          <p>Создаёт выбранные тексты «Истории», предлагает факты в память и отчёт.</p>
+        </div>
+      </div>
+
+      <div style="margin-top: 3rem;">
+        <h3>Быстрый помощник: какой режим выбрать под твою задачу</h3>
+        <div class="chooser-grid" style="margin-top: 1rem;">
+          <div class="goal-list" role="radiogroup" aria-label="Выбор цели">
+            <label class="goal-option"><input type="radio" name="goal" value="fast_chapter" checked> Хочу просто быстро перевести главу (и без цензуры 18+)</label>
+            <label class="goal-option"><input type="radio" name="goal" value="check_quality"> Глава уже переведена, хочу найти косяки, пропуски и пятна</label>
+            <label class="goal-option"><input type="radio" name="goal" value="clean_sfx"> Нужно убрать или перерисовать огромный звук поверх фона</label>
+            <label class="goal-option"><input type="radio" name="goal" value="write_story"> Хочу описание главы без спойлеров, синопсис и список героев</label>
+            <label class="goal-option"><input type="radio" name="goal" value="long_series"> Перевожу длинную серию на много томов, путаю имена</label>
+          </div>
+          <div class="goal-answer" id="goal-answer"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. COMFYUI, SAFETY, FILES & FAQ -->
+    <section id="safety">
+      <h2>ComfyUI, безопасность, спасение и честные ограничения</h2>
+      <p class="section-intro">Программа устроена так, чтобы ничего не ломать молча. Если что-то пошло не так, твои готовые страницы и слои остаются в сохранности, а любой модуль Мико можно выключить одним флагом.</p>
+
+      <div class="split-editorial">
+        <div>
+          <h3>Подключение ComfyUI (только если нужен Artist)</h3>
+          <ol>
+            <li>Запусти свой локальный ComfyUI Desktop App на адресе <code>127.0.0.1:8188</code> (внешние адреса и прокси строго запрещены).</li>
+            <li>В панели Мико открой секцию <strong>«ComfyUI (Artist)»</strong>, включи переключатель, выбери модель (проверено на <code>waiIllustriousSDXL_v170.safetensors</code>) и нажми <strong>«Проверить соединение»</strong>.</li>
+            <li>Нажми <strong>«Калибровать»</strong> один раз, чтобы студия узнала пик видеопамяти на твоей карте.</li>
+            <li>Перед каждой отправкой студия покажет точный фрагмент, маску и список файлов, которые останутся внутри папок самого ComfyUI (<code>input/</code>, <code>output/</code> и история). Без твоей галочки ничего не отправится.</li>
+          </ol>
+          <p><strong>Совет для RTX 5070 Ti (16 ГБ VRAM / 32 ГБ RAM):</strong> если держишь одновременно тяжёлую модель Gemma 4 26B и открытый ComfyUI, ставь <code>n_cpu_moe = 28</code> и контекст <code>2048</code>. Так они спокойно уживаются вместе без зависания Windows.</p>
+        </div>
+
+        <div>
+          <h3>Частые ситуации и спасение</h3>
+          <div class="faq-list">
+            <details open>
+              <summary>Панель пишет «нужна сверка устройства» после сбоя</summary>
+              <div class="faq-body">
+                Это защитный замок: программа не уверена, освободилась ли видеокарта, и не даст запустить дубль поверх старого расчёта. Просто нажми кнопку <strong>«Сверить устройство»</strong> (или <strong>«Сверить ComfyUI»</strong>) в панели Мико. Она проверит память и снимет замок без повторной отправки.
+              </div>
+            </details>
+            <details>
+              <summary>Не понравилась ретушь или правка, хочу вернуть как было</summary>
+              <div class="faq-body">
+                Если ещё не нажал «Подтвердить», жми <strong>«Отклонить»</strong>: на диск не запишется ни одного байта. Если уже применил, открой секцию <strong>«Слои и история»</strong> и выбери прошлую ревизию. Страница пересоберётся из закреплённой чистой основы без потерь даже без ONNX.
+              </div>
+            </details>
+            <details>
+              <summary>Что означает ошибка 409 при сохранении или в QA</summary>
+              <div class="faq-body">
+                Страница изменилась в другой вкладке или её PNG-файл кто-то поправил вручную снаружи. Студия специально не затирает твои правки молча: нажми перечитать, сравни изменения и сохрани заново.
+              </div>
+            </details>
+            <details>
+              <summary>Какие есть честные ограничения у ИИ</summary>
+              <div class="faq-body">
+                <ul>
+                  <li><strong>Vision:</strong> может ошибаться на сложных бабблах без хвоста, поэтому его замечания в QA всегда помечаются как гипотеза.</li>
+                  <li><strong>18+ реконструкция (полосы и мозаика):</strong> жёстко запрещена для всей папки и пакетной галереи. Доступна только вручную на выбранном тобой участке со взрослыми персонажами после 3 подтверждений и всегда помечается как «Предположительная дорисовка».</li>
+                  <li><strong>Спойлеры:</strong> защита опирается на порядок привязки глав, который задал ты. Проверяй номера глав в серии.</li>
+                  <li><strong>Отчёт QA:</strong> «замечаний не найдено» означает, что автомат не увидел очевидных дефектов, но не заменяет быстрый взгляд глазами.</li>
+                </ul>
+              </div>
+            </details>
+          </div>
+        </div>
+      </div>
+
+      <h3 style="margin-top: 2.5rem;">Где лежат твои файлы и как отключить любой модуль</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Папка или флаг запуска</th>
+              <th>Что это и для чего нужно</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>config.json</code></td>
+              <td>Твои личные настройки и API-ключи. Никогда не попадает в Git, логи и диагностику.</td>
+            </tr>
+            <tr>
+              <td><code>.miko/miko_studio.db</code></td>
+              <td>Основная база SQLite (версия 3): кэш переводов, глоссарий, память серий и сценарии. Перед обновлением сама делает бэкап <code>pre-ai-v*</code>.</td>
+            </tr>
+            <tr>
+              <td><code>&lt;глава_RU&gt;/.miko/redraw/</code></td>
+              <td>Закреплённые чистые основы и слои ретуши в PNG без потерь. Отдельно от кэша, не пропадают при очистке кэша.</td>
+            </tr>
+            <tr>
+              <td><code>&lt;глава_RU&gt;/.miko/story/</code></td>
+              <td>Все версии текстов «Истории» и черновики при конфликтах.</td>
+            </tr>
+            <tr>
+              <td><code>--no-ai-chat</code>, <code>--no-ai-reading</code>, <code>--no-ai-actions</code>, <code>--no-ai-editorial</code>, <code>--no-ai-vision</code>, <code>--no-ai-qa</code>, <code>--no-ai-memory</code>, <code>--no-ai-layers</code>, <code>--no-ai-smart</code>, <code>--no-ai-workflows</code>, <code>--no-ai-comfyui</code></td>
+              <td>11 независимых выключателей для <code>miko-studio-rs.exe</code>. Отключают выбранную функцию без удаления готовых страниц, переводов и слоёв.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <span>Miko-chan Manga Studio v8.0.0 · Miko AI 2.0 (100% Pure Rust, 371 тест, 168 маршрутов)</span>
+    <span>Работает полностью офлайн · <a href="docs/MIKO_AI_GUIDE.md">Текстовая версия инструкции</a></span>
+  </footer>
+
+  <script>
+    (function () {
+      // Sticky nav scrolled surface
+      const nav = document.getElementById("site-nav");
+      const syncNav = () => nav.classList.toggle("scrolled", window.scrollY > 18);
+      window.addEventListener("scroll", syncNav, { passive: true });
+      syncNav();
+
+      // Theme switch
+      const themeBtn = document.getElementById("theme-toggle");
+      let dark = false;
+      themeBtn.addEventListener("click", () => {
+        dark = !dark;
+        document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+        themeBtn.textContent = dark ? "Светлая тема" : "Тёмная тема";
+      });
+
+      // 1. Evolution switcher
+      const evoData = {
+        translate: {
+          before: "Обычный переводчик: находил бабблы, переводил реплики, закрашивал облачка и вставлял русский текст. Чтобы поправить тон, приходилось руками переписывать фразы.",
+          after: "Появился личный редактор Мико: даёт сразу 3 варианта реплики, делает текст короче или грубее, вычитывает с учётом картинки (mmproj), умеет массово менять термины с исключениями и жёстко держит локальный режим без скрытого ухода в облако."
+        },
+        story: {
+          before: "После перевода у тебя просто лежала папка картинок. Чтобы вспомнить сюжет или написать описание главы, нужно было перелистывать страницы самому.",
+          after: "Мико читает сохранённую книгу главы, отвечает на вопросы со ссылками прямо на нужные облачка и создаёт 9 отдельных текстов в «Истории»: аннотацию без спойлеров, синопсис, пересказ, героев, хронологию, теги, мотивы, новеллизацию и сценарий с экспортом в TXT, Markdown и JSON."
+        },
+        redraw: {
+          before: "Только автоматическая чистка бабблов и простая кисть внутри текстовой рамки. Сложные звуки поверх рисунка или дефекты скана приходилось чистить в Фотошопе.",
+          after: "Отдельный редактор слоёв без потерь и ручная маска A с гарантией нуля изменений снаружи. Работают Fast (Anime-LaMa на CUDA), Smart (контуры, скринтоны, поиск кандидатов), 3 судьбы для звуков SFX (оставить, убрать, заменить русским с наклоном), отдельное увеличение и по желанию Artist через твой ComfyUI."
+        },
+        qa: {
+          before: "Ошибки очистки, съехавший порядок облачков и повреждённый фон приходилось высматривать глазами на каждой странице.",
+          after: "7-классовый визуальный контроль качества сам сравнивает оригинал и готовый PNG безопасными полосами (подходит и для длинной манхвы), находит оставшийся оригинал, пропуски, выходы за пузырь, неверный порядок, плохую очистку, повреждение рисунка и швы. Можно подключить и проход Vision."
+        },
+        memory: {
+          before: "Каждая новая глава жила сама по себе: имена и события прошлых томов легко забывались, приходилось вручную таскать словари.",
+          after: "Встроенная база памяти серий на SQLite. Ты сам объединяешь главы в серию, подтверждаешь факты, а программа подсказывает их локальному переводчику. Будущие главы скрыты от прошлых до поиска, так что спойлеры исключены, а тёзки из других манг никогда не смешиваются."
+        },
+        safety: {
+          before: "Если падал процесс или пропадал свет, приходилось гадать, что записалось, а при неудачной правке сложно было откатиться назад.",
+          after: "Каждое важное действие идёт через карточку предпросмотра и подтверждения. Все слои и ревизии хранятся в истории с откатом без нейросетей, при обрыве срабатывает безопасная сверка устройства, а любой из 11 модулей Мико можно выключить флагом без потери готовых страниц."
+        }
+      };
+      const evoBefore = document.getElementById("evo-before");
+      const evoAfter = document.getElementById("evo-after");
+      function renderEvo(key) {
+        const d = evoData[key] || evoData.translate;
+        evoBefore.textContent = d.before;
+        evoAfter.textContent = d.after;
+      }
+      document.querySelectorAll('input[name="evo"]').forEach((el) => {
+        el.addEventListener("change", () => renderEvo(el.value));
+      });
+      renderEvo("translate");
+
+      // 2. Real UI screenshot showcase
+      const screenData = {
+        main: {
+          src: "docs/guide_assets/ui_studio_main.png",
+          alt: "Главный экран Miko-chan Manga Studio 8.0.0",
+          items: [
+            ["1", "Верхняя шапка и выбор модели", "Здесь видно версию 8.0.0, переключатель режимов (Облако, Локально, Облако + 18+), быстрый выбор модели, кнопка «Мико» и «Настройки»."],
+            ["2", "Левая колонка папки и страниц", "Выбираешь папку с мангой, запускаешь массовый перевод, следишь за живым прогрессом и переключаешься между страницами."],
+            ["3", "Центральный холст и редактор", "Просмотр до и после, правка текста в облачках, обычная кисть и кнопка отдельного режима ручной маски AI Redraw."]
+          ]
+        },
+        miko: {
+          src: "docs/guide_assets/ui_miko_panel.png",
+          alt: "Открытая панель ассистента Мико в версии 8.0.0",
+          items: [
+            ["1", "Статус модели, Vision и область", "Сразу видно, какая локальная модель выбрана, работает ли зрение mmproj и к чему у Мико есть доступ (Без контекста, Реплика, Страница или Глава)."],
+            ["2", "Живой чат и карточки подтверждения", "Все ответы, ссылки на реплики и карточки предпросмотра («Подтвердить / Отменить») появляются прямо здесь. История чата хранится только в памяти вкладки."],
+            ["3", "Вкладки инструментов Мико", "Ниже в панели собраны «История» (9 текстов), «Редактор», «Vision», «Качество (QA)», «Память серии», «Слои», «Сценарии» и «ComfyUI»."]
+          ]
+        }
+      };
+      const screenImg = document.getElementById("screen-img");
+      const screenLegend = document.getElementById("screen-legend");
+      function renderScreen(key) {
+        const s = screenData[key] || screenData.main;
+        screenImg.src = s.src;
+        screenImg.alt = s.alt;
+        screenLegend.innerHTML = s.items
+          .map(([n, title, text]) =>
+            `<div class="legend-item"><h3><span class="legend-num">${n}.</span>${title}</h3><p>${text}</p></div>`
+          )
+          .join("");
+      }
+      document.querySelectorAll('input[name="screen"]').forEach((el) => {
+        el.addEventListener("change", () => renderScreen(el.value));
+      });
+      renderScreen("main");
+
+      // 3. Six modes explorer
+      const modesData = [
+        {
+          title: "Собеседник: чистый локальный чат без доступа к файлам",
+          desc: "Обычный разговор с твоей локальной GGUF-моделью. Удобно, чтобы придумать живой перевод сленга, подобрать интонацию персонажа или просто проверить, отвечает ли модель.",
+          prompt: "Подбери три живых русских варианта для ворчливой реплики старшей сестры: «Опять ты забыл зонт, дурак!»",
+          extra: "Никакие файлы, пути папок или переводы в этот режим не передаются. Кнопка «Новый диалог» мгновенно очищает переписку.",
+          steps: [
+            "В верхней шапке выбери локальную модель GGUF.",
+            "Нажми кнопку «Мико» в шапке студии.",
+            "Проверь, что в поле области стоит «Без контекста».",
+            "Напиши вопрос и нажми Enter (Shift+Enter для новой строки)."
+          ],
+          disk: "<strong>На диск ничего не пишется:</strong> диалог живёт только в оперативной памяти текущей вкладки."
+        },
+        {
+          title: "Читатель и «История»: вопросы со ссылками и 9 видов текстов",
+          desc: "Мико читает уже переведённую главу, проверяет буквальные цитаты на сервере и отвечает со ссылками прямо на нужный баббл. А во вкладке «История» пишет 9 независимых текстов.",
+          prompt: "О чём герои поспорили на первых пяти страницах и почему главный герой ушёл в конце? Покажи ссылки на реплики.",
+          extra: "В «Истории» доступны: аннотация без спойлеров, синопсис, связный пересказ, новеллизация (с пометкой домысла), герои, хронология, теги, мотивы и постраничный сценарий. Любую версию можно выгрузить в TXT, Markdown или JSON.",
+          steps: [
+            "Открой переведённую папку манги в студии.",
+            "В панели Мико переключи область с «Без контекста» на «Страница» или «Глава» (можно задать границу до развязки).",
+            "Задай вопрос в чате или открой блок «История» и выбери нужный вид текста.",
+            "Нажми на ссылку в ответе, чтобы перейти к нужной реплике (несохранённые правки защищены)."
+          ],
+          disk: "<strong>Хранение:</strong> версии «Истории» лежат в <code>&lt;глава_RU&gt;/.miko/story/</code>, не трогая перевод страниц."
+        },
+        {
+          title: "Ассистент и редактор: варианты, замены и управление переводом",
+          desc: "Мико помогает править сложные реплики, менять тон, вычитывать главу, делать пакетную замену с галочками исключений, обновлять глоссарий и ставить паузу или стоп переводу.",
+          prompt: "Предложи 3 более естественных варианта для реплики #4 на текущей странице, сохранив уважительное обращение.",
+          extra: "Никакая правка не применяется сама. Сначала ты видишь точную карточку предпросмотра со списком страниц и нажимаешь «Подтвердить» или «Отменить».",
+          steps: [
+            "Открой главу и выбери нужную страницу или реплику.",
+            "Открой в панели Мико раздел «Редакторские предложения» или напиши запрос в чат.",
+            "Сравни предложенные варианты (видеокарта во время твоего выбора уже свободна).",
+            "Нажми «Подтвердить», чтобы опубликовать только выбранные правки."
+          ],
+          disk: "<strong>Защита:</strong> намерения пишутся в журнал <code>.miko/miko_studio.actions.db</code>, старую версию всегда можно вернуть."
+        },
+        {
+          title: "Зрение Vision, 7-классовый визуальный QA и память серий",
+          desc: "При наличии проектора mmproj Мико смотрит прямо на картинку и подсказывает, кто говорит в кадре. Отчёт QA ищет 7 видов дефектов по оригиналу и готовому PNG. А память серии связывает главы одного тайтла без спойлеров.",
+          prompt: "Проверь качество открытой главы по всем 7 категориям и покажи, где осталась плохая очистка или повреждён рисунок.",
+          extra: "Даже без проектора mmproj все текстовые функции и детерминированный 7-классовый визуальный QA работают полностью. Выводы Vision в QA всегда помечаются как гипотеза.",
+          steps: [
+            "Для Vision нажми «Проверить пару GGUF+mmproj» в секции Vision, затем прикрепи страницу или выделение.",
+            "Для проверки брака открой секцию «Качество (QA)» и нажми «Проверить главу».",
+            "Для серии открой «Память серии», создай серию и привяжи главы по порядку (1, 2, 3...).",
+            "Нажми на найденный дефект в QA, чтобы сразу открыть маску ретуши в нужном месте."
+          ],
+          disk: "<strong>Хранение:</strong> память серий хранится в <code>.miko/miko_studio.db</code>; отчёт QA ничего на диск не записывает."
+        },
+        {
+          title: "Художник и локальные 6-фазные сценарии без ComfyUI",
+          desc: "Полноценная ретушь сложных мест по ручной маске, работа со звуками SFX, отдельное увеличение и запуск всей обработки главы за один сценарий — полностью локально, без установки ComfyUI.",
+          prompt: "Переведи открытую главу на русский, сохрани обращения, покажи сомнительные места, предложи варианты удаления крупных звуков и отдельно напиши аннотацию без спойлеров, синопсис и связный пересказ.",
+          extra: "На этапе выбора ретуши (Фаза 4) сценарий спокойно ставит паузу и освобождает видеокарту. Можно закрыть вкладку и вернуться позже.",
+          steps: [
+            "Для ручной ретуши нажми кнопку режима «AI Redraw» над холстом, обведи кистью нужную область и выбери Fast или Smart.",
+            "Для звуков открой панель SFX и выбери: оставить японский, удалить или заменить русским.",
+            "Для запуска всей цепочки сразу открой «Сценарии», выбери пресет или вставь запрос в чат.",
+            "Проверь план, нажми «Запустить» и выбери лучшие варианты на паузе."
+          ],
+          disk: "<strong>Хранение:</strong> основы и слои — в <code>.miko/redraw/</code> (PNG без потерь), увеличения — в <code>.miko/exports/</code>."
+        },
+        {
+          title: "Полный набор с дополнительным локальным ComfyUI (Artist)",
+          desc: "Если хочешь генеративную перерисовку сложных фонов по текстовому описанию, подключи свой локальный ComfyUI (127.0.0.1:8188). Он выключен по умолчанию и работает по одному проверенному графу.",
+          prompt: "Очисти эту область режимом Artist: аккуратный чёрно-белый манга-фон со скринтоном неба, без текста и артефактов.",
+          extra: "Кнопка «Подсказка Vision» сама набросает редактируемый промпт, а кнопка «Сравнить методы» прогонит Fast, Smart и Artist на одной маске и честно покажет, кто дал лучший результат.",
+          steps: [
+            "Запусти ComfyUI Desktop App на своём ПК (порт 8188).",
+            "В панели Мико открой «ComfyUI (Artist)», включи переключатель, проверь соединение и нажми «Калибровать».",
+            "В режиме AI Redraw выбери метод «Artist», проверь промпт и поставь галочку согласия после предпросмотра.",
+            "Сравни 1–4 полученных варианта с оригиналом и подтверди лучший."
+          ],
+          disk: "<strong>Контроль:</strong> из ответа ComfyUI удаляются метаданные tEXt, снаружи маски A меняется ровно 0 пикселей."
+        }
+      ];
+
+      let currentPrompt = modesData[0].prompt;
+      const modeTitle = document.getElementById("mode-title");
+      const modeDesc = document.getElementById("mode-desc");
+      const modePrompt = document.getElementById("mode-prompt");
+      const modeExtra = document.getElementById("mode-extra");
+      const modeSteps = document.getElementById("mode-steps");
+      const modeDisk = document.getElementById("mode-disk");
+      const copyBtn = document.getElementById("copy-prompt-btn");
+
+      function renderMode(idx) {
+        const m = modesData[idx] || modesData[0];
+        currentPrompt = m.prompt;
+        modeTitle.textContent = m.title;
+        modeDesc.textContent = m.desc;
+        modePrompt.textContent = "«" + m.prompt + "»";
+        modeExtra.textContent = m.extra;
+        modeSteps.innerHTML = m.steps.map((s) => `<li>${s}</li>`).join("");
+        modeDisk.innerHTML = m.disk;
+        copyBtn.textContent = "Скопировать пример запроса";
+      }
+      document.querySelectorAll('input[name="mode"]').forEach((el) => {
+        el.addEventListener("change", () => renderMode(Number(el.value)));
+      });
+      copyBtn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(currentPrompt);
+          copyBtn.textContent = "Скопировано в буфер!";
+        } catch {
+          copyBtn.textContent = "Выдели текст выше и нажми Ctrl+C";
+        }
+      });
+      renderMode(0);
+
+      // 4. Interactive goal helper
+      const goalData = {
+        fast_chapter: {
+          title: "Режим «Облако + 18+» или «Локально» в шапке студии",
+          body: "Выбери папку в левой колонке. Если есть API-ключ и хочешь максимальную скорость без цензуры, жми «Облако + 18+»: обычные диалоги переведёт быстрое облако, а откровенные реплики автоматически уйдут на твою локальную модель. Если хочешь 100% офлайн, жми «Локально» (на RTX 5070 Ti отлично идёт Gemma 4 26B-A4B)."
+        },
+        check_quality: {
+          title: "7-классовый визуальный QA в панели Мико",
+          body: "Открой готовую папку, включи область «Глава» в панели Мико и открой вкладку «Качество (QA)». Нажми «Проверить главу»: программа за доли секунды сверит оригинал и готовые PNG, покажет пропуски, оставшиеся иероглифы, швы и повреждения рисунка. Прямо из списка замечаний можно открыть маску в нужном месте."
+        },
+        clean_sfx: {
+          title: "AI Redraw (Fast / Smart) + панель звуков SFX",
+          body: "Нажми кнопку «AI Redraw» над страницей, закрась звук кистью (лишнее сотри ластиком) и сначала запусти «Fast (Anime-LaMa)» — на скринтонах и ч/б манге он работает за доли секунды и часто точнее тяжёлых генераторов. Если звук нужно заменить на русский с наклоном, открой панель SFX и выбери «Заменить русским»."
+        },
+        write_story: {
+          title: "Вкладка «История» в панели Мико",
+          body: "Открой переведённую главу, в панели Мико выбери область «Глава» и перейди в «Историю». Выбирай нужные виды: «Аннотация» (укажи страницу до развязки, чтобы не было спойлеров), «Синопсис», «Связный пересказ» или «Герои». Готовый текст можно отредактировать и выгрузить в TXT, Markdown или JSON."
+        },
+        long_series: {
+          title: "Память произведения (Серии)",
+          body: "Открой в панели Мико раздел «Память серии», создай серию для манги и привяжи уже переведённые главы по порядку (1, 2, 3...). Добавь или подтверди ключевые факты и имена. Перед переводом следующей главы поставь галочку «Учитывать память серии» — локальная модель сохранит имена, обращения и события прошлых томов без спойлеров вперёд."
+        }
+      };
+      const goalAnswer = document.getElementById("goal-answer");
+      function renderGoal(key) {
+        const g = goalData[key] || goalData.fast_chapter;
+        goalAnswer.innerHTML = `<h3>${g.title}</h3><p>${g.body}</p>`;
+      }
+      document.querySelectorAll('input[name="goal"]').forEach((el) => {
+        el.addEventListener("change", () => renderGoal(el.value));
+      });
+      renderGoal("fast_chapter");
+    })();
+  </script>
+</body>
+</html>

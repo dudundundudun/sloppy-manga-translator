@@ -391,6 +391,10 @@ pub struct AppConfig {
     pub unsloth_api_key: String,
     pub auto_save_web_pages: bool,
     pub auto_export_chapter_book: bool,
+    #[serde(default)]
+    pub auto_story_after_translation: bool,
+    #[serde(default)]
+    pub auto_story_types: Vec<String>,
     pub web_save_dir: String,
     pub text_filter_mode: String,
     pub skip_sighs: bool,
@@ -440,10 +444,95 @@ pub struct AppConfig {
     pub llamacpp_reserve_mib: u32,
     #[serde(default)]
     pub llamacpp_n_cpu_moe: u32,
+    #[serde(default)]
+    pub comfyui_enabled: bool,
+    #[serde(default = "default_comfyui_host")]
+    pub comfyui_host: String,
+    #[serde(default = "default_comfyui_port")]
+    pub comfyui_port: u16,
+    #[serde(default)]
+    pub comfyui_checkpoint: String,
+    #[serde(default = "default_comfyui_profile_id")]
+    pub comfyui_profile_id: String,
     #[serde(skip_serializing, default)]
     pub hf_token: String,
     pub ui_settings: serde_json::Value,
     pub glossary: Vec<GlossaryEntry>,
+}
+
+fn default_comfyui_host() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn default_comfyui_port() -> u16 {
+    8188
+}
+
+fn default_comfyui_profile_id() -> String {
+    "sdxl_inpaint_v1".to_string()
+}
+
+/// R06 / MA-14.1: Strict loopback-only host/port validation for local ComfyUI.
+/// Rejects schemes, credentials, paths, proxies, external hosts, and privileged ports (< 1024).
+pub fn validate_comfyui_endpoint(host: &str, port: u16) -> Result<(String, u16), String> {
+    let raw = host.trim();
+    if raw.is_empty()
+        || raw.contains("://")
+        || raw.contains('@')
+        || raw.contains('/')
+        || raw.contains('\\')
+        || raw.contains('?')
+        || raw.contains('#')
+        || raw.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20)
+    {
+        return Err(
+            "Адрес ComfyUI должен содержать только локальный loopback-хост (127.0.0.1, ::1 или localhost) без пути, логина и параметров"
+                .into(),
+        );
+    }
+    let stripped = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw);
+    let normalized = if stripped.eq_ignore_ascii_case("localhost") {
+        "localhost".to_string()
+    } else if let Ok(ip) = stripped.parse::<std::net::IpAddr>() {
+        if !ip.is_loopback() {
+            return Err(format!(
+                "Внешний адрес '{raw}' запрещён: ComfyUI разрешён только на loopback (127.0.0.1 / ::1 / localhost)"
+            ));
+        }
+        ip.to_string()
+    } else {
+        return Err(format!(
+            "Хост '{raw}' запрещён: разрешены только локальные loopback-адреса 127.0.0.1, ::1 или localhost"
+        ));
+    };
+    if port < 1024 {
+        return Err("Порт ComfyUI должен быть в диапазоне 1024..=65535".into());
+    }
+    Ok((normalized, port))
+}
+
+/// MA-14.2: Validates logical checkpoint identifier (no absolute paths, UNC, traversal, or control chars).
+pub fn validate_comfyui_checkpoint_id(id: &str) -> Result<String, String> {
+    let clean = id.trim();
+    if clean.is_empty() {
+        return Ok(String::new());
+    }
+    if clean.len() > 256
+        || clean.contains('\0')
+        || clean.bytes().any(|b| b < 0x20)
+        || clean.starts_with('/')
+        || clean.starts_with('\\')
+        || clean.contains("..")
+        || clean.contains(':')
+    {
+        return Err(
+            "Некорректный идентификатор чекпоинта ComfyUI: запрещены абсолютные пути и '..'".into(),
+        );
+    }
+    Ok(clean.to_string())
 }
 
 fn default_prompt_preset_id() -> String {
@@ -519,6 +608,8 @@ impl AppConfig {
             unsloth_api_key: String::new(),
             auto_save_web_pages: true,
             auto_export_chapter_book: false,
+            auto_story_after_translation: false,
+            auto_story_types: vec!["annotation".into(), "synopsis".into(), "retelling".into()],
             web_save_dir: {
                 let p = base_dir.join("Saved_Manga");
                 let raw = p.to_string_lossy();
@@ -559,6 +650,11 @@ impl AppConfig {
             local_num_ctx: default_local_num_ctx(),
             llamacpp_reserve_mib: default_reserve_mib(),
             llamacpp_n_cpu_moe: 0,
+            comfyui_enabled: false,
+            comfyui_host: default_comfyui_host(),
+            comfyui_port: default_comfyui_port(),
+            comfyui_checkpoint: String::new(),
+            comfyui_profile_id: default_comfyui_profile_id(),
             hf_token: String::new(),
             ui_settings: serde_json::json!({}),
             glossary: Vec::new(),
@@ -602,6 +698,14 @@ impl AppConfig {
             obj.insert(
                 "auto_export_chapter_book".into(),
                 serde_json::json!(self.auto_export_chapter_book),
+            );
+            obj.insert(
+                "auto_story_after_translation".into(),
+                serde_json::json!(self.auto_story_after_translation),
+            );
+            obj.insert(
+                "auto_story_types".into(),
+                serde_json::json!(self.auto_story_types),
             );
             obj.insert("web_save_dir".into(), serde_json::json!(self.web_save_dir));
             obj.insert(
@@ -726,6 +830,20 @@ impl AppConfig {
                 "llamacpp_n_cpu_moe".into(),
                 serde_json::json!(self.llamacpp_n_cpu_moe),
             );
+            obj.insert(
+                "comfyui_enabled".into(),
+                serde_json::json!(self.comfyui_enabled),
+            );
+            obj.insert("comfyui_host".into(), serde_json::json!(self.comfyui_host));
+            obj.insert("comfyui_port".into(), serde_json::json!(self.comfyui_port));
+            obj.insert(
+                "comfyui_checkpoint".into(),
+                serde_json::json!(self.comfyui_checkpoint),
+            );
+            obj.insert(
+                "comfyui_profile_id".into(),
+                serde_json::json!(self.comfyui_profile_id),
+            );
             obj.insert("hf_token".into(), serde_json::json!(self.hf_token));
             if self.ui_settings.is_object() {
                 obj.insert("ui_settings".into(), self.ui_settings.clone());
@@ -807,6 +925,31 @@ impl AppConfig {
         }
         if let Some(v) = pick_bool("auto_export_chapter_book") {
             cfg.auto_export_chapter_book = v;
+        }
+        if let Some(v) = pick_bool("auto_story_after_translation") {
+            cfg.auto_story_after_translation = v;
+        }
+        if let Some(v) = obj.get("auto_story_types").and_then(|v| v.as_array()) {
+            cfg.auto_story_types = v
+                .iter()
+                .filter_map(|item| item.as_str())
+                .map(|item| item.trim().to_ascii_lowercase())
+                .filter(|item| {
+                    matches!(
+                        item.as_str(),
+                        "annotation"
+                            | "synopsis"
+                            | "retelling"
+                            | "novelization"
+                            | "characters"
+                            | "timeline"
+                            | "tags"
+                            | "motives"
+                            | "script"
+                    )
+                })
+                .take(9)
+                .collect();
         }
         if let Some(v) = pick_str("web_save_dir") {
             let clean = v.trim();
@@ -937,6 +1080,30 @@ impl AppConfig {
         }
         if let Some(v) = pick_u32("llamacpp_n_cpu_moe") {
             cfg.llamacpp_n_cpu_moe = v.clamp(0, 128);
+        }
+        if let Some(v) = pick_bool("comfyui_enabled") {
+            cfg.comfyui_enabled = v;
+        }
+        let raw_chost = pick_str("comfyui_host").unwrap_or_else(default_comfyui_host);
+        let raw_cport = pick_u32("comfyui_port")
+            .and_then(|p| u16::try_from(p).ok())
+            .unwrap_or_else(default_comfyui_port);
+        if let Ok((h, p)) = validate_comfyui_endpoint(&raw_chost, raw_cport) {
+            cfg.comfyui_host = h;
+            cfg.comfyui_port = p;
+        } else {
+            cfg.comfyui_enabled = false;
+        }
+        if let Some(v) = pick_str("comfyui_checkpoint") {
+            if let Ok(clean) = validate_comfyui_checkpoint_id(&v) {
+                cfg.comfyui_checkpoint = clean;
+            }
+        }
+        if let Some(v) = pick_str("comfyui_profile_id") {
+            let clean = v.trim();
+            if clean == "sdxl_inpaint_v1" {
+                cfg.comfyui_profile_id = clean.to_string();
+            }
         }
         if let Some(v) = pick_str("hf_token") {
             cfg.hf_token = v.trim().to_string();
@@ -1150,4 +1317,409 @@ pub fn is_translation_effectively_unchanged(block: &TextBlock) -> bool {
     let orig = normalize_comparable_text(&block.original_text);
     let tr = normalize_comparable_text(&block.translated_text);
     !orig.is_empty() && !tr.is_empty() && orig.chars().any(|c| c.is_alphanumeric()) && orig == tr
+}
+
+// ---------------------------------------------------------------------------
+// MA-10: Immutable redraw layers, pinned clean base, and SFX exclusion rects
+// ---------------------------------------------------------------------------
+
+/// Protected region that must remain untouched by standard cleaning (e.g., preserved SFX).
+/// Coordinates use half-open integer rectangle `[x0, y0, x1, y1]` in original page space.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SfxExclusionRect {
+    pub id: String,
+    pub rect: [u32; 4],
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// Pinned lossless cleaned base `B` stored under `<output_dir>/.miko/redraw/` (R03/MA-10.1).
+/// Independent of the volatile clean cache so layers and rollbacks reproduce without ONNX.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CleanBaseRef {
+    pub id: String,
+    pub file: String,
+    pub source_sha256: String,
+    pub pixels_sha256: String,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default = "default_rgb8_format")]
+    pub format: String,
+    #[serde(default)]
+    pub sfx_exclusion_hash: String,
+    #[serde(default)]
+    pub algo_version: String,
+    #[serde(default)]
+    pub clean_state_hash: String,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+fn default_rgb8_format() -> String {
+    "rgb8".to_string()
+}
+
+/// Immutable accepted redraw layer stored under `<output_dir>/.miko/redraw/` (R03/MA-10.1).
+/// Stores ready post-blend pixels for `rect` and binary/alpha mask `A` (never private prompts).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RedrawLayerRef {
+    pub id: String,
+    pub base_id: String,
+    #[serde(default)]
+    pub basis_revision: u64,
+    #[serde(default)]
+    pub predecessor_ids: Vec<String>,
+    #[serde(default)]
+    pub predecessor_sha256: String,
+    pub source_sha256: String,
+    pub base_pixels_sha256: String,
+    /// Half-open `[x0, y0, x1, y1]` in original page pixel coordinates.
+    pub rect: [u32; 4],
+    pub pixels_file: String,
+    pub mask_file: String,
+    pub pixels_sha256: String,
+    pub mask_sha256: String,
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub method_version: String,
+    #[serde(default)]
+    pub origin: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub params: serde_json::Value,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+/// Validates that an artifact filename inside `.miko/redraw/` is a safe single-segment PNG name.
+pub fn validate_redraw_artifact_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 128 || !name.ends_with(".png") {
+        return false;
+    }
+    if name.contains(['/', '\\', ':', '*', '?', '"', '|', '<', '>', '\0'])
+        || name.starts_with('.')
+        || name.contains("..")
+    {
+        return false;
+    }
+    name.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Deterministic SHA-256 over RGB8 decoded pixel buffer and dimensions (top-to-bottom).
+pub fn compute_rgb_pixels_sha256(raw_rgb: &[u8], width: u32, height: u32) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"miko-rgb8-v1:");
+    h.update(width.to_le_bytes());
+    h.update(height.to_le_bytes());
+    h.update(raw_rgb);
+    hex::encode(h.finalize())
+}
+
+/// Deterministic SHA-256 over L8 decoded mask buffer and dimensions (top-to-bottom).
+pub fn compute_l8_pixels_sha256(raw_l8: &[u8], width: u32, height: u32) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"miko-l8-v1:");
+    h.update(width.to_le_bytes());
+    h.update(height.to_le_bytes());
+    h.update(raw_l8);
+    hex::encode(h.finalize())
+}
+
+/// Deterministic fingerprint of active SFX cleaning exclusions (empty string when none).
+pub fn compute_sfx_exclusion_hash(exclusions: &[SfxExclusionRect]) -> String {
+    use sha2::{Digest, Sha256};
+    if exclusions.is_empty() {
+        return String::new();
+    }
+    let mut normalized: Vec<(&str, [u32; 4], &str)> = exclusions
+        .iter()
+        .map(|e| (e.id.as_str(), e.rect, e.reason.as_str()))
+        .collect();
+    normalized.sort();
+    let encoded = serde_json::to_vec(&normalized).unwrap_or_default();
+    let mut h = Sha256::new();
+    h.update(b"miko-sfx-excl-v1:");
+    h.update(&encoded);
+    hex::encode(h.finalize())
+}
+
+/// Combined SHA-256 of the base pixels and ordered predecessor layers (R03 dependency chain).
+pub fn compute_predecessor_chain_sha256(
+    base_pixels_sha256: &str,
+    predecessors: &[RedrawLayerRef],
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"miko-pred-v1:");
+    h.update(base_pixels_sha256.as_bytes());
+    for p in predecessors {
+        h.update(b"|");
+        h.update(p.id.as_bytes());
+        h.update(b":");
+        h.update(p.pixels_sha256.as_bytes());
+        h.update(b":");
+        h.update(p.mask_sha256.as_bytes());
+        h.update(b":");
+        for c in p.rect {
+            h.update(c.to_le_bytes());
+        }
+        h.update(if p.enabled { b"1" } else { b"0" });
+    }
+    hex::encode(h.finalize())
+}
+
+/// Strips private prompt fields from layer parameters so prompts never land in manifests/layers.
+pub fn sanitize_layer_params(val: &serde_json::Value) -> serde_json::Value {
+    match val {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                let low = k.to_ascii_lowercase();
+                if low.contains("prompt")
+                    || low.contains("secret")
+                    || low.contains("token")
+                    || low == "messages"
+                    || low == "api_key"
+                {
+                    continue;
+                }
+                out.insert(k.clone(), sanitize_layer_params(v));
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.iter().map(sanitize_layer_params).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MA-12: Redraw candidates, SFX outcomes & editable Cyrillic SFX layers
+// ---------------------------------------------------------------------------
+
+/// Visual/OCR candidate category for artist review (MA-12.1).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum RedrawCandidateKind {
+    FreeText,
+    LargeSfx,
+    CensorBar,
+    Mosaic,
+    ScanDefect,
+}
+
+impl RedrawCandidateKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FreeText => "free_text",
+            Self::LargeSfx => "large_sfx",
+            Self::CensorBar => "censor_bar",
+            Self::Mosaic => "mosaic",
+            Self::ScanDefect => "scan_defect",
+        }
+    }
+
+    pub fn label_ru(self) -> &'static str {
+        match self {
+            Self::FreeText => "Свободная надпись",
+            Self::LargeSfx => "Крупный звук (SFX)",
+            Self::CensorBar => "Полоса (только ручная проверка 18+)",
+            Self::Mosaic => "Мозаика (только ручная проверка 18+)",
+            Self::ScanDefect => "Дефект скана",
+        }
+    }
+
+    /// Bar/mosaic reconstruction is strictly restricted to explicitly verified regions on
+    /// permissible adult artwork and banned from folder-wide / workflow application (D05/MA-12.2).
+    pub fn is_restricted_occluded(self) -> bool {
+        matches!(self, Self::CensorBar | Self::Mosaic)
+    }
+}
+
+/// Lifecycle state of a detected candidate region (MA-12.1).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum RedrawCandidateState {
+    Proposed,
+    Edited,
+    Dismissed,
+    ProtectedSfx,
+    Applied,
+}
+
+/// Detected candidate area separated from translatable dialogue blocks (MA-12.1).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RedrawCandidate {
+    pub id: String,
+    pub kind: RedrawCandidateKind,
+    pub reason: String,
+    pub source: String,
+    /// Half-open `[x0, y0, x1, y1]` in original page pixel coordinates.
+    pub rect: [u32; 4],
+    pub state: RedrawCandidateState,
+    #[serde(default)]
+    pub confidence: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_text: Option<String>,
+    #[serde(default)]
+    pub requires_adult_manual_confirm: bool,
+    #[serde(default)]
+    pub speculative_reconstruction: bool,
+    #[serde(default)]
+    pub crosses_strip_seam: bool,
+    #[serde(default)]
+    pub sfx_protect_suggested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub art_class_hint: Option<String>,
+}
+
+/// Deterministic stable ID for a redraw candidate from kind, source, and coordinates.
+pub fn make_redraw_candidate_id(kind: RedrawCandidateKind, source: &str, rect: [u32; 4]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"miko-cand-v1:");
+    h.update(kind.as_str().as_bytes());
+    h.update(b"|");
+    h.update(source.as_bytes());
+    for c in rect {
+        h.update(c.to_le_bytes());
+    }
+    format!("cand_{}", &hex::encode(h.finalize())[..14])
+}
+
+/// Derives `SfxExclusionRect` list from candidates marked for SFX protection before cleaning.
+/// When `include_suggested` is true, also protects un-dismissed `sfx_protect_suggested` candidates.
+pub fn suggested_sfx_exclusions(
+    candidates: &[RedrawCandidate],
+    include_suggested: bool,
+) -> Vec<SfxExclusionRect> {
+    let mut out = Vec::new();
+    for c in candidates {
+        if c.state == RedrawCandidateState::Dismissed {
+            continue;
+        }
+        let protect = c.state == RedrawCandidateState::ProtectedSfx
+            || (include_suggested && c.sfx_protect_suggested);
+        if !protect || c.rect[2] <= c.rect[0] || c.rect[3] <= c.rect[1] {
+            continue;
+        }
+        out.push(SfxExclusionRect {
+            id: format!("sfx_excl_{}", c.id),
+            rect: c.rect,
+            reason: if c.reason.trim().is_empty() {
+                "Защита SFX до очистки".to_string()
+            } else {
+                c.reason.clone()
+            },
+        });
+    }
+    out
+}
+
+/// Three artist outcomes for an SFX region (MA-12.3).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum SfxOutcome {
+    KeepJapanese,
+    Remove,
+    ReplaceRussian,
+}
+
+impl SfxOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::KeepJapanese => "keep_japanese",
+            Self::Remove => "remove",
+            Self::ReplaceRussian => "replace_russian",
+        }
+    }
+
+    pub fn label_ru(self) -> &'static str {
+        match self {
+            Self::KeepJapanese => "Оставить японский",
+            Self::Remove => "Удалить",
+            Self::ReplaceRussian => "Заменить русским",
+        }
+    }
+}
+
+/// Editable standalone SFX localization layer stored separately from `TextBlock` (MA-12.3).
+/// Rendered after regular typesetting without touching bubble layout or duplicating dialogue.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SfxLayerItem {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_id: Option<String>,
+    pub outcome: SfxOutcome,
+    /// Original SFX region `[x0, y0, x1, y1]` in page pixels.
+    pub rect: [u32; 4],
+    /// Accepted redraw background layer ID (mandatory before `Remove` or `ReplaceRussian`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_layer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_original_text: Option<String>,
+    #[serde(default)]
+    pub text: String,
+    /// Center position `[x, y]` in original page pixel coordinates.
+    pub pos: [f32; 2],
+    #[serde(default)]
+    pub angle: f32,
+    #[serde(default = "default_sfx_scale")]
+    pub scale: f32,
+    #[serde(default = "default_sfx_font_size")]
+    pub font_size: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
+    #[serde(default = "default_sfx_fill")]
+    pub fill_color: String,
+    #[serde(default = "default_sfx_stroke")]
+    pub stroke_color: String,
+    #[serde(default = "default_sfx_stroke_width")]
+    pub stroke_width: i32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional suppressed dialogue block ID replaced by this SFX layer (prevents double render).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_block_id: Option<i64>,
+}
+
+fn default_sfx_scale() -> f32 {
+    1.0
+}
+
+fn default_sfx_font_size() -> i32 {
+    34
+}
+
+fn default_sfx_fill() -> String {
+    "#141418".to_string()
+}
+
+fn default_sfx_stroke() -> String {
+    "#FFFFFF".to_string()
+}
+
+fn default_sfx_stroke_width() -> i32 {
+    4
+}
+
+/// Deterministic SHA-256 fingerprint over active editable SFX layers for `final_render_key`.
+pub fn compute_sfx_layers_hash(layers: &[SfxLayerItem]) -> String {
+    use sha2::{Digest, Sha256};
+    if layers.is_empty() {
+        return String::new();
+    }
+    let encoded = serde_json::to_vec(layers).unwrap_or_default();
+    let mut h = Sha256::new();
+    h.update(b"miko-sfx-layers-v1:");
+    h.update(&encoded);
+    hex::encode(h.finalize())
 }

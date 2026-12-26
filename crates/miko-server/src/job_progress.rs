@@ -117,6 +117,9 @@ pub(crate) fn push_live_event_obj(
     let prev_analysis = live.get("analysis_summary").cloned();
     let prev_pause_batch = live.get("pause_after_batch").cloned();
     let prev_nsfw_mode = live.get("nsfw_mode").cloned();
+    let prev_local_locked = live.get("local_only_locked").cloned();
+    let prev_pause_req = live.get("pause_requested").cloned();
+    let prev_stop_req = live.get("stop_requested").cloned();
 
     let mut events = live
         .get("events")
@@ -155,6 +158,15 @@ pub(crate) fn push_live_event_obj(
         }
         if let Some(v) = prev_nsfw_mode {
             obj.insert("nsfw_mode".into(), v);
+        }
+        if let Some(v) = prev_local_locked {
+            obj.insert("local_only_locked".into(), v);
+        }
+        if let Some(v) = prev_pause_req {
+            obj.insert("pause_requested".into(), v);
+        }
+        if let Some(v) = prev_stop_req {
+            obj.insert("stop_requested".into(), v);
         }
     }
 }

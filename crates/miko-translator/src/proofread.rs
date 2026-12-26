@@ -1,7 +1,7 @@
 //! Optional local editorial pass. The first-pass cache remains a recoverable draft.
 use crate::{
     build_dynamic_prompt_context, build_translation_prompts_with_config, builtin_canon_en,
-    llamacpp::VisionDemand, lint_pair, merge_overrides, parse_flat_json_translations_for_lang,
+    lint_pair, llamacpp::VisionDemand, merge_overrides, parse_flat_json_translations_for_lang,
     restore_source_ellipses, source_contains_glossary_term, strip_model_prefix, QaMode,
     RustTranslator, TranslateBatchRequest, TranslatorError,
 };
@@ -403,6 +403,72 @@ impl RustTranslator {
         };
         apply_edits(req, blocks, &keys, &raw)
     }
+
+    /// Неизменяющий расчёт редакторских вариантов одной реплики строго через локальный GGUF.
+    /// Не пишет в кэш переводов, не обращается к облаку и освобождает устройство сразу после ответа.
+    pub async fn draft_editorial_variants(
+        &self,
+        req: &TranslateBatchRequest,
+        mode: crate::EditorialDraftMode,
+        original: &str,
+        current_translation: &str,
+        custom_instruction: Option<&str>,
+    ) -> Result<Vec<crate::EditorialVariant>, TranslatorError> {
+        let (provider, model) = strip_model_prefix(&req.model);
+        if provider != Some("llamacpp") || model.trim().is_empty() {
+            return Err(TranslatorError::UnavailableOrRefused);
+        }
+        let (system, user) = crate::build_editorial_variant_prompts(
+            mode,
+            &req.target_lang,
+            original,
+            current_translation,
+            &req.glossary,
+            &req.context_lines,
+            &req.chapter_brief,
+            custom_instruction,
+        );
+        let raw = self
+            .call_llamacpp_chat_with_images(
+                "Редактура",
+                model,
+                &system,
+                &user,
+                req.local_num_ctx,
+                req.llamacpp_n_cpu_moe,
+                &[],
+                VisionDemand::Off,
+                Some(0.25),
+            )
+            .await?;
+        crate::parse_editorial_variants(&raw, mode, original, current_translation)
+            .map_err(|_| TranslatorError::UnavailableOrRefused)
+    }
+
+    /// Неизменяющий расчёт предложений вычитки для одной страницы (на копии блоков).
+    /// Возвращает список `(block_id, before_text, after_text)` без записи на диск и в кэш.
+    pub async fn draft_proofread_page(
+        &self,
+        req: &TranslateBatchRequest,
+        blocks: &[TextBlock],
+        editable: &[bool],
+    ) -> Result<Vec<(i64, String, String)>, TranslatorError> {
+        let mut cloned = blocks.to_vec();
+        let _ = self
+            .proofread_local_page(req, &mut cloned, editable, None)
+            .await?;
+        let mut diffs = Vec::new();
+        for (before, after) in blocks.iter().zip(cloned.iter()) {
+            if !before.is_deleted && before.translated_text != after.translated_text {
+                diffs.push((
+                    before.id,
+                    before.translated_text.clone(),
+                    after.translated_text.clone(),
+                ));
+            }
+        }
+        Ok(diffs)
+    }
 }
 
 #[cfg(test)]
@@ -470,7 +536,8 @@ mod tests {
 
         // 2. Markdown code fence + prose + null for unchanged key
         let mut p2 = make_page();
-        let raw_fenced = "Sure, here are the edits:\n```json\n{\"0\": null, \"1\": \"Too close!\"}\n```";
+        let raw_fenced =
+            "Sure, here are the edits:\n```json\n{\"0\": null, \"1\": \"Too close!\"}\n```";
         assert_eq!(apply_edits(&req, &mut p2, &keys, raw_fenced).unwrap(), 1);
         assert_eq!(p2[0].translated_text, "Excuse me, old man...");
         assert_eq!(p2[1].translated_text, "Too close!");
@@ -498,12 +565,20 @@ mod tests {
 
     #[test]
     fn suspicious_ocr_cipher_and_school_qa_linter_work_as_expected() {
-        assert!(has_suspicious_ocr_cipher_or_numeral("ボクは堀田キュウジ C学Ⅱ年"));
-        assert!(has_suspicious_ocr_cipher_or_numeral("ボクは堀田キュウジ CIII年"));
+        assert!(has_suspicious_ocr_cipher_or_numeral(
+            "ボクは堀田キュウジ C学Ⅱ年"
+        ));
+        assert!(has_suspicious_ocr_cipher_or_numeral(
+            "ボクは堀田キュウジ CIII年"
+        ));
         assert!(has_suspicious_ocr_cipher_or_numeral("K校3年"));
-        assert!(has_suspicious_ocr_cipher_or_numeral("アナタの■コンを今後数十年間維持する事"));
+        assert!(has_suspicious_ocr_cipher_or_numeral(
+            "アナタの■コンを今後数十年間維持する事"
+        ));
         assert!(has_suspicious_ocr_cipher_or_numeral("お艦こ"));
-        assert!(has_suspicious_ocr_cipher_or_numeral("おぁんこを舐められると"));
+        assert!(has_suspicious_ocr_cipher_or_numeral(
+            "おぁんこを舐められると"
+        ));
         assert!(has_suspicious_ocr_cipher_or_numeral("お曇んこ"));
         assert!(has_suspicious_ocr_cipher_or_numeral("ワメメ"));
         assert!(has_suspicious_ocr_cipher_or_numeral("■まここ"));
@@ -513,7 +588,10 @@ mod tests {
         assert!(!has_suspicious_ocr_cipher_or_numeral("CLASS II"));
 
         let canon = builtin_canon_en();
-        assert!(!crate::is_explicit_nsfw_line(canon, "ボクは堀田キュウジ C学Ⅱ年"));
+        assert!(!crate::is_explicit_nsfw_line(
+            canon,
+            "ボクは堀田キュウジ C学Ⅱ年"
+        ));
         let hits = crate::match_canon(
             canon,
             &[
@@ -613,7 +691,10 @@ mod tests {
         let raw = r#"{"0":"A dream loligirl out of thin air...!","1":"My name is someone, a time traveler."}"#;
         let changed = apply_edits(&req, &mut page, &keys, raw).unwrap();
         assert_eq!(changed, 1);
-        assert_eq!(page[0].translated_text, "A dream loligirl out of thin air...!");
+        assert_eq!(
+            page[0].translated_text,
+            "A dream loligirl out of thin air...!"
+        );
         assert_eq!(page[1].translated_text, "My name is Miku, a time traveler.");
     }
 
@@ -696,7 +777,10 @@ mod tests {
         let changed = apply_edits(&req, &mut page, &keys, raw).unwrap();
         assert_eq!(changed, 0);
         assert!(page[0].translated_text.contains("better dad"));
-        assert!(!page[0].translated_text.to_ascii_lowercase().contains("instead of"));
+        assert!(!page[0]
+            .translated_text
+            .to_ascii_lowercase()
+            .contains("instead of"));
         assert!(page[1].translated_text.contains("mister"));
         assert!(page[2].translated_text.contains("in the future"));
     }

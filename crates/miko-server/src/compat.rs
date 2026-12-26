@@ -160,7 +160,10 @@ pub async fn get_model_storage(State(state): State<Arc<AppState>>) -> Json<Value
                 .join(spec.filename);
             let installed = p.is_file() && p.metadata().map(|m| m.len()).unwrap_or(0) > 1_000_000;
             let raw_path = p.to_string_lossy();
-            let path_str = raw_path.strip_prefix(r"\\?\").unwrap_or(&raw_path).to_string();
+            let path_str = raw_path
+                .strip_prefix(r"\\?\")
+                .unwrap_or(&raw_path)
+                .to_string();
             json!({
                 "id": spec.id,
                 "title": spec.title,
@@ -178,9 +181,10 @@ pub async fn get_model_storage(State(state): State<Arc<AppState>>) -> Json<Value
 
     let client = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(2))
         .build()
-        .unwrap_or_default();
+        .expect("loopback Ollama client");
     let mut ollama_models = Vec::new();
     let mut total_ollama_bytes = 0u64;
     if let Ok(resp) = client.get("http://127.0.0.1:11434/api/tags").send().await {
@@ -317,9 +321,10 @@ pub async fn post_delete_model(
     if payload.category.as_deref() == Some("gguf") || raw_id.starts_with("llamacpp::") {
         let rel = raw_id.strip_prefix("llamacpp::").unwrap_or(raw_id);
         let manager = state.translator.llamacpp();
-        let lease = manager
-            .acquire_device(format!("Удаление GGUF · {rel}"))
-            .await;
+        let lease = match manager.admit(format!("Удаление GGUF · {rel}")).await {
+            Ok(lease) => lease,
+            Err(e) => return (StatusCode::CONFLICT, Json(json!({"detail":e}))).into_response(),
+        };
         let Ok((primary, _, shards)) = manager.resolve_gguf_path(rel) else {
             return (
                 StatusCode::NOT_FOUND,
@@ -347,16 +352,40 @@ pub async fn post_delete_model(
     }
 
     let clean = raw_id.strip_prefix("ollama::").unwrap_or(raw_id);
+    let lease = match state
+        .translator
+        .llamacpp()
+        .admit("Удаление модели Ollama")
+        .await
+    {
+        Ok(lease) => lease,
+        Err(e) => return (StatusCode::CONFLICT, Json(json!({"detail":e}))).into_response(),
+    };
     let client = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
         .build()
-        .unwrap_or_default();
+        .expect("loopback Ollama client");
+    use miko_core::storage::operations::{Outcome, Resource};
+    let work = match lease.start(Resource::Ollama, 0) {
+        Ok(work) => work,
+        Err(e) => return (StatusCode::CONFLICT, Json(json!({"detail":e}))).into_response(),
+    };
     let res = client
         .delete("http://127.0.0.1:11434/api/delete")
         .json(&json!({ "name": clean }))
         .send()
         .await;
+    let outcome = match &res {
+        Ok(r) if r.status().is_success() => Outcome::Done,
+        Ok(_) => Outcome::Http,
+        Err(e) if e.is_connect() => Outcome::Failed,
+        Err(_) => Outcome::Unknown,
+    };
+    if let Err(e) = work.finish(outcome) {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"detail":e}))).into_response();
+    }
     match res {
         Ok(r) if r.status().is_success() => {
             Json(json!({"status": "ok", "deleted": clean})).into_response()
@@ -366,9 +395,9 @@ pub async fn post_delete_model(
             Json(json!({"detail": format!("Ollama вернула HTTP {}", r.status())})),
         )
             .into_response(),
-        Err(e) => (
+        Err(_) => (
             StatusCode::BAD_GATEWAY,
-            Json(json!({"detail": format!("Ошибка связи с Ollama: {e}")})),
+            Json(json!({"detail": "Ошибка связи с Ollama"})),
         )
             .into_response(),
     }
@@ -495,6 +524,69 @@ fn shortening_url<'a>(
     }
 }
 
+/// Чистый расчёт сокращённого черновика реплики без записи на диск (MA-06.1).
+pub(crate) async fn draft_shorten_text(
+    state: &AppState,
+    cfg: &miko_core::AppConfig,
+    target_lang: &str,
+    current_tr: &str,
+    source: &str,
+    local_origin: bool,
+    pinned_local_model: Option<&str>,
+) -> (String, bool) {
+    let overrides = state.db.load_canon_overrides("en").unwrap_or_default();
+    let canon = miko_translator::merge_overrides(miko_translator::builtin_canon_en(), &overrides);
+    let shorten_sys = format!(
+        "Rewrite each input comic dialogue line in language '{target_lang}' to be ~30% shorter in character length while preserving the exact meaning, character voice, and emotional tone. Return ONLY the JSON mapping with shortened lines."
+    );
+    let shorten_prompt_cfg = miko_translator::PromptConfig {
+        split_nsfw_phrases_to_local: if pinned_local_model.is_some() {
+            false
+        } else {
+            cfg.preflight_nsfw_split
+        },
+        canon_overrides: overrides,
+        anti_censorship: cfg.anti_censorship_prompt,
+        anti_censorship_custom_prompt: cfg.anti_censorship_custom_prompt.clone(),
+        custom_system_prompt: shorten_sys,
+        custom_context_prompt: cfg.custom_context_prompt.clone(),
+        adult_canon_en: cfg.adult_canon_en,
+        ..Default::default()
+    };
+    let model = pinned_local_model.unwrap_or(&cfg.selected_model);
+    let (url, api_key, cloud_only) = if pinned_local_model.is_some() {
+        ("", "", false)
+    } else {
+        (
+            shortening_url(cfg, source, local_origin, &canon),
+            cfg.unsloth_api_key.as_str(),
+            cfg.cloud_only_no_local_fallback,
+        )
+    };
+    match state
+        .translator
+        .translate_single_text_with_prompts(
+            current_tr,
+            target_lang,
+            model,
+            &cfg.local_fallback_model_multilang,
+            cloud_only,
+            url,
+            api_key,
+            &[],
+            &shorten_prompt_cfg,
+            false,
+            None,
+        )
+        .await
+    {
+        Ok((s, res)) if !s.trim().is_empty() => {
+            (s.trim().to_string(), res.blocks[0].translation_local)
+        }
+        _ => (current_tr.to_string(), local_origin),
+    }
+}
+
 pub async fn shorten_block_text(
     State(state): State<Arc<AppState>>,
     Json(mut payload): Json<ShortenBlockPayload>,
@@ -526,45 +618,10 @@ pub async fn shorten_block_text(
         .filter(|s| !s.trim().is_empty())
         .or(payload.original_text.as_deref())
         .unwrap_or("");
-    let overrides = state.db.load_canon_overrides("en").unwrap_or_default();
-    let canon = miko_translator::merge_overrides(miko_translator::builtin_canon_en(), &overrides);
-    let shorten_sys = format!(
-        "Rewrite each input comic dialogue line in language '{t_lang}' to be ~30% shorter in character length while preserving the exact meaning, character voice, and emotional tone. Return ONLY the JSON mapping with shortened lines."
-    );
-    let shorten_prompt_cfg = miko_translator::PromptConfig {
-        split_nsfw_phrases_to_local: cfg.preflight_nsfw_split,
-        canon_overrides: overrides,
-        anti_censorship: cfg.anti_censorship_prompt,
-        anti_censorship_custom_prompt: cfg.anti_censorship_custom_prompt.clone(),
-        custom_system_prompt: shorten_sys,
-        custom_context_prompt: cfg.custom_context_prompt.clone(),
-        adult_canon_en: cfg.adult_canon_en,
-        ..Default::default()
-    };
     let local = payload.translation_local
         || target_idx.is_some_and(|i| payload.blocks[i].translation_local);
-    let (shortened, translation_local) = match state
-        .translator
-        .translate_single_text_with_prompts(
-            &current_tr,
-            &t_lang,
-            &cfg.selected_model,
-            &cfg.local_fallback_model_multilang,
-            cfg.cloud_only_no_local_fallback,
-            shortening_url(&cfg, source, local, &canon),
-            &cfg.unsloth_api_key,
-            &[],
-            &shorten_prompt_cfg,
-            false,
-            None,
-        )
-        .await
-    {
-        Ok((s, res)) if !s.trim().is_empty() => {
-            (s.trim().to_string(), res.blocks[0].translation_local)
-        }
-        _ => (current_tr.clone(), local),
-    };
+    let (shortened, translation_local) =
+        draft_shorten_text(&state, &cfg, &t_lang, &current_tr, source, local, None).await;
     if let Some(idx) = target_idx {
         payload.blocks[idx].translated_text = shortened.clone();
         payload.blocks[idx].translation_local = translation_local;
@@ -605,28 +662,46 @@ pub async fn shorten_block_text(
             let ovf = payload.overflow_mode.unwrap_or(cfg.overflow_mode);
             match tokio::task::spawn_blocking(move || -> Result<_, String> {
                 let rgb = image::open(&src_p).map_err(|e| e.to_string())?.to_rgb8();
-                let src_s = src_p.to_string_lossy().to_string();
-                let mtime = folder_job::file_stamp_ns(&src_p);
-                let blks_for_clean = blks_clone.clone();
-                let cl = st_clone.with_cleaner_engine("Редактор · очистка", move |eng| {
-                    eng.clean_image(
-                        &rgb,
-                        &blks_for_clean,
-                        &CleanOptions {
-                            skip_untranslated: true,
-                            shrink_cuda_arena: true,
-                            ..Default::default()
-                        },
-                        Some(&src_s),
-                        mtime,
-                    )
-                    .map_err(|e| e.to_string())
-                })?;
-                let rr = st_clone
+                let page_meta = dst_p
+                    .parent()
+                    .and_then(|dir| store::read(dir).ok())
+                    .and_then(|m| store::key(&src_p).ok().map(|k| m["pages"][k].clone()))
+                    .filter(Value::is_object);
+                let prepared = crate::redraw_store::prepare_page_canvas(
+                    &st_clone,
+                    "Редактор · очистка",
+                    Some(&src_p),
+                    dst_p.parent(),
+                    page_meta.as_ref(),
+                    &rgb,
+                    &blks_clone,
+                    CleanOptions {
+                        skip_untranslated: true,
+                        shrink_cuda_arena: true,
+                        ..Default::default()
+                    },
+                )?;
+                let typo_sig = json!({
+                    "min": min_fs,
+                    "max": max_fs,
+                    "scale": scale_pct,
+                    "upper": up,
+                    "ovf": ovf,
+                });
+                let page_sfx_layers = page_meta
+                    .as_ref()
+                    .map(crate::redraw_store::parse_page_sfx_layers)
+                    .unwrap_or_default();
+                let page_sfx_excl: Vec<miko_core::SfxExclusionRect> = page_meta
+                    .as_ref()
+                    .and_then(|pm| serde_json::from_value(pm["sfx_exclusions"].clone()).ok())
+                    .unwrap_or_default();
+                let (rr, _) = st_clone
                     .renderer
-                    .render_page(
-                        &cl.cleaned,
+                    .render_page_with_sfx(
+                        &prepared.canvas,
                         &mut blks_clone,
+                        &page_sfx_layers,
                         &RenderOptions {
                             min_font_size: min_fs,
                             max_font_size: max_fs,
@@ -639,6 +714,16 @@ pub async fn shorten_block_text(
                     .map_err(|e| e.to_string())?;
                 let mut page = store::page_data(&blks_clone);
                 page["target_lang"] = json!(t_lang);
+                page["source_sha256"] = json!(prepared.source_sha256);
+                page["composite_hash"] = json!(prepared.composite_hash);
+                page["final_render_key"] =
+                    json!(crate::redraw_store::compute_final_render_key_with_sfx(
+                        &prepared.composite_hash,
+                        &blks_clone,
+                        &typo_sig,
+                        &page_sfx_excl,
+                        &page_sfx_layers,
+                    ));
                 let v = store::publish(
                     &src_p,
                     &dst_p,
@@ -725,26 +810,35 @@ pub async fn chapter_qa_check(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<ChapterQaPayload>,
 ) -> Response {
-    if let Err(err) = reject_unc_path(Some(&payload.folder_path), "folder_path") {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"detail": err.to_string()})),
-        )
-            .into_response();
-    }
-    let src_dir = folder_job::unwrap_source_folder(Path::new(payload.folder_path.trim()));
-    if !state.allowed_roots.is_within_allowed_roots(&src_dir) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"detail": "Папка вне разрешённых директорий"})),
-        )
-            .into_response();
-    }
     let t_lang = payload.target_lang.unwrap_or_else(|| "en".to_string());
+    let threshold = payload.tiny_threshold_px.unwrap_or(14);
+    match chapter_qa_summary(&state, &payload.folder_path, &t_lang, threshold) {
+        Ok(val) => Json(val).into_response(),
+        Err((code, body)) => (code, Json(body)).into_response(),
+    }
+}
+
+pub(crate) fn chapter_qa_summary(
+    state: &AppState,
+    folder_path: &str,
+    target_lang: &str,
+    tiny_threshold_px: i32,
+) -> Result<Value, (StatusCode, Value)> {
+    if let Err(err) = reject_unc_path(Some(folder_path), "folder_path") {
+        return Err((StatusCode::BAD_REQUEST, json!({"detail": err.to_string()})));
+    }
+    let src_dir = folder_job::unwrap_source_folder(Path::new(folder_path.trim()));
+    if !state.allowed_roots.is_within_allowed_roots(&src_dir) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            json!({"detail": "Папка вне разрешённых директорий"}),
+        ));
+    }
+    let t_lang = target_lang.to_string();
     let out_dir = folder_job::output_dir_for_folder(&src_dir, &t_lang);
     let images = folder_job::collect_folder_images(&src_dir);
     let manifest = folder_job::load_manifest(&out_dir);
-    let threshold = payload.tiny_threshold_px.unwrap_or(14).clamp(9, 26);
+    let threshold = tiny_threshold_px.clamp(9, 26);
 
     let cfg = state
         .config
@@ -754,7 +848,7 @@ pub async fn chapter_qa_check(
     let is_en_canon = t_lang.trim().eq_ignore_ascii_case("en") && cfg.adult_canon_en;
     let locks: Vec<miko_core::GlossaryEntry> =
         serde_json::from_value(manifest["name_lock"].clone()).unwrap_or_default();
-    let qa_glossary = crate::translation::glossary(&state, &cfg, Some(&src_dir), &locks);
+    let qa_glossary = crate::translation::glossary(state, &cfg, Some(&src_dir), &locks);
     let mut names = std::collections::BTreeMap::<String, Value>::new();
     let mut recovered = 0;
     let mut outside = 0;
@@ -1003,7 +1097,7 @@ pub async fn chapter_qa_check(
     };
     let min_fs = all_fs.first().copied().unwrap_or(0);
 
-    Json(json!({
+    Ok(json!({
         "status": "ok",
         "total_pages": images.len(),
         "translated_pages": translated_pages,
@@ -1017,7 +1111,462 @@ pub async fn chapter_qa_check(
         "issues_count": issues.len(),
         "issues": issues,
     }))
-    .into_response()
+}
+
+/// MA-15.3: Visual pair finding produced by deterministic comparison of original vs published
+/// output of a single verified revision & `output_sha256`.
+#[derive(Debug, Clone)]
+pub(crate) struct VisualPairFinding {
+    pub category: &'static str, // "poor_cleaning" | "art_damage" | "seam_artifact"
+    pub is_fact: bool,
+    pub severity: &'static str, // "high" | "medium" | "low"
+    pub block_id: Option<i64>,
+    pub coords: [i32; 4],
+    pub rule: &'static str,
+    pub explanation: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct VisualPairAudit {
+    pub checked: bool,
+    pub unavailable_reason: Option<String>,
+    #[allow(dead_code)]
+    pub revision: u64,
+    pub output_sha256: String,
+    pub tiled_long_strip: bool,
+    pub findings: Vec<VisualPairFinding>,
+}
+
+#[inline]
+fn rgb_lum(r: u8, g: u8, b: u8) -> f32 {
+    (77.0 * r as f32 + 150.0 * g as f32 + 29.0 * b as f32) / 256.0
+}
+
+fn band_lum_mean(img: &image::RgbImage, x0: i32, y0: i32, x1: i32, y1: i32) -> Option<f32> {
+    let (w, h) = img.dimensions();
+    let ax0 = x0.clamp(0, w as i32) as u32;
+    let ay0 = y0.clamp(0, h as i32) as u32;
+    let ax1 = x1.clamp(0, w as i32) as u32;
+    let ay1 = y1.clamp(0, h as i32) as u32;
+    if ax1 <= ax0 || ay1 <= ay0 {
+        return None;
+    }
+    let mut sum = 0.0f64;
+    let mut cnt = 0u64;
+    for y in ay0..ay1 {
+        for x in ax0..ax1 {
+            let p = img.get_pixel(x, y);
+            sum += rgb_lum(p[0], p[1], p[2]) as f64;
+            cnt += 1;
+        }
+    }
+    (cnt > 0).then(|| (sum / cnt as f64) as f32)
+}
+
+fn measure_rect_seam_step(img: &image::RgbImage, rect: [i32; 4]) -> Option<f32> {
+    let [x0, y0, x1, y1] = rect;
+    if x1 - x0 < 12 || y1 - y0 < 12 {
+        return None;
+    }
+    let band = 3i32;
+    let mut diffs = Vec::with_capacity(4);
+    if let (Some(o), Some(i)) = (
+        band_lum_mean(img, x0, y0 - band, x1, y0),
+        band_lum_mean(img, x0, y0, x1, y0 + band),
+    ) {
+        diffs.push((o - i).abs());
+    }
+    if let (Some(o), Some(i)) = (
+        band_lum_mean(img, x0, y1, x1, y1 + band),
+        band_lum_mean(img, x0, y1 - band, x1, y1),
+    ) {
+        diffs.push((o - i).abs());
+    }
+    if let (Some(o), Some(i)) = (
+        band_lum_mean(img, x0 - band, y0, x0, y1),
+        band_lum_mean(img, x0, y0, x0 + band, y1),
+    ) {
+        diffs.push((o - i).abs());
+    }
+    if let (Some(o), Some(i)) = (
+        band_lum_mean(img, x1, y0, x1 + band, y1),
+        band_lum_mean(img, x1 - band, y0, x1, y1),
+    ) {
+        diffs.push((o - i).abs());
+    }
+    if diffs.is_empty() {
+        None
+    } else {
+        Some(diffs.iter().sum::<f32>() / diffs.len() as f32)
+    }
+}
+
+/// MA-15.3: Deterministic comparison of original vs published output of ONE verified revision
+/// with publication freshness check (`revision > 0`, `store::current`, `output_sha256` match).
+/// Checks `art_damage`, `poor_cleaning`, and `seam_artifact` in bounded tiles (long-strip safe).
+pub(crate) fn inspect_visual_pair_for_revision(
+    src_dir: &Path,
+    out_dir: &Path,
+    manifest: &Value,
+    page_name: &str,
+    target_lang: &str,
+) -> VisualPairAudit {
+    let src_p = src_dir.join(page_name);
+    let out_p = out_dir.join(page_name);
+    let pval = &manifest["pages"][page_name];
+    let rev = if pval.is_object() {
+        store::revision(pval)
+    } else {
+        0
+    };
+
+    if rev == 0 || !pval.is_object() {
+        return VisualPairAudit {
+            checked: false,
+            unavailable_reason: Some(
+                "Страница ещё не опубликована (revision=0) — визуальное сравнение недоступно"
+                    .into(),
+            ),
+            revision: rev,
+            output_sha256: String::new(),
+            tiled_long_strip: false,
+            findings: Vec::new(),
+        };
+    }
+    if !src_p.is_file() || !out_p.is_file() {
+        return VisualPairAudit {
+            checked: false,
+            unavailable_reason: Some(
+                "Отсутствует исходник или опубликованный файл страницы — визуальное сравнение недоступно".into(),
+            ),
+            revision: rev,
+            output_sha256: String::new(),
+            tiled_long_strip: false,
+            findings: Vec::new(),
+        };
+    }
+    if !store::current(pval, &src_p) {
+        return VisualPairAudit {
+            checked: false,
+            unavailable_reason: Some(
+                "Исходный файл изменился относительно опубликованной ревизии (X03) — требуется перепубликация".into(),
+            ),
+            revision: rev,
+            output_sha256: String::new(),
+            tiled_long_strip: false,
+            findings: Vec::new(),
+        };
+    }
+    let integrity = store::inspect_output_state(out_dir, manifest, page_name);
+    if !matches!(
+        integrity,
+        store::OutputIntegrity::Verified | store::OutputIntegrity::LegacyOk
+    ) {
+        return VisualPairAudit {
+            checked: false,
+            unavailable_reason: Some(format!(
+                "Выходной файл не прошёл проверку целостности ({}) — визуальное сравнение отключено до восстановления",
+                integrity.as_str()
+            )),
+            revision: rev,
+            output_sha256: String::new(),
+            tiled_long_strip: false,
+            findings: Vec::new(),
+        };
+    }
+    let live_out_sha = crate::redraw_store::file_sha256(&out_p).unwrap_or_default();
+    if let Some(exp_sha) = pval["output_sha256"].as_str().filter(|s| !s.is_empty()) {
+        if exp_sha != live_out_sha {
+            return VisualPairAudit {
+                checked: false,
+                unavailable_reason: Some(
+                    "Хеш опубликованных байтов не совпадает с output_sha256 ревизии — отчёт устарел".into(),
+                ),
+                revision: rev,
+                output_sha256: live_out_sha,
+                tiled_long_strip: false,
+                findings: Vec::new(),
+            };
+        }
+    }
+
+    let Ok(orig_img) = image::open(&src_p).map(|im| im.to_rgb8()) else {
+        return VisualPairAudit {
+            checked: false,
+            unavailable_reason: Some("Не удалось декодировать исходное изображение".into()),
+            revision: rev,
+            output_sha256: live_out_sha,
+            tiled_long_strip: false,
+            findings: Vec::new(),
+        };
+    };
+    let Ok(out_img) = image::open(&out_p).map(|im| im.to_rgb8()) else {
+        return VisualPairAudit {
+            checked: false,
+            unavailable_reason: Some("Не удалось декодировать опубликованное изображение".into()),
+            revision: rev,
+            output_sha256: live_out_sha,
+            tiled_long_strip: false,
+            findings: Vec::new(),
+        };
+    };
+    let (w, h) = orig_img.dimensions();
+    if out_img.dimensions() != (w, h) || w == 0 || h == 0 {
+        return VisualPairAudit {
+            checked: false,
+            unavailable_reason: Some(format!(
+                "Размеры оригинала ({w}×{h}) и опубликованного вывода ({}×{}) не совпадают",
+                out_img.width(),
+                out_img.height()
+            )),
+            revision: rev,
+            output_sha256: live_out_sha,
+            tiled_long_strip: false,
+            findings: Vec::new(),
+        };
+    }
+
+    let blocks: Vec<TextBlock> = serde_json::from_value(pval["blocks"].clone()).unwrap_or_default();
+    let (_, layers, sfx_exclusions) =
+        crate::redraw_store::parse_page_layer_meta(pval).unwrap_or_default();
+    let sfx_layers: Vec<miko_core::SfxLayerItem> =
+        serde_json::from_value(pval["sfx_layers"].clone()).unwrap_or_default();
+
+    // Build authorized edit rectangles (text blocks + enabled redraw layers + SFX layers)
+    let mut allowed_rects: Vec<[i32; 4]> = Vec::new();
+    for b in &blocks {
+        if !b.is_deleted {
+            allowed_rects.push([
+                b.bbox[0] - 10,
+                b.bbox[1] - 10,
+                b.bbox[2] + 10,
+                b.bbox[3] + 10,
+            ]);
+        }
+    }
+    for l in layers.iter().filter(|l| l.enabled) {
+        allowed_rects.push([
+            l.rect[0] as i32 - 6,
+            l.rect[1] as i32 - 6,
+            l.rect[2] as i32 + 6,
+            l.rect[3] as i32 + 6,
+        ]);
+    }
+    for s in &sfx_layers {
+        allowed_rects.push([
+            s.rect[0] as i32 - 8,
+            s.rect[1] as i32 - 8,
+            s.rect[2] as i32 + 8,
+            s.rect[3] as i32 + 8,
+        ]);
+    }
+    for sx in &sfx_exclusions {
+        allowed_rects.push([
+            sx.rect[0] as i32 - 6,
+            sx.rect[1] as i32 - 6,
+            sx.rect[2] as i32 + 6,
+            sx.rect[3] as i32 + 6,
+        ]);
+    }
+
+    let mut findings = Vec::new();
+    let tiled_long_strip = h > 2048;
+
+    // 1. ArtDamage: scan outside ALL authorized regions in bounded horizontal strips (<= 2048 px)
+    let tile_h = 2048u32;
+    let mut dmg_count = 0usize;
+    let mut outside_total = 0usize;
+    let mut dmg_x0 = i32::MAX;
+    let mut dmg_y0 = i32::MAX;
+    let mut dmg_x1 = 0i32;
+    let mut dmg_y1 = 0i32;
+
+    let mut y_start = 0u32;
+    while y_start < h {
+        let y_end = (y_start + tile_h).min(h);
+        for y in y_start..y_end {
+            let yi = y as i32;
+            for x in 0..w {
+                let xi = x as i32;
+                if allowed_rects
+                    .iter()
+                    .any(|r| xi >= r[0] && xi < r[2] && yi >= r[1] && yi < r[3])
+                {
+                    continue;
+                }
+                outside_total += 1;
+                let a = orig_img.get_pixel(x, y);
+                let b = out_img.get_pixel(x, y);
+                let d = (a[0] as i32 - b[0] as i32)
+                    .abs()
+                    .max((a[1] as i32 - b[1] as i32).abs())
+                    .max((a[2] as i32 - b[2] as i32).abs());
+                if d > 28 {
+                    dmg_count += 1;
+                    dmg_x0 = dmg_x0.min(xi);
+                    dmg_y0 = dmg_y0.min(yi);
+                    dmg_x1 = dmg_x1.max(xi + 1);
+                    dmg_y1 = dmg_y1.max(yi + 1);
+                }
+            }
+        }
+        y_start = y_end;
+    }
+
+    let dmg_ratio = if outside_total > 0 {
+        dmg_count as f64 / outside_total as f64
+    } else {
+        0.0
+    };
+    if dmg_count >= 48 && dmg_ratio >= 0.0005 {
+        let is_fact = dmg_count >= 120 || dmg_ratio >= 0.002;
+        findings.push(VisualPairFinding {
+            category: "art_damage",
+            is_fact,
+            severity: if is_fact { "high" } else { "medium" },
+            block_id: None,
+            coords: [dmg_x0, dmg_y0, dmg_x1, dmg_y1],
+            rule: "outside_authorized_diff",
+            explanation: format!(
+                "Обнаружены изменения рисунка вне всех рамок текста и слоёв ретуши: {dmg_count} px ({:.2}% области вне правок).",
+                dmg_ratio * 100.0
+            ),
+            detail: format!(
+                "page={page_name}, rev={rev}, outside_dmg_px={dmg_count}, ratio={dmg_ratio:.5}"
+            ),
+        });
+    }
+
+    // 2. PoorCleaning: detect untouched original dark ink surviving inside cleaned/translated blocks
+    for b in &blocks {
+        if b.is_deleted || crate::ai::qa::is_intentionally_preserved(b, target_lang) {
+            continue;
+        }
+        let x0 = b.bbox[0].clamp(0, w as i32) as u32;
+        let y0 = b.bbox[1].clamp(0, h as i32) as u32;
+        let x1 = b.bbox[2].clamp(0, w as i32) as u32;
+        let y1 = b.bbox[3].clamp(0, h as i32) as u32;
+        let bw = x1.saturating_sub(x0);
+        let bh = y1.saturating_sub(y0);
+        if bw < 20 || bh < 20 {
+            continue;
+        }
+        let has_tr = !b.translated_text.trim().is_empty();
+        // When translation is rendered, inspect outer 5px inner rim (avoiding centered Russian glyphs);
+        // when block has no rendered text, inspect entire interior.
+        let margin = 5u32.min(bw / 4).min(bh / 4);
+        let mut orig_dark = 0usize;
+        let mut retained_dark = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if has_tr
+                    && x >= x0 + margin
+                    && x < x1.saturating_sub(margin)
+                    && y >= y0 + margin
+                    && y < y1.saturating_sub(margin)
+                {
+                    continue;
+                }
+                let pa = orig_img.get_pixel(x, y);
+                let pb = out_img.get_pixel(x, y);
+                let la = rgb_lum(pa[0], pa[1], pa[2]);
+                if la < 95.0 {
+                    orig_dark += 1;
+                    let lb = rgb_lum(pb[0], pb[1], pb[2]);
+                    let d = (pa[0] as i32 - pb[0] as i32)
+                        .abs()
+                        .max((pa[1] as i32 - pb[1] as i32).abs())
+                        .max((pa[2] as i32 - pb[2] as i32).abs());
+                    if lb < 95.0 && d < 18 {
+                        retained_dark += 1;
+                    }
+                }
+            }
+        }
+        if orig_dark >= 40 {
+            let ratio = retained_dark as f32 / orig_dark as f32;
+            let min_ratio = if has_tr { 0.48 } else { 0.38 };
+            let min_px = if has_tr { 50 } else { 40 };
+            if retained_dark >= min_px && ratio >= min_ratio {
+                let is_fact = ratio >= 0.62 && retained_dark >= 80;
+                findings.push(VisualPairFinding {
+                    category: "poor_cleaning",
+                    is_fact,
+                    severity: if is_fact { "high" } else { "medium" },
+                    block_id: Some(b.id),
+                    coords: b.bbox,
+                    rule: "retained_source_ink",
+                    explanation: format!(
+                        "В области блока #{} сохранилось {:.0}% исходного тёмного контура ({retained_dark} из {orig_dark} px) — вероятна неполная очистка.",
+                        b.id,
+                        ratio * 100.0
+                    ),
+                    detail: format!(
+                        "page={page_name}, rev={rev}, block={}, retained_px={retained_dark}/{orig_dark}",
+                        b.id
+                    ),
+                });
+            }
+        }
+    }
+
+    // 3. SeamArtifact: check luminance step delta along enabled redraw layers & cleaned free-text rects
+    let mut seam_targets: Vec<([i32; 4], Option<i64>, String)> = Vec::new();
+    for l in layers.iter().filter(|l| l.enabled) {
+        seam_targets.push((
+            [
+                l.rect[0] as i32,
+                l.rect[1] as i32,
+                l.rect[2] as i32,
+                l.rect[3] as i32,
+            ],
+            None,
+            format!("слоя ретуши {}", l.id),
+        ));
+    }
+    for b in &blocks {
+        if !b.is_deleted
+            && b.is_free_text
+            && !crate::ai::qa::is_intentionally_preserved(b, target_lang)
+        {
+            seam_targets.push((b.bbox, Some(b.id), format!("свободной надписи #{}", b.id)));
+        }
+    }
+    for (rect, bid, label) in seam_targets {
+        if let (Some(orig_step), Some(out_step)) = (
+            measure_rect_seam_step(&orig_img, rect),
+            measure_rect_seam_step(&out_img, rect),
+        ) {
+            let delta = (out_step - orig_step).abs();
+            if delta >= 32.0 {
+                let is_fact = delta >= 48.0;
+                findings.push(VisualPairFinding {
+                    category: "seam_artifact",
+                    is_fact,
+                    severity: if is_fact { "high" } else { "medium" },
+                    block_id: bid,
+                    coords: rect,
+                    rule: "seam_luminance_step",
+                    explanation: format!(
+                        "Заметный резкий стык по границе {label}: скачок яркости Δ={delta:.1} относительно оригинала."
+                    ),
+                    detail: format!(
+                        "page={page_name}, rev={rev}, orig_step={orig_step:.1}, out_step={out_step:.1}, delta={delta:.1}"
+                    ),
+                });
+            }
+        }
+    }
+
+    VisualPairAudit {
+        checked: true,
+        unavailable_reason: None,
+        revision: rev,
+        output_sha256: live_out_sha,
+        tiled_long_strip,
+        findings,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1250,31 +1799,31 @@ pub async fn chapter_qa_autofix(
         }
         let expected = store::revision(saved);
         let source_stamp = store::stamp(&src_p);
+        let saved_owned = saved.clone();
         match tokio::task::spawn_blocking(move || -> Result<(), String> {
             let rgb = image::open(&src_p).map_err(|e| e.to_string())?.to_rgb8();
-            let src_s = src_p.to_string_lossy().to_string();
-            let mtime = folder_job::file_stamp_ns(&src_p);
-            let blks_for_clean = blocks.clone();
-            let cl = st_cr.with_cleaner_engine("Редактор · очистка", move |eng| {
-                eng.clean_image(
-                    &rgb,
-                    &blks_for_clean,
-                    &CleanOptions {
-                        skip_untranslated: true,
-                        shrink_cuda_arena: true,
-                        ..Default::default()
-                    },
-                    Some(&src_s),
-                    mtime,
-                )
-                .map_err(|e| e.to_string())
-            })?;
+            let prepared = crate::redraw_store::prepare_page_canvas(
+                &st_cr,
+                "Редактор · очистка",
+                Some(&src_p),
+                dst_p.parent(),
+                Some(&saved_owned),
+                &rgb,
+                &blocks,
+                CleanOptions {
+                    skip_untranslated: true,
+                    shrink_cuda_arena: true,
+                    ..Default::default()
+                },
+            )?;
             let def_font = cfg_c.resolve_default_font_path(&st_cr.base_dir);
-            let mut rr = st_cr
+            let page_sfx_layers = crate::redraw_store::parse_page_sfx_layers(&saved_owned);
+            let (mut rr, _) = st_cr
                 .renderer
-                .render_page(
-                    &cl.cleaned,
+                .render_page_with_sfx(
+                    &prepared.canvas,
                     &mut blocks,
+                    &page_sfx_layers,
                     &RenderOptions {
                         min_font_size: eff_min_fs,
                         max_font_size: eff_max_fs,
@@ -1303,11 +1852,12 @@ pub async fn chapter_qa_autofix(
                 }
             }
             if forced_any {
-                rr = st_cr
+                let (rr2, _) = st_cr
                     .renderer
-                    .render_page(
-                        &cl.cleaned,
+                    .render_page_with_sfx(
+                        &prepared.canvas,
                         &mut blocks,
+                        &page_sfx_layers,
                         &RenderOptions {
                             min_font_size: eff_min_fs,
                             max_font_size: eff_max_fs,
@@ -1318,14 +1868,18 @@ pub async fn chapter_qa_autofix(
                         },
                     )
                     .map_err(|e| e.to_string())?;
+                rr = rr2;
             }
 
+            let mut data = store::page_data(&blocks);
+            data["source_sha256"] = json!(prepared.source_sha256);
+            data["composite_hash"] = json!(prepared.composite_hash);
             store::publish(
                 &src_p,
                 &dst_p,
                 expected,
                 &source_stamp,
-                store::page_data(&blocks),
+                data,
                 &store::encode(&dst_p, &rr.rendered)?,
             )?;
             Ok(())

@@ -1,16 +1,21 @@
-use crate::cache::compute_clean_state_hash_opts;
+use crate::cache::compute_clean_state_hash_v2;
 use crate::cv::{
-    compute_rgb_median_and_std, connected_components, dilate_ellipse, distance_transform_l2,
-    draw_circle, draw_polyline, erode_ellipse, fill_polygon, hermite_wall_bridge,
-    inpaint_laplace_sor,
+    blend_candidate_strict_a, compute_rgb_median_and_std, connected_components, dilate_ellipse,
+    distance_transform_l2, draw_circle, draw_polyline, erode_ellipse, fill_polygon,
+    hermite_wall_bridge, inpaint_laplace_sor, rasterize_explicit_mask_a, rasterize_redraw_mask_a,
+    RedrawMaskRaster,
 };
 use crate::disk_cache::CleanDiskCache;
 use crate::lama::AnimeLamaInpainter;
 use crate::segmenter::NeuralStrokeSegmenter;
+use crate::smart::{
+    analyze_art_ring, choose_smart_auto_profile, compute_r035_metrics, run_smart_inpaint,
+    ArtRingAnalysis, LocalMethodProfile, R035Metrics, SmartAutoDecision, SmartMode,
+};
 use image::RgbImage;
 use miko_core::{clip_polygon_to_rect, is_translation_effectively_unchanged, TextBlock};
 use miko_ort::OrtError;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -24,6 +29,277 @@ pub enum CleanerError {
     Ort(#[from] OrtError),
     #[error("Ошибка дискового кэша WebP: {0}")]
     Io(#[from] std::io::Error),
+    #[error("Пустая разрешённая маска A — выделите непустую область кистью")]
+    EmptyMask,
+    #[error("Некорректные параметры расчёта кандидата: {0}")]
+    InvalidInput(String),
+}
+
+/// Метод локального расчёта кандидата ретуши (MA-11 Fast + MA-12 Smart).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RedrawMethod {
+    /// Быстрый автовыбор: Anime-LaMa (ONNX), либо честный откат на CV Laplace SOR.
+    FastAuto,
+    /// Принудительно Anime-LaMa ONNX (ошибка, если модель недоступна).
+    FastLama,
+    /// Принудительно алгоритмический CV Laplace SOR без нейросетей.
+    FastCv,
+    /// MA-12.2: Объяснимый Авто среди проверенных локальных профилей (без Artist).
+    SmartAuto,
+    /// MA-12.2: «Убрать надпись» — локальное удаление надписи с сохранением контуров и фона.
+    SmartRemoveText,
+    /// MA-12.2: «Восстановить фон» — выравнивание фона, скринтона и штриховки по фазе/периоду.
+    SmartRestoreBg,
+    /// MA-12.2: «Продолжить линии» — поиск касательных вне A и соединение непротиворечивых пар.
+    SmartContinueLines,
+    /// MA-12.2: «Реконструировать закрытую область» — только явно подтверждённые области 18+ с пометкой гипотезы.
+    SmartReconstructOccluded,
+    /// MA-15.1: Генеративный режим Artist поверх проверенного локального графа ComfyUI (`sdxl_inpaint_v1`).
+    Artist,
+}
+
+impl RedrawMethod {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::FastAuto => "fast_auto",
+            Self::FastLama => "fast_lama",
+            Self::FastCv => "fast_cv",
+            Self::SmartAuto => "smart_auto",
+            Self::SmartRemoveText => "smart_remove_text",
+            Self::SmartRestoreBg => "smart_restore_bg",
+            Self::SmartContinueLines => "smart_continue_lines",
+            Self::SmartReconstructOccluded => "smart_reconstruct_occluded",
+            Self::Artist => "artist",
+        }
+    }
+
+    pub fn is_artist(&self) -> bool {
+        matches!(self, Self::Artist)
+    }
+
+    pub fn is_smart(&self) -> bool {
+        matches!(
+            self,
+            Self::SmartAuto
+                | Self::SmartRemoveText
+                | Self::SmartRestoreBg
+                | Self::SmartContinueLines
+                | Self::SmartReconstructOccluded
+        )
+    }
+
+    pub fn is_restricted_occluded(&self) -> bool {
+        matches!(self, Self::SmartReconstructOccluded)
+    }
+
+    pub fn smart_mode(&self) -> Option<SmartMode> {
+        match self {
+            Self::SmartRemoveText => Some(SmartMode::RemoveText),
+            Self::SmartRestoreBg => Some(SmartMode::RestoreBg),
+            Self::SmartContinueLines => Some(SmartMode::ContinueLines),
+            Self::SmartReconstructOccluded => Some(SmartMode::ReconstructOccluded),
+            _ => None,
+        }
+    }
+}
+
+/// Фактический исполнитель, рассчитавший пиксели кандидата.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RedrawExecutor {
+    AnimeLama,
+    CvLaplace,
+    SmartLocal,
+    SmartHybridLama,
+    ArtistComfyUi,
+}
+
+impl RedrawExecutor {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::AnimeLama => "anime_lama",
+            Self::CvLaplace => "cv_laplace",
+            Self::SmartLocal => "smart_local",
+            Self::SmartHybridLama => "smart_hybrid_lama",
+            Self::ArtistComfyUi => "artist_comfyui",
+        }
+    }
+}
+
+/// Один векторный мазок ручной маски AI Redraw в координатах оригинала.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedrawStrokeInput {
+    pub tool: String,
+    pub radius: i32,
+    pub points: Vec<[i32; 2]>,
+}
+
+/// Входное описание маски `A` (мазки редактора или готовый растр `L8`).
+#[derive(Debug, Clone)]
+pub enum RedrawMaskInput {
+    Strokes(Vec<RedrawStrokeInput>),
+    ExplicitMask { rect: [i32; 4], mask_a: Vec<u8> },
+}
+
+/// Предпросмотр видимой разрешённой маски `A` до запуска генерации.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedrawMaskPreview {
+    pub visible_rect: [i32; 4],
+    pub mask_a: Vec<u8>,
+    pub nonzero_a: usize,
+    pub has_holes: bool,
+}
+
+/// Обратное преобразование R03 между координатами страницы и контекстным окном генератора.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RedrawTransform {
+    pub page_width: u32,
+    pub page_height: u32,
+    pub visible_rect: [i32; 4],
+    pub context_rect: [i32; 4],
+    pub padding: [i32; 4],
+    pub scale_x: f64,
+    pub scale_y: f64,
+}
+
+/// Запрос расчёта одного кандидата ретуши без публикации на диск (MA-11.2 / MA-12.2).
+#[derive(Debug, Clone)]
+pub struct RedrawCandidateRequest {
+    pub page: String,
+    pub page_revision: u64,
+    pub base_pixels_sha256: String,
+    pub requested_rect: Option<[i32; 4]>,
+    pub mask_version: u64,
+    pub mask: RedrawMaskInput,
+    pub expand_px: u8,
+    pub context_pad_px: u16,
+    pub generator_dilate_px: u8,
+    pub feather_px: u8,
+    pub method: RedrawMethod,
+    pub variant_index: u8,
+    pub shrink_cuda_arena: bool,
+    /// MA-12.5: Saved verified local profiles consulted by `SmartAuto`.
+    pub verified_profiles: Vec<LocalMethodProfile>,
+    /// MA-12.2: Mandatory explicit user confirmation for occluded/bar/mosaic speculative reconstruction.
+    pub speculative_confirmed: bool,
+}
+
+/// Результат расчёта кандидата ретуши на независимом буфере (без записи на диск).
+#[derive(Debug, Clone)]
+pub struct RedrawCandidateResult {
+    pub rect: [i32; 4],
+    pub patch_rgb: Vec<u8>,
+    pub mask_a: Vec<u8>,
+    pub mask_a_nonzero: usize,
+    pub mask_g_nonzero: usize,
+    pub executor: RedrawExecutor,
+    pub executor_ep: String,
+    pub resolved_method: String,
+    pub fallback_reason: Option<String>,
+    pub transform: RedrawTransform,
+    pub effective_context_pad_px: u16,
+    pub effective_generator_dilate_px: u8,
+    pub effective_feather_px: u8,
+    pub changed_outside_a: usize,
+    pub art_analysis: ArtRingAnalysis,
+    pub auto_decision: Option<SmartAutoDecision>,
+    pub metrics: R035Metrics,
+    pub speculative_reconstruction: bool,
+    pub speculative_label: Option<String>,
+    pub elapsed_ms: u128,
+}
+
+fn rasterize_redraw_input(
+    page_w: u32,
+    page_h: u32,
+    mask: &RedrawMaskInput,
+    expand_px: u8,
+    requested_rect: Option<[i32; 4]>,
+) -> Result<RedrawMaskRaster, CleanerError> {
+    if page_w == 0 || page_h == 0 {
+        return Err(CleanerError::InvalidInput(
+            "Нулевой размер изображения основы".into(),
+        ));
+    }
+    let pw = page_w as i32;
+    let ph = page_h as i32;
+    if let Some(rr) = requested_rect {
+        if rr[0] < 0 || rr[1] < 0 || rr[2] <= rr[0] || rr[3] <= rr[1] || rr[2] > pw || rr[3] > ph {
+            return Err(CleanerError::InvalidInput(format!(
+                "Прямоугольник области {rr:?} выходит за границы страницы {pw}×{ph}"
+            )));
+        }
+    }
+    let exp = (expand_px as usize).min(32);
+    let raster = match mask {
+        RedrawMaskInput::Strokes(strokes) => {
+            if strokes.is_empty() {
+                return Err(CleanerError::EmptyMask);
+            }
+            let refs: Vec<(&str, i32, &[[i32; 2]])> = strokes
+                .iter()
+                .map(|s| (s.tool.as_str(), s.radius, s.points.as_slice()))
+                .collect();
+            rasterize_redraw_mask_a(page_w as usize, page_h as usize, &refs, exp, requested_rect)
+        }
+        RedrawMaskInput::ExplicitMask { rect, mask_a } => {
+            let Some(mut r) =
+                rasterize_explicit_mask_a(page_w as usize, page_h as usize, *rect, mask_a, exp)
+            else {
+                return Err(CleanerError::EmptyMask);
+            };
+            if let Some(rr) = requested_rect {
+                let vw = (r.visible_rect[2] - r.visible_rect[0]) as usize;
+                let vh = (r.visible_rect[3] - r.visible_rect[1]) as usize;
+                let mut clipped = vec![0u8; vw * vh];
+                let mut any = false;
+                for y in 0..vh {
+                    let py = r.visible_rect[1] + y as i32;
+                    if py < rr[1] || py >= rr[3] {
+                        continue;
+                    }
+                    for x in 0..vw {
+                        let px = r.visible_rect[0] + x as i32;
+                        if px >= rr[0] && px < rr[2] && r.mask_a[y * vw + x] > 0 {
+                            clipped[y * vw + x] = 255;
+                            any = true;
+                        }
+                    }
+                }
+                if !any {
+                    return Err(CleanerError::EmptyMask);
+                }
+                r = rasterize_explicit_mask_a(
+                    page_w as usize,
+                    page_h as usize,
+                    r.visible_rect,
+                    &clipped,
+                    0,
+                )
+                .ok_or(CleanerError::EmptyMask)?;
+            }
+            Some(r)
+        }
+    };
+    raster.ok_or(CleanerError::EmptyMask)
+}
+
+/// Строит видимую разрешённую маску `A` до запуска генератора (для показа пользователю).
+pub fn preview_redraw_mask_a(
+    page_w: u32,
+    page_h: u32,
+    mask: &RedrawMaskInput,
+    expand_px: u8,
+    requested_rect: Option<[i32; 4]>,
+) -> Result<RedrawMaskPreview, CleanerError> {
+    let r = rasterize_redraw_input(page_w, page_h, mask, expand_px, requested_rect)?;
+    Ok(RedrawMaskPreview {
+        visible_rect: r.visible_rect,
+        mask_a: r.mask_a,
+        nonzero_a: r.nonzero_a,
+        has_holes: r.has_holes,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -37,6 +313,10 @@ pub struct CleanOptions {
     /// Сжать CUDA-арену памяти (`memory.enable_memory_arena_shrinkage`) на завершающем
     /// прогоне этой страницы (используется на последней странице фазы и в одиночных правках).
     pub shrink_cuda_arena: bool,
+    /// MA-10.2: SHA-256 байтов оригинального файла для ключей RAM/дискового кэша очистки.
+    pub source_sha256: Option<String>,
+    /// MA-10.2: Защищённые от очистки прямоугольники SFX (`[x0, y0, x1, y1]`).
+    pub sfx_exclusions: Vec<miko_core::SfxExclusionRect>,
 }
 
 impl Default for CleanOptions {
@@ -49,6 +329,8 @@ impl Default for CleanOptions {
             neural_conf: 0.25,
             skip_untranslated: false,
             shrink_cuda_arena: false,
+            source_sha256: None,
+            sfx_exclusions: Vec::new(),
         }
     }
 }
@@ -1709,6 +1991,356 @@ impl RustCleanerEngine {
         &mut self.cache
     }
 
+    pub fn has_lama(&self) -> bool {
+        self.lama.is_some()
+    }
+
+    pub fn lama_ep(&self) -> Option<String> {
+        self.lama.as_ref().map(|l| l.ep.to_string())
+    }
+
+    /// MA-11.2: Расчёт кандидата ретуши на независимом буфере без публикации и без обращения к кэшу.
+    ///
+    /// - Разделяет видимую разрешённую маску `A` и рабочую маску `G` (с контекстными полями).
+    /// - Защищает отверстия и края страницы; пустую `A` отклоняет с `CleanerError::EmptyMask`.
+    /// - Проверяет совпадение `base_pixels_sha256` (если передан непустой хеш).
+    /// - Гарантирует 0 изменённых каналов вне `A` относительно `base_rgb`.
+    pub fn compute_redraw_candidate(
+        &mut self,
+        base_rgb: &RgbImage,
+        req: &RedrawCandidateRequest,
+    ) -> Result<RedrawCandidateResult, CleanerError> {
+        let t0 = Instant::now();
+        let (pw, ph) = base_rgb.dimensions();
+        if pw == 0 || ph == 0 {
+            return Err(CleanerError::InvalidInput(
+                "Пустое базовое изображение".into(),
+            ));
+        }
+        if !req.base_pixels_sha256.trim().is_empty() {
+            let actual_sha = miko_core::compute_rgb_pixels_sha256(base_rgb.as_raw(), pw, ph);
+            if actual_sha != req.base_pixels_sha256 {
+                return Err(CleanerError::InvalidInput(
+                    "Несовпадение хеша пикселей основы B (base_pixels_sha256)".into(),
+                ));
+            }
+        }
+
+        let raster = rasterize_redraw_input(pw, ph, &req.mask, req.expand_px, req.requested_rect)?;
+        let vr = raster.visible_rect;
+        let vw = (vr[2] - vr[0]) as usize;
+        let vh = (vr[3] - vr[1]) as usize;
+
+        let base_pad = req.context_pad_px.clamp(16, 192);
+        let base_gen_dilate = req.generator_dilate_px.min(8);
+        let base_feather = req.feather_px.min(12);
+        let (eff_pad, eff_gen_dilate, eff_feather, cv_iters, cv_omega) = match req.variant_index % 4
+        {
+            0 => (base_pad, base_gen_dilate, base_feather, 200usize, 1.78f32),
+            1 => (
+                base_pad.saturating_add(32).min(192),
+                0u8,
+                base_feather.min(1),
+                240usize,
+                1.82f32,
+            ),
+            2 => (
+                base_pad.saturating_add(64).min(192),
+                base_gen_dilate.saturating_add(2).min(8),
+                base_feather.saturating_add(1).min(12),
+                280usize,
+                1.72f32,
+            ),
+            _ => (
+                base_pad.saturating_sub(24).max(24),
+                base_gen_dilate.saturating_add(1).min(8),
+                base_feather.saturating_add(2).min(12),
+                170usize,
+                1.85f32,
+            ),
+        };
+
+        let pwi = pw as i32;
+        let phi = ph as i32;
+        let cx0 = vr[0].saturating_sub(eff_pad as i32).clamp(0, pwi);
+        let cy0 = vr[1].saturating_sub(eff_pad as i32).clamp(0, phi);
+        let cx1 = vr[2].saturating_add(eff_pad as i32).clamp(cx0 + 1, pwi);
+        let cy1 = vr[3].saturating_add(eff_pad as i32).clamp(cy0 + 1, phi);
+        let context_rect = [cx0, cy0, cx1, cy1];
+        let cw = (cx1 - cx0) as usize;
+        let ch = (cy1 - cy0) as usize;
+        let ox = (vr[0] - cx0) as usize;
+        let oy = (vr[1] - cy0) as usize;
+
+        // Строим рабочую маску генератора G в context_rect, не затрагивая защищённые отверстия
+        let mut mask_a_in_ctx = vec![0u8; cw * ch];
+        let mut protect_in_ctx = vec![0u8; cw * ch];
+        for y in 0..vh {
+            let dst = (oy + y) * cw + ox;
+            let src = y * vw;
+            mask_a_in_ctx[dst..dst + vw].copy_from_slice(&raster.mask_a[src..src + vw]);
+            protect_in_ctx[dst..dst + vw].copy_from_slice(&raster.hole_protect[src..src + vw]);
+        }
+        let mut mask_g = if eff_gen_dilate > 0 {
+            let mut dilated = dilate_ellipse(&mask_a_in_ctx, cw, ch, eff_gen_dilate as usize);
+            for i in 0..(cw * ch) {
+                if protect_in_ctx[i] > 0 {
+                    dilated[i] = 0;
+                }
+            }
+            dilated
+        } else {
+            mask_a_in_ctx.clone()
+        };
+        // Гарантируем, что вся видимая маска A целиком входит в G
+        for y in 0..vh {
+            let dst = (oy + y) * cw + ox;
+            let src = y * vw;
+            for x in 0..vw {
+                if raster.mask_a[src + x] > 0 {
+                    mask_g[dst + x] = 255;
+                }
+            }
+        }
+        let mask_g_nonzero = mask_g.iter().filter(|&&v| v > 0).count();
+
+        // MA-12.2: Enforce explicit confirmation for occluded/bar/mosaic speculative reconstruction
+        if req.method.is_restricted_occluded() && !req.speculative_confirmed {
+            return Err(CleanerError::InvalidInput(
+                "Режим «Реконструировать закрытую область» требует явного ручного подтверждения области 18+ и пометки «предположительная дорисовка»".into(),
+            ));
+        }
+
+        let src_ctx_orig = copy_crop_rgb(base_rgb, context_rect);
+        let art_analysis = analyze_art_ring(&src_ctx_orig, &mask_a_in_ctx, cw, ch);
+
+        let (effective_method, auto_decision) = if req.method == RedrawMethod::SmartAuto {
+            let decision = choose_smart_auto_profile(
+                &art_analysis,
+                self.lama.is_some(),
+                &req.verified_profiles,
+            );
+            let resolved = match decision.chosen_method.as_str() {
+                "fast_auto" => RedrawMethod::FastAuto,
+                "fast_lama" => RedrawMethod::FastLama,
+                "fast_cv" => RedrawMethod::FastCv,
+                "smart_restore_bg" => RedrawMethod::SmartRestoreBg,
+                "smart_continue_lines" => RedrawMethod::SmartContinueLines,
+                _ => RedrawMethod::SmartRemoveText,
+            };
+            (resolved, Some(decision))
+        } else {
+            (req.method, None)
+        };
+
+        let (ctx_inpainted, executor, executor_ep, fallback_reason, scale_x, scale_y) =
+            match effective_method {
+                RedrawMethod::FastLama => {
+                    let Some(ref mut lama) = self.lama else {
+                        return Err(CleanerError::InvalidInput(
+                            "Модель Anime-LaMa ONNX недоступна в текущем профиле".into(),
+                        ));
+                    };
+                    let ep_str = lama.ep.to_string();
+                    lama.set_shrink_cuda_arena(req.shrink_cuda_arena);
+                    let res = lama.inpaint_candidate_crop(base_rgb, context_rect, &mask_g);
+                    lama.set_shrink_cuda_arena(false);
+                    let (buf, sx, sy) = res?;
+                    (buf, RedrawExecutor::AnimeLama, ep_str, None, sx, sy)
+                }
+                RedrawMethod::FastAuto => {
+                    if let Some(ref mut lama) = self.lama {
+                        let ep_str = lama.ep.to_string();
+                        lama.set_shrink_cuda_arena(req.shrink_cuda_arena);
+                        let res = lama.inpaint_candidate_crop(base_rgb, context_rect, &mask_g);
+                        lama.set_shrink_cuda_arena(false);
+                        match res {
+                            Ok((buf, sx, sy)) => {
+                                (buf, RedrawExecutor::AnimeLama, ep_str, None, sx, sy)
+                            }
+                            Err(err) => {
+                                let mut buf = src_ctx_orig.clone();
+                                inpaint_laplace_sor(&mut buf, &mask_g, cw, ch, cv_iters, cv_omega);
+                                (
+                                    buf,
+                                    RedrawExecutor::CvLaplace,
+                                    "CPU-CV".to_string(),
+                                    Some(format!("Откат на CV после сбоя Anime-LaMa: {err}")),
+                                    1.0,
+                                    1.0,
+                                )
+                            }
+                        }
+                    } else {
+                        let mut buf = src_ctx_orig.clone();
+                        inpaint_laplace_sor(&mut buf, &mask_g, cw, ch, cv_iters, cv_omega);
+                        (
+                            buf,
+                            RedrawExecutor::CvLaplace,
+                            "CPU-CV".to_string(),
+                            Some("Модель Anime-LaMa не загружена; использован CV Laplace".into()),
+                            1.0,
+                            1.0,
+                        )
+                    }
+                }
+                RedrawMethod::FastCv => {
+                    let mut buf = src_ctx_orig.clone();
+                    inpaint_laplace_sor(&mut buf, &mask_g, cw, ch, cv_iters, cv_omega);
+                    (
+                        buf,
+                        RedrawExecutor::CvLaplace,
+                        "CPU-CV".to_string(),
+                        None,
+                        1.0,
+                        1.0,
+                    )
+                }
+                RedrawMethod::Artist => {
+                    return Err(CleanerError::InvalidInput(
+                        "Режим Artist выполняется через локальный адаптер ComfyUI (miko-server)"
+                            .into(),
+                    ));
+                }
+                smart_m => {
+                    let mode = smart_m.smart_mode().unwrap_or(SmartMode::RemoveText);
+                    let wants_lama_seed =
+                        matches!(mode, SmartMode::RemoveText | SmartMode::ReconstructOccluded);
+                    let (lama_seed, exec_kind, ep_str, fb, sx, sy) = if wants_lama_seed {
+                        if let Some(ref mut lama) = self.lama {
+                            let ep_s = lama.ep.to_string();
+                            lama.set_shrink_cuda_arena(req.shrink_cuda_arena);
+                            let r = lama.inpaint_candidate_crop(base_rgb, context_rect, &mask_g);
+                            lama.set_shrink_cuda_arena(false);
+                            match r {
+                                Ok((buf, sx, sy)) => (
+                                    Some(buf),
+                                    RedrawExecutor::SmartHybridLama,
+                                    format!("Smart+{ep_s}"),
+                                    None,
+                                    sx,
+                                    sy,
+                                ),
+                                Err(err) => (
+                                    None,
+                                    RedrawExecutor::SmartLocal,
+                                    "Smart-CPU".to_string(),
+                                    Some(format!(
+                                    "Smart перешёл на локальный CV-контур после сбоя LaMa: {err}"
+                                )),
+                                    1.0,
+                                    1.0,
+                                ),
+                            }
+                        } else {
+                            (
+                                None,
+                                RedrawExecutor::SmartLocal,
+                                "Smart-CPU".to_string(),
+                                None,
+                                1.0,
+                                1.0,
+                            )
+                        }
+                    } else {
+                        (
+                            None,
+                            RedrawExecutor::SmartLocal,
+                            "Smart-CPU".to_string(),
+                            None,
+                            1.0,
+                            1.0,
+                        )
+                    };
+
+                    let buf = run_smart_inpaint(
+                        &src_ctx_orig,
+                        lama_seed.as_deref(),
+                        &mask_a_in_ctx,
+                        &mask_g,
+                        cw,
+                        ch,
+                        mode,
+                        req.variant_index,
+                        &art_analysis,
+                    );
+                    (buf, exec_kind, ep_str, fb, sx, sy)
+                }
+            };
+
+        // Извлекаем candidate_crop для visible_rect и смешиваем строго внутри A на независимом буфере
+        let base_crop = copy_crop_rgb(base_rgb, vr);
+        let mut candidate_crop = vec![0u8; vw * vh * 3];
+        for y in 0..vh {
+            let src = ((oy + y) * cw + ox) * 3;
+            let dst = y * vw * 3;
+            candidate_crop[dst..dst + vw * 3].copy_from_slice(&ctx_inpainted[src..src + vw * 3]);
+        }
+
+        let (patch_rgb, changed_outside_a) = blend_candidate_strict_a(
+            &base_crop,
+            &candidate_crop,
+            &raster.mask_a,
+            vr,
+            pw as usize,
+            ph as usize,
+            eff_feather,
+        );
+
+        // Build post-blend context crop for exact R03.5 metrics before JPEG & text rendering
+        let mut ctx_after = src_ctx_orig;
+        for y in 0..vh {
+            let dst = ((oy + y) * cw + ox) * 3;
+            let src = y * vw * 3;
+            ctx_after[dst..dst + vw * 3].copy_from_slice(&patch_rgb[src..src + vw * 3]);
+        }
+        let metrics = compute_r035_metrics(
+            &ctx_after,
+            &mask_a_in_ctx,
+            cw,
+            ch,
+            changed_outside_a,
+            &art_analysis,
+        );
+        let speculative_reconstruction =
+            req.method.is_restricted_occluded() || req.speculative_confirmed;
+        let speculative_label =
+            speculative_reconstruction.then(|| "Предположительная дорисовка".to_string());
+
+        let transform = RedrawTransform {
+            page_width: pw,
+            page_height: ph,
+            visible_rect: vr,
+            context_rect,
+            padding: [vr[0] - cx0, vr[1] - cy0, cx1 - vr[2], cy1 - vr[3]],
+            scale_x,
+            scale_y,
+        };
+
+        Ok(RedrawCandidateResult {
+            rect: vr,
+            patch_rgb,
+            mask_a: raster.mask_a,
+            mask_a_nonzero: raster.nonzero_a,
+            mask_g_nonzero,
+            executor,
+            executor_ep,
+            resolved_method: effective_method.as_str().to_string(),
+            fallback_reason,
+            transform,
+            effective_context_pad_px: eff_pad,
+            effective_generator_dilate_px: eff_gen_dilate,
+            effective_feather_px: eff_feather,
+            changed_outside_a,
+            art_analysis,
+            auto_decision,
+            metrics,
+            speculative_reconstruction,
+            speculative_label,
+            elapsed_ms: t0.elapsed().as_millis(),
+        })
+    }
+
     /// Строит бинарную маску текста (`0`/`255`) по всем активным блокам страницы.
     pub fn build_text_mask(
         &self,
@@ -1796,6 +2428,23 @@ impl RustCleanerEngine {
             }
         }
 
+        // MA-10.2: защищённые области SFX исключаются из маски очистки до инпейнтинга
+        for excl in &opts.sfx_exclusions {
+            let x0 = (excl.rect[0] as usize).min(wu);
+            let y0 = (excl.rect[1] as usize).min(hu);
+            let x1 = (excl.rect[2] as usize).min(wu);
+            let y1 = (excl.rect[3] as usize).min(hu);
+            if x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+            for ry in y0..y1 {
+                let row = ry * wu;
+                for rx in x0..x1 {
+                    full_mask[row + rx] = 0;
+                }
+            }
+        }
+
         full_mask
     }
 
@@ -1824,7 +2473,11 @@ impl RustCleanerEngine {
                     self.lama.is_some(),
                     img.dimensions()
                 );
-                compute_clean_state_hash_opts(
+                let eff_source_sha = opts.source_sha256.clone().unwrap_or_else(|| {
+                    miko_core::compute_rgb_pixels_sha256(img.as_raw(), img.width(), img.height())
+                });
+                let eff_sfx_hash = miko_core::compute_sfx_exclusion_hash(&opts.sfx_exclusions);
+                compute_clean_state_hash_v2(
                     blocks,
                     sf,
                     src_mtime,
@@ -1832,6 +2485,8 @@ impl RustCleanerEngine {
                     &backend,
                     &opts.pipeline_mode,
                     opts.skip_untranslated,
+                    &eff_source_sha,
+                    &eff_sfx_hash,
                 )
             })
         } else {

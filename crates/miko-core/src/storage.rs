@@ -3,9 +3,19 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 use std::sync::Mutex;
 use thiserror::Error;
+pub mod memory;
+mod migration;
+pub mod operations;
+pub mod workflow;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
+    #[error("Формат или целостность базы не подтверждены. Запись запрещена. Проверьте отдельную резервную копию.")]
+    Incompatible,
+    #[error("Не удалось подготовить согласованную копию базы")]
+    File(#[from] std::io::Error),
+    #[error("Не удалось подтвердить владение операцией устройства")]
+    Conflict,
     #[error("Ошибка SQLite: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("Ошибка JSON сериализации: {0}")]
@@ -25,28 +35,32 @@ pub struct StorageMetrics {
 /// Потокобезопасное локальное хранилище состояния, глоссария и кэша переводов на SQLite WAL.
 pub struct StudioDb {
     conn: Mutex<Connection>,
+    pub operations: std::sync::Arc<operations::Journal>,
 }
 
 impl StudioDb {
     pub fn open(db_path: &Path) -> Result<Self, StorageError> {
-        if let Some(parent) = db_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let conn = Connection::open(db_path)?;
-        Self::init_conn(conn)
+        let conn = migration::open(db_path)?;
+        let journal = operations::Journal::persistent(db_path)?;
+        Self::init_conn(conn, journal)
     }
 
     pub fn open_in_memory() -> Result<Self, StorageError> {
         let conn = Connection::open_in_memory()?;
-        Self::init_conn(conn)
+        conn.execute_batch(SCHEMA)?;
+        Self::init_conn(conn, operations::Journal::memory()?)
     }
 
-    fn init_conn(conn: Connection) -> Result<Self, StorageError> {
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;
-             CREATE TABLE IF NOT EXISTS translation_cache (
+    fn init_conn(conn: Connection, journal: operations::Journal) -> Result<Self, StorageError> {
+        conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            operations: std::sync::Arc::new(journal),
+        })
+    }
+}
+
+const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS translation_cache (
                  cache_key TEXT PRIMARY KEY,
                  source_text TEXT NOT NULL,
                  target_lang TEXT NOT NULL,
@@ -79,13 +93,126 @@ impl StudioDb {
                  enabled INTEGER NOT NULL DEFAULT 1,
                  updated_at INTEGER NOT NULL,
                  PRIMARY KEY (lang, id)
-             );",
-        )?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
-    }
+             );
+             CREATE TABLE IF NOT EXISTS cache_maintenance (
+                name TEXT PRIMARY KEY, version INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS ai_operation (
+                id TEXT PRIMARY KEY NOT NULL CHECK(length(id)=32),
+                kind TEXT NOT NULL CHECK(kind IN ('gguf','ollama','onnx','load','verify')),
+                state TEXT NOT NULL CHECK(state IN ('running','unknown','done','http','oom','failed','stopped')),
+                pid INTEGER NOT NULL, started INTEGER NOT NULL, updated INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS ai_device (
+                slot INTEGER PRIMARY KEY CHECK(slot=1),
+                operation_id TEXT UNIQUE NOT NULL REFERENCES ai_operation(id)
+             );
+             CREATE TABLE IF NOT EXISTS ai_series (
+                id TEXT PRIMARY KEY NOT NULL CHECK(length(id)=32),
+                title TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS ai_series_chapter (
+                id TEXT PRIMARY KEY NOT NULL CHECK(length(id)=32),
+                series_id TEXT NOT NULL REFERENCES ai_series(id) ON DELETE CASCADE,
+                order_index INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                folder_path TEXT NOT NULL,
+                target_lang TEXT NOT NULL,
+                snapshot_version TEXT NOT NULL DEFAULT '',
+                source_rev_digest TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','stale','detached')),
+                updated_at INTEGER NOT NULL,
+                UNIQUE(series_id, folder_path, target_lang)
+             );
+             CREATE TABLE IF NOT EXISTS ai_fact (
+                id TEXT PRIMARY KEY NOT NULL CHECK(length(id)=32),
+                series_id TEXT NOT NULL REFERENCES ai_series(id) ON DELETE CASCADE,
+                chapter_binding_id TEXT REFERENCES ai_series_chapter(id) ON DELETE SET NULL,
+                kind TEXT NOT NULL CHECK(kind IN ('name','alias','speech','address','term','relation','event','open_thread')),
+                entity_key TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                value TEXT NOT NULL,
+                target_lang TEXT NOT NULL DEFAULT 'ru',
+                origin TEXT NOT NULL CHECK(origin IN ('extracted','manual','imported')),
+                confirmed INTEGER NOT NULL DEFAULT 0 CHECK(confirmed IN (0,1)),
+                confidence REAL NOT NULL DEFAULT 0.8,
+                status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','needs_review','stale','revoked')),
+                manual_note TEXT NOT NULL DEFAULT '',
+                version INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS ai_fact_source (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                fact_id TEXT NOT NULL REFERENCES ai_fact(id) ON DELETE CASCADE,
+                chapter_binding_id TEXT NOT NULL REFERENCES ai_series_chapter(id) ON DELETE CASCADE,
+                chapter_order INTEGER NOT NULL,
+                page_name TEXT NOT NULL,
+                page_index INTEGER NOT NULL,
+                page_revision INTEGER NOT NULL,
+                source_fingerprint TEXT NOT NULL DEFAULT '',
+                block_id INTEGER,
+                quote TEXT NOT NULL DEFAULT '',
+                evidence_type TEXT NOT NULL CHECK(evidence_type IN ('original','ocr','translation','observation','user_assertion')),
+                snapshot_version TEXT NOT NULL DEFAULT '',
+                stale INTEGER NOT NULL DEFAULT 0 CHECK(stale IN (0,1))
+             );
+             CREATE TABLE IF NOT EXISTS ai_workflow (
+                id TEXT PRIMARY KEY NOT NULL CHECK(length(id)=32),
+                operation_key TEXT UNIQUE NOT NULL,
+                schema_version INTEGER NOT NULL DEFAULT 1,
+                preset TEXT NOT NULL,
+                title TEXT NOT NULL,
+                entry_point TEXT NOT NULL CHECK(entry_point IN ('chat','button')),
+                owner_tab TEXT NOT NULL,
+                folder_path TEXT NOT NULL,
+                target_lang TEXT NOT NULL,
+                scope_json TEXT NOT NULL,
+                plan_json TEXT NOT NULL,
+                plan_hash TEXT NOT NULL,
+                options_json TEXT NOT NULL,
+                state TEXT NOT NULL CHECK(state IN ('queued','running','waiting_choice','partial','done','stopped','failed')),
+                subphase TEXT NOT NULL DEFAULT '',
+                uncertain_reason TEXT NOT NULL DEFAULT '',
+                folder_run_id TEXT NOT NULL DEFAULT '',
+                report_json TEXT NOT NULL DEFAULT '{}',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS ai_step (
+                id TEXT PRIMARY KEY NOT NULL CHECK(length(id)=32),
+                workflow_id TEXT NOT NULL REFERENCES ai_workflow(id) ON DELETE CASCADE,
+                step_key TEXT NOT NULL,
+                phase INTEGER NOT NULL CHECK(phase BETWEEN 1 AND 6),
+                action_kind TEXT NOT NULL,
+                depends_on_json TEXT NOT NULL DEFAULT '[]',
+                enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+                params_json TEXT NOT NULL DEFAULT '{}',
+                input_version_hash TEXT NOT NULL DEFAULT '',
+                state TEXT NOT NULL CHECK(state IN ('queued','running','waiting_choice','partial','done','stopped','failed','skipped','unavailable')),
+                child_operation_id TEXT NOT NULL DEFAULT '',
+                checkpoint_json TEXT NOT NULL DEFAULT '{}',
+                result_json TEXT NOT NULL DEFAULT '{}',
+                error_text TEXT NOT NULL DEFAULT '',
+                started_at INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(workflow_id, step_key)
+             );
+             CREATE INDEX IF NOT EXISTS idx_ai_series_chapter_series_order ON ai_series_chapter(series_id, order_index);
+             CREATE INDEX IF NOT EXISTS idx_ai_series_chapter_folder ON ai_series_chapter(folder_path, target_lang);
+             CREATE INDEX IF NOT EXISTS idx_ai_fact_series_status ON ai_fact(series_id, status, target_lang);
+             CREATE INDEX IF NOT EXISTS idx_ai_fact_subject ON ai_fact(series_id, subject);
+             CREATE INDEX IF NOT EXISTS idx_ai_fact_source_fact ON ai_fact_source(fact_id);
+             CREATE INDEX IF NOT EXISTS idx_ai_fact_source_chapter ON ai_fact_source(chapter_binding_id, chapter_order);
+             CREATE INDEX IF NOT EXISTS idx_ai_workflow_folder ON ai_workflow(folder_path, target_lang, updated_at);
+             CREATE INDEX IF NOT EXISTS idx_ai_workflow_state ON ai_workflow(state, updated_at);
+             CREATE INDEX IF NOT EXISTS idx_ai_step_workflow_phase ON ai_step(workflow_id, phase);
+             PRAGMA user_version=3;";
 
+impl StudioDb {
     pub fn begin_folder(
         &self,
         id: &str,

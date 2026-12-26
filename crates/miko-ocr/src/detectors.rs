@@ -684,9 +684,9 @@ pub fn suppress_parent_containers(bubbles: &mut Vec<BubbleDetection>) {
                 && !children
                     .iter()
                     .any(|&ck| box_iou(bubbles[ck].bbox, bubbles[j].bbox) >= 0.35)
-                {
-                    children.push(j);
-                }
+            {
+                children.push(j);
+            }
         }
         if children.len() >= 2 {
             let sum_child_area: f32 = children.iter().map(|&ck| areas[ck]).sum();

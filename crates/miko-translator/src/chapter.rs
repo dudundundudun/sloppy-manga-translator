@@ -1,3 +1,5 @@
+pub mod reading;
+
 use crate::canon::{is_explicit_nsfw_line, match_canon, CanonDb};
 use crate::jmnedict::builtin_jmnedict_db;
 use crate::names::{
@@ -183,21 +185,40 @@ impl ChapterAnalysis {
 
     /// Возвращает краткую сводку главы (`<= 600` символов) для системного промпта.
     pub fn chapter_brief(&self, max_chars: usize) -> String {
+        self.chapter_brief_with_name_lock(max_chars, true)
+    }
+
+    /// Возвращает краткую сводку главы (`<= 600` символов) с явным управлением Name Lock.
+    /// При `include_name_lock == false` автоматически закреплённые имена и профили героев
+    /// исключаются из сводки, чтобы итоговый промпт точно соответствовал отключённому Name Lock.
+    pub fn chapter_brief_with_name_lock(
+        &self,
+        max_chars: usize,
+        include_name_lock: bool,
+    ) -> String {
         let cap = max_chars.min(600);
         if cap == 0 {
             return String::new();
         }
         let is_heavy_nsfw = self.nsfw_line_ratio >= 0.12 || self.nsfw_explicit_lines >= 8;
-        let char_names: Vec<&GlossaryEntry> = self
-            .name_lock
-            .iter()
-            .filter(|g| !g.note.starts_with("auto-lock:fandom-term:"))
-            .take(10)
-            .collect();
+        let char_names: Vec<&GlossaryEntry> = if include_name_lock {
+            self.name_lock
+                .iter()
+                .filter(|g| !g.note.starts_with("auto-lock:fandom-term:"))
+                .take(10)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let profiles: &[String] = if include_name_lock {
+            &self.character_profiles
+        } else {
+            &[]
+        };
 
         if self.series_hint.is_none()
             && char_names.is_empty()
-            && self.character_profiles.is_empty()
+            && profiles.is_empty()
             && !is_heavy_nsfw
         {
             return String::new();
@@ -223,11 +244,8 @@ impl ChapterAnalysis {
         }
         parts.push(head);
 
-        if !self.character_profiles.is_empty() {
-            parts.push(format!(
-                "Characters: {}.",
-                self.character_profiles.join(", ")
-            ));
+        if !profiles.is_empty() {
+            parts.push(format!("Characters: {}.", profiles.join(", ")));
         }
 
         if !char_names.is_empty() {
@@ -247,6 +265,107 @@ impl ChapterAnalysis {
             truncated
         }
     }
+}
+
+/// Уведомление об одноимённых персонажах или конфликтующих чтениях/переводах имени,
+/// требующее явного уточнения пользователем перед массовым применением.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AmbiguousNameNotice {
+    pub kind: String,
+    pub name: String,
+    pub candidates: Vec<String>,
+    pub reason: String,
+}
+
+/// Выявляет неоднозначности имён в глоссарии и блоках главы:
+/// 1) разные персонажи / исходные записи с одинаковым целевым именем (`dst`);
+/// 2) одна исходная запись (`src`) с разными переводами (`dst`);
+/// 3) противоречивые фуриганы на одно и то же имя в блоках главы.
+pub fn detect_ambiguous_names(
+    glossary: &[GlossaryEntry],
+    blocks: &[TextBlock],
+) -> Vec<AmbiguousNameNotice> {
+    let mut notices = Vec::new();
+    let mut by_src: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut by_dst: std::collections::BTreeMap<String, (String, Vec<String>)> =
+        std::collections::BTreeMap::new();
+
+    for entry in glossary {
+        let src = entry.src.trim();
+        let dst = entry.dst.trim();
+        if src.is_empty() || dst.is_empty() {
+            continue;
+        }
+        let dsts = by_src.entry(src.to_string()).or_default();
+        if !dsts.iter().any(|d| d.eq_ignore_ascii_case(dst)) {
+            dsts.push(dst.to_string());
+        }
+        let key = dst.to_ascii_lowercase();
+        let entry_label = if entry.note.trim().is_empty() {
+            src.to_string()
+        } else {
+            format!("{src} ({})", entry.note.trim())
+        };
+        let slot = by_dst
+            .entry(key)
+            .or_insert_with(|| (dst.to_string(), Vec::new()));
+        if !slot.1.iter().any(|existing| existing == &entry_label) {
+            slot.1.push(entry_label);
+        }
+    }
+
+    for (src, dsts) in by_src {
+        if dsts.len() > 1 {
+            notices.push(AmbiguousNameNotice {
+                kind: "conflicting_translation".to_string(),
+                name: src,
+                candidates: dsts,
+                reason: "Для одного термина заданы разные варианты перевода. Уточните выбор."
+                    .to_string(),
+            });
+        }
+    }
+
+    for (_key, (display_name, srcs)) in by_dst {
+        if srcs.len() > 1 {
+            notices.push(AmbiguousNameNotice {
+                kind: "homonym_character".to_string(),
+                name: display_name,
+                candidates: srcs,
+                reason: "Разные исходные записи или персонажи используют одно и то же имя. Уточните перед заменой."
+                    .to_string(),
+            });
+        }
+    }
+
+    let mut furigana_map: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for b in blocks.iter().filter(|b| !b.is_deleted) {
+        if let Some([src, kana]) = &b.furigana {
+            let s = src.trim();
+            let k = kana.trim();
+            if !s.is_empty() && !k.is_empty() {
+                let readings = furigana_map.entry(s.to_string()).or_default();
+                if !readings.iter().any(|r| r == k) {
+                    readings.push(k.to_string());
+                }
+            }
+        }
+    }
+    for (src, readings) in furigana_map {
+        if readings.len() > 1 {
+            notices.push(AmbiguousNameNotice {
+                kind: "conflicting_reading".to_string(),
+                name: src,
+                candidates: readings,
+                reason: "В главе встречаются противоречивые чтения фуриганы для одного имени."
+                    .to_string(),
+            });
+        }
+    }
+
+    notices
 }
 
 #[cfg(test)]
@@ -279,12 +398,8 @@ mod tests {
             },
         ];
 
-        let analysis = ChapterAnalysis::build(
-            &blocks,
-            None,
-            builtin_canon_en(),
-            builtin_fandom_db(),
-        );
+        let analysis =
+            ChapterAnalysis::build(&blocks, None, builtin_canon_en(), builtin_fandom_db());
         assert!(analysis
             .character_profiles
             .iter()
@@ -297,7 +412,10 @@ mod tests {
             .character_profiles
             .iter()
             .any(|p| p == "キュウジ=Kyuji (male)"));
-        assert!(analysis.name_lock.iter().any(|g| g.src == "サンスケ" && g.dst == "Sansuke"));
+        assert!(analysis
+            .name_lock
+            .iter()
+            .any(|g| g.src == "サンスケ" && g.dst == "Sansuke"));
         assert!(analysis
             .name_lock
             .iter()
@@ -308,6 +426,59 @@ mod tests {
         assert!(brief.contains("ハナ=Hana (14)"));
         assert!(brief.contains("Locked names:"));
         assert!(brief.chars().count() <= 600);
+
+        let brief_no_lock = analysis.chapter_brief_with_name_lock(600, false);
+        assert!(!brief_no_lock.contains("Locked names:"));
+        assert!(!brief_no_lock.contains("Characters:"));
+        assert!(!brief_no_lock.contains("Sansuke"));
+    }
+
+    #[test]
+    fn detect_ambiguous_names_catches_homonyms_conflicts_and_furigana() {
+        let glossary = vec![
+            GlossaryEntry {
+                src: "凛".into(),
+                dst: "Рин".into(),
+                note: "старшая сестра".into(),
+            },
+            GlossaryEntry {
+                src: "鈴".into(),
+                dst: "Рин".into(),
+                note: "одноклассница".into(),
+            },
+            GlossaryEntry {
+                src: "桜".into(),
+                dst: "Сакура".into(),
+                note: String::new(),
+            },
+            GlossaryEntry {
+                src: "桜".into(),
+                dst: "Сакура-тян".into(),
+                note: String::new(),
+            },
+        ];
+        let blocks = vec![
+            TextBlock {
+                original_text: "懐宝".into(),
+                furigana: Some(["懐宝".into(), "なほ".into()]),
+                ..Default::default()
+            },
+            TextBlock {
+                original_text: "懐宝".into(),
+                furigana: Some(["懐宝".into(), "かいほ".into()]),
+                ..Default::default()
+            },
+        ];
+        let notices = detect_ambiguous_names(&glossary, &blocks);
+        assert!(notices
+            .iter()
+            .any(|n| n.kind == "homonym_character" && n.name == "Рин"));
+        assert!(notices
+            .iter()
+            .any(|n| n.kind == "conflicting_translation" && n.name == "桜"));
+        assert!(notices
+            .iter()
+            .any(|n| n.kind == "conflicting_reading" && n.name == "懐宝"));
     }
 }
 

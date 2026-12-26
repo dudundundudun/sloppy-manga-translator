@@ -1,4 +1,3 @@
-use crate::folder_job::file_stamp_ns;
 use crate::page_store as store;
 use crate::translation;
 use crate::AppState;
@@ -202,6 +201,233 @@ pub struct RetranslateSinglePayload {
     pub blocks: Vec<TextBlock>,
 }
 
+/// Чистый расчёт черновика переперевода одной реплики без записи на диск (MA-06.1).
+pub(crate) async fn draft_retranslate_block(
+    state: &AppState,
+    cfg: &miko_core::AppConfig,
+    src: Option<&Path>,
+    folder: Option<&Path>,
+    target_lang: &str,
+    model: String,
+    src_text: &str,
+) -> Result<
+    (
+        String,
+        miko_translator::TranslateBatchResult,
+        miko_translator::TranslateBatchRequest,
+    ),
+    miko_translator::TranslatorError,
+> {
+    let req = translation::for_page(state, cfg, src, folder, target_lang, model, true);
+    let (translated, res) = translation::manual(state, req.clone(), src_text).await?;
+    Ok((translated, res, req))
+}
+
+/// Публикует подтверждённую правку одной реплики через `page_store` с проверкой `expected_revision`,
+/// перерисовывает страницу и возвращает новую ревизию вместе с обновлёнными блоками (MA-06.4).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn publish_single_block_edit(
+    state: Arc<AppState>,
+    src_p: PathBuf,
+    dest_p: PathBuf,
+    target_lang: String,
+    expected_revision: u64,
+    block_id: i64,
+    new_text: String,
+    translation_local: bool,
+) -> Result<Value, (StatusCode, Value)> {
+    if !src_p.is_file() || !state.allowed_roots.is_within_allowed_roots(&src_p) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            json!({"detail": "Исходный файл страницы недоступен или вне разрешённых директорий"}),
+        ));
+    }
+    let dest_parent = dest_p
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(&dest_p);
+    if !state.allowed_roots.is_within_allowed_roots(dest_parent) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            json!({"detail": "Путь назначения вне разрешённых директорий"}),
+        ));
+    }
+    let out_dir = dest_parent.to_path_buf();
+    let page_name = src_p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"detail": "Неверное имя файла"}),
+            )
+        })?
+        .to_string();
+
+    let expected = store::edit_snapshot(&src_p, &dest_p, Some(expected_revision)).map_err(|e| {
+        let code = if e.starts_with("Конфликт") {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        (code, json!({"detail": e}))
+    })?;
+    let manifest = store::read(&out_dir).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"detail": e.to_string()}),
+        )
+    })?;
+    let page_meta = manifest
+        .get("pages")
+        .and_then(|p| p.get(&page_name))
+        .ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                json!({"detail": "Страница отсутствует в манифесте главы"}),
+            )
+        })?;
+    let mut blocks: Vec<TextBlock> =
+        serde_json::from_value(page_meta["blocks"].clone()).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"detail": e.to_string()}),
+            )
+        })?;
+    let Some(target) = blocks
+        .iter_mut()
+        .find(|b| b.id == block_id && !b.is_deleted)
+    else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            json!({"detail": "Реплика не найдена на странице"}),
+        ));
+    };
+    let before_text = target.translated_text.clone();
+    target.translated_text = new_text.clone();
+    target.translation_local |= translation_local;
+    target.skip_reason = None;
+    for b in &mut blocks {
+        normalize_clean_bbox(b);
+    }
+
+    let cfg = state
+        .config
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let source_stamp = store::stamp(&src_p);
+    let page_meta_owned = page_meta.clone();
+    let st_clone = state.clone();
+    let lang_clone = target_lang.clone();
+
+    let published =
+        tokio::task::spawn_blocking(move || -> Result<(Vec<TextBlock>, Value), String> {
+            let rgb = image::open(&src_p)
+                .map_err(|e| format!("Ошибка декодирования изображения: {e}"))?
+                .to_rgb8();
+            let mut clean_opts = translation::clean_options(&cfg.pipeline_mode, true);
+            clean_opts.shrink_cuda_arena = true;
+            let prepared = crate::redraw_store::prepare_page_canvas(
+                &st_clone,
+                "Редактор · очистка",
+                Some(&src_p),
+                dest_p.parent(),
+                Some(&page_meta_owned),
+                &rgb,
+                &blocks,
+                clean_opts,
+            )?;
+            let mut style = cfg.clone();
+            if let Some(font) = page_meta_owned["default_font"].as_str() {
+                style.default_font = font.to_owned();
+            }
+            let render_opts = RenderOptions {
+                min_font_size: page_meta_owned["min_font_size"]
+                    .as_i64()
+                    .unwrap_or(cfg.min_font_size as i64) as i32,
+                max_font_size: page_meta_owned["max_font_size"]
+                    .as_i64()
+                    .unwrap_or(cfg.max_font_size as i64) as i32,
+                font_scale_pct: page_meta_owned["font_scale_pct"]
+                    .as_u64()
+                    .unwrap_or(cfg.font_scale_pct as u64) as u32,
+                uppercase: page_meta_owned["uppercase"]
+                    .as_bool()
+                    .unwrap_or(cfg.uppercase),
+                overflow_mode: page_meta_owned["overflow_mode"]
+                    .as_str()
+                    .unwrap_or(&cfg.overflow_mode)
+                    .to_owned(),
+                default_font_path: style.resolve_default_font_path(&st_clone.base_dir),
+            };
+            let typo_sig = json!({
+                "font": style.default_font,
+                "min": render_opts.min_font_size,
+                "max": render_opts.max_font_size,
+                "scale": render_opts.font_scale_pct,
+                "upper": render_opts.uppercase,
+                "ovf": render_opts.overflow_mode,
+            });
+            let page_sfx: Vec<miko_core::SfxExclusionRect> =
+                serde_json::from_value(page_meta_owned["sfx_exclusions"].clone())
+                    .unwrap_or_default();
+            let page_sfx_layers = crate::redraw_store::parse_page_sfx_layers(&page_meta_owned);
+            let (render_res, _) = st_clone
+                .renderer
+                .render_page_with_sfx(
+                    &prepared.canvas,
+                    &mut blocks,
+                    &page_sfx_layers,
+                    &render_opts,
+                )
+                .map_err(|e| format!("Ошибка рендера: {e}"))?;
+            let mut data = store::page_data(&blocks);
+            data["target_lang"] = json!(lang_clone);
+            data["source_sha256"] = json!(prepared.source_sha256);
+            data["composite_hash"] = json!(prepared.composite_hash);
+            data["final_render_key"] =
+                json!(crate::redraw_store::compute_final_render_key_with_sfx(
+                    &prepared.composite_hash,
+                    &blocks,
+                    &typo_sig,
+                    &page_sfx,
+                    &page_sfx_layers,
+                ));
+            let encoded = store::encode(&dest_p, &render_res.rendered)?;
+            let ver = store::publish(&src_p, &dest_p, expected, &source_stamp, data, &encoded)?;
+            store::mirror(&st_clone, &src_p, &lang_clone, &source_stamp, &blocks);
+            Ok((blocks, ver))
+        })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"detail": e.to_string()}),
+            )
+        })?
+        .map_err(|e| {
+            let code = if e.starts_with("Конфликт") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (code, json!({"detail": e}))
+        })?;
+
+    Ok(json!({
+        "status": "ok",
+        "page": page_name,
+        "block_id": block_id,
+        "before_text": before_text,
+        "after_text": new_text,
+        "previous_revision": expected,
+        "revision": published.1["revision"],
+        "version": published.1,
+        "blocks": published.0,
+    }))
+}
+
 pub async fn retranslate_single_block(
     State(state): State<Arc<AppState>>,
     Json(mut payload): Json<RetranslateSinglePayload>,
@@ -285,17 +511,18 @@ pub async fn retranslate_single_block(
             .into_response();
     }
 
-    let req = translation::for_page(
+    let (translated, res, req) = match draft_retranslate_block(
         &state,
         &cfg,
         src,
         eff_folder.as_deref().map(Path::new),
         &t_lang,
         model,
-        true,
-    );
-    let (translated, res) = match translation::manual(&state, req.clone(), &src_text).await {
-        Ok(pair) => pair,
+        &src_text,
+    )
+    .await
+    {
+        Ok(triple) => triple,
         Err(e) => {
             return (
                 StatusCode::BAD_GATEWAY,
@@ -417,21 +644,46 @@ pub async fn retranslate_single_block(
         let rgb = image::open(&src_p)
             .map_err(|e| format!("Ошибка декодирования изображения: {e}"))?
             .to_rgb8();
-        let src_str = src_p.to_string_lossy().to_string();
-        let mtime = file_stamp_ns(&src_p);
+        let page_meta = dest_p
+            .parent()
+            .and_then(|dir| store::read(dir).ok())
+            .and_then(|m| store::key(&src_p).ok().map(|k| m["pages"][k].clone()))
+            .filter(Value::is_object);
         let mut clean_opts = crate::translation::clean_options(&cfg.pipeline_mode, true);
         clean_opts.shrink_cuda_arena = true;
-        let blocks_for_clean = blocks.clone();
-        let clean_res = st_clone.with_cleaner_engine("Страница · очистка", move |eng| {
-            eng.clean_image(&rgb, &blocks_for_clean, &clean_opts, Some(&src_str), mtime)
-                .map_err(|e| e.to_string())
-        })?;
+        let prepared = crate::redraw_store::prepare_page_canvas(
+            &st_clone,
+            "Страница · очистка",
+            Some(&src_p),
+            dest_p.parent(),
+            page_meta.as_ref(),
+            &rgb,
+            &blocks,
+            clean_opts,
+        )?;
         let default_font_path = cfg.resolve_default_font_path(&st_clone.base_dir);
-        let render_res = st_clone
+        let typo_sig = json!({
+            "font": cfg.default_font,
+            "min": min_fs,
+            "max": max_fs,
+            "scale": cfg.font_scale_pct,
+            "upper": uppercase,
+            "ovf": overflow_mode,
+        });
+        let page_sfx_layers = page_meta
+            .as_ref()
+            .map(crate::redraw_store::parse_page_sfx_layers)
+            .unwrap_or_default();
+        let page_sfx_excl: Vec<miko_core::SfxExclusionRect> = page_meta
+            .as_ref()
+            .and_then(|pm| serde_json::from_value(pm["sfx_exclusions"].clone()).ok())
+            .unwrap_or_default();
+        let (render_res, _) = st_clone
             .renderer
-            .render_page(
-                &clean_res.cleaned,
+            .render_page_with_sfx(
+                &prepared.canvas,
                 &mut blocks,
+                &page_sfx_layers,
                 &RenderOptions {
                     min_font_size: min_fs,
                     max_font_size: max_fs,
@@ -444,6 +696,15 @@ pub async fn retranslate_single_block(
             .map_err(|e| e.to_string())?;
         let mut page = store::page_data(&blocks);
         page["target_lang"] = json!(lang);
+        page["source_sha256"] = json!(prepared.source_sha256);
+        page["composite_hash"] = json!(prepared.composite_hash);
+        page["final_render_key"] = json!(crate::redraw_store::compute_final_render_key_with_sfx(
+            &prepared.composite_hash,
+            &blocks,
+            &typo_sig,
+            &page_sfx_excl,
+            &page_sfx_layers,
+        ));
         let version = store::publish(
             &src_p,
             &dest_p,
@@ -800,37 +1061,33 @@ async fn run_full_rgb_pipeline(
     let translate_ms = translation_start.elapsed().as_millis();
     // 3. Очистка (Neural Seg CUDA + Harmonic SOR) + Рендер (ab_glyph)
     let st_cr = state.clone();
-    let src_str = src_file_hint
-        .as_ref()
-        .map(|p| p.to_string_lossy().to_string());
-    let src_mtime = src_file_hint.as_deref().map(file_stamp_ns).unwrap_or(0);
-
     let applied_overflow = overflow_mode.clone();
     let mode = cfg.pipeline_mode.clone();
     let (rendered_img, clean_ep, blocks_out, clean_ms, render_ms) =
         tokio::task::spawn_blocking(move || -> Result<_, String> {
             let clean_start = Instant::now();
-            let mut clean_opts = translation::clean_options(&mode, use_cache && src_str.is_some());
+            let mut clean_opts =
+                translation::clean_options(&mode, use_cache && src_file_hint.is_some());
             clean_opts.shrink_cuda_arena = true;
-            let blocks_for_clean = blocks_final.clone();
-            let clean_res = st_cr.with_cleaner_engine("Страница · очистка", move |eng| {
-                eng.clean_image(
-                    &rgb,
-                    &blocks_for_clean,
-                    &clean_opts,
-                    src_str.as_deref(),
-                    src_mtime,
-                )
-                .map_err(|e| e.to_string())
-            })?;
-            let ep = clean_res.timings.ep.clone();
+            // One-off web images pass output_dir=None so they are never linked to a chapter folder.
+            let prepared = crate::redraw_store::prepare_page_canvas(
+                &st_cr,
+                "Страница · очистка",
+                src_file_hint.as_deref(),
+                None,
+                None,
+                &rgb,
+                &blocks_final,
+                clean_opts,
+            )?;
+            let ep = prepared.clean_timings.ep.clone();
             let clean_ms = clean_start.elapsed().as_millis();
             let render_start = Instant::now();
 
             let render_res = st_cr
                 .renderer
                 .render_page(
-                    &clean_res.cleaned,
+                    &prepared.canvas,
                     &mut blocks_final,
                     &RenderOptions {
                         min_font_size: min_fs,
@@ -1102,12 +1359,26 @@ pub struct TranslatePageFilePayload {
     pub force_retranslate: Option<bool>,
     pub return_image: Option<bool>,
     pub image_format: Option<String>,
+    #[serde(skip)]
+    pub enforce_local_only: bool,
+    #[serde(skip)]
+    pub pinned_local_model: Option<String>,
 }
 
 pub async fn translate_page_file(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<TranslatePageFilePayload>,
 ) -> Response {
+    match translate_page_file_inner(state, payload).await {
+        Ok(val) => Json(val).into_response(),
+        Err((code, body)) => (code, Json(body)).into_response(),
+    }
+}
+
+pub(crate) async fn translate_page_file_inner(
+    state: Arc<AppState>,
+    payload: TranslatePageFilePayload,
+) -> Result<Value, (StatusCode, Value)> {
     let had_file_path_alias = payload
         .file_path
         .as_ref()
@@ -1119,51 +1390,36 @@ pub async fn translate_page_file(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return (
+        return Err((
             StatusCode::BAD_REQUEST,
-            Json(json!({"detail": "Поле 'source_path' (или 'file_path') обязательно"})),
-        )
-            .into_response();
+            json!({"detail": "Поле 'source_path' (или 'file_path') обязательно"}),
+        ));
     };
     if let Err(err) = reject_unc_path(Some(raw_src), "source_path") {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"detail": err.to_string()})),
-        )
-            .into_response();
+        return Err((StatusCode::BAD_REQUEST, json!({"detail": err.to_string()})));
     }
     if let Some(ref sd) = payload.source_dir {
         if let Err(err) = reject_unc_path(Some(sd), "source_dir") {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"detail": err.to_string()})),
-            )
-                .into_response();
+            return Err((StatusCode::BAD_REQUEST, json!({"detail": err.to_string()})));
         }
     }
     if let Some(ref dp) = payload.dest_path {
         if let Err(err) = reject_unc_path(Some(dp), "dest_path") {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"detail": err.to_string()})),
-            )
-                .into_response();
+            return Err((StatusCode::BAD_REQUEST, json!({"detail": err.to_string()})));
         }
     }
     let src_p = PathBuf::from(raw_src);
     if !src_p.is_file() {
-        return (
+        return Err((
             StatusCode::NOT_FOUND,
-            Json(json!({"detail": "Исходный файл не найден"})),
-        )
-            .into_response();
+            json!({"detail": "Исходный файл не найден"}),
+        ));
     }
     if !state.allowed_roots.is_within_allowed_roots(&src_p) {
-        return (
+        return Err((
             StatusCode::FORBIDDEN,
-            Json(json!({"detail": "Путь source_path вне разрешённых директорий"})),
-        )
-            .into_response();
+            json!({"detail": "Путь source_path вне разрешённых директорий"}),
+        ));
     }
     let t_lang = payload
         .target_lang
@@ -1178,11 +1434,10 @@ pub async fn translate_page_file(
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(&dest_p);
             if !state.allowed_roots.is_within_allowed_roots(parent_chk) {
-                return (
+                return Err((
                     StatusCode::FORBIDDEN,
-                    Json(json!({"detail": "Путь dest_path вне разрешённых директорий"})),
-                )
-                    .into_response();
+                    json!({"detail": "Путь dest_path вне разрешённых директорий"}),
+                ));
             }
             Some(dest_p)
         } else if let Some(raw_sd) = payload
@@ -1193,11 +1448,10 @@ pub async fn translate_page_file(
         {
             let src_dir = crate::folder_job::unwrap_source_folder(Path::new(raw_sd));
             if !state.allowed_roots.is_within_allowed_roots(&src_dir) {
-                return (
+                return Err((
                     StatusCode::FORBIDDEN,
-                    Json(json!({"detail": "Путь source_dir вне разрешённых директорий"})),
-                )
-                    .into_response();
+                    json!({"detail": "Путь source_dir вне разрешённых директорий"}),
+                ));
             }
             let out_dir = crate::folder_job::output_dir_for_folder(&src_dir, &t_lang);
             let _ = state.allowed_roots.register_root(&out_dir);
@@ -1227,19 +1481,51 @@ pub async fn translate_page_file(
         .transpose()
     {
         Ok(r) => r.unwrap_or(0),
-        Err(e) => return store::failure(e),
+        Err(e) => {
+            let code = if e.contains("Конфликт") || e.contains("устарел") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            return Err((code, json!({"detail": e})));
+        }
     };
     let rgb = match image::open(&src_p) {
         Ok(im) => im.to_rgb8(),
         Err(e) => {
-            return (
+            return Err((
                 StatusCode::BAD_REQUEST,
-                Json(json!({"detail": format!("Ошибка чтения изображения: {e}")})),
-            )
-                .into_response()
+                json!({"detail": format!("Ошибка чтения изображения: {e}")}),
+            ));
         }
     };
-    let cfg = payload.options.effective(&state);
+    let mut cfg = payload.options.effective(&state);
+    let model_override = if payload.enforce_local_only {
+        let pinned = payload
+            .pinned_local_model
+            .clone()
+            .or(payload.ollama_model.clone())
+            .or(payload.model.clone())
+            .filter(|s| s.starts_with("llamacpp::"))
+            .ok_or_else(|| {
+                (
+                    StatusCode::CONFLICT,
+                    json!({"detail": "Не зафиксирована локальная GGUF-модель"}),
+                )
+            })?;
+        cfg.selected_model = pinned.clone();
+        cfg.local_fallback_model_multilang = pinned.clone();
+        cfg.unsloth_api_key.clear();
+        cfg.cloud_only_no_local_fallback = false;
+        cfg.cloud_fallback_model = "none".to_string();
+        cfg.preflight_nsfw_split = false;
+        Some(pinned)
+    } else {
+        payload
+            .ollama_model
+            .or(payload.model)
+            .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("auto"))
+    };
     let up_flag = payload.uppercase.unwrap_or(cfg.uppercase);
     let min_fs = payload.min_font_size.unwrap_or(cfg.min_font_size) as i32;
     let max_fs = payload.max_font_size.unwrap_or(cfg.max_font_size) as i32;
@@ -1253,10 +1539,7 @@ pub async fn translate_page_file(
             rgb,
             src_file_hint: Some(src_p.clone()),
             target_lang: t_lang.clone(),
-            model_override: payload
-                .ollama_model
-                .or(payload.model)
-                .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("auto")),
+            model_override,
             uppercase: up_flag,
             min_fs,
             max_fs,
@@ -1291,16 +1574,20 @@ pub async fn translate_page_file(
                         val["version"] = version;
                         val["saved_output_path"] = json!(dp.to_string_lossy());
                     }
-                    Err(e) => return store::failure(e),
+                    Err(e) => {
+                        let code = if e.contains("Конфликт") || e.contains("устарел")
+                        {
+                            StatusCode::CONFLICT
+                        } else {
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        };
+                        return Err((code, json!({"detail": e})));
+                    }
                 }
             }
-            Json(val).into_response()
+            Ok(val)
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"detail": e})),
-        )
-            .into_response(),
+        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, json!({"detail": e}))),
     }
 }
 
@@ -1379,6 +1666,7 @@ pub async fn save_edited_page(
         Ok(r) => r,
         Err(e) => return store::failure(e),
     };
+    let mut restored_layer_state: Option<(Value, Value, Value, Value)> = None;
     if let Some(wanted) = payload.restore_revision {
         let Ok(key) = store::key(&src_p) else {
             return store::failure("Нет имени файла");
@@ -1414,6 +1702,21 @@ pub async fn save_edited_page(
         payload.font_scale_pct = saved["font_scale_pct"].as_u64().map(|v| v as u32);
         payload.overflow_mode = saved["overflow_mode"].as_str().map(str::to_owned);
         payload.default_font = saved["default_font"].as_str().map(str::to_owned);
+        restored_layer_state = Some((
+            saved.get("clean_base").cloned().unwrap_or(Value::Null),
+            saved
+                .get("redraw_layers")
+                .cloned()
+                .unwrap_or_else(|| json!([])),
+            saved
+                .get("sfx_exclusions")
+                .cloned()
+                .unwrap_or_else(|| json!([])),
+            saved
+                .get("sfx_layers")
+                .cloned()
+                .unwrap_or_else(|| json!([])),
+        ));
     }
     let Some(mut blocks) = payload.blocks else {
         return (
@@ -1447,16 +1750,35 @@ pub async fn save_edited_page(
         let rgb = image::open(&src_clone)
             .map_err(|e| format!("Ошибка декодирования изображения: {e}"))?
             .to_rgb8();
-        let src_str = src_clone.to_string_lossy().to_string();
-        let mtime = file_stamp_ns(&src_clone);
+
+        let effective_page_meta =
+            if let Some((ref cb, ref layers, ref sfx, ref sfx_layers)) = restored_layer_state {
+                Some(json!({
+                    "clean_base": cb,
+                    "redraw_layers": layers,
+                    "sfx_exclusions": sfx,
+                    "sfx_layers": sfx_layers,
+                }))
+            } else {
+                dest_clone
+                    .parent()
+                    .and_then(|dir| store::read(dir).ok())
+                    .and_then(|m| store::key(&src_clone).ok().map(|k| m["pages"][k].clone()))
+                    .filter(Value::is_object)
+            };
 
         let mut clean_opts = crate::translation::clean_options(&cfg.pipeline_mode, true);
         clean_opts.shrink_cuda_arena = true;
-        let blocks_for_clean = blocks.clone();
-        let clean_res = st_clone.with_cleaner_engine("Страница · очистка", move |eng| {
-            eng.clean_image(&rgb, &blocks_for_clean, &clean_opts, Some(&src_str), mtime)
-                .map_err(|e| e.to_string())
-        })?;
+        let prepared = crate::redraw_store::prepare_page_canvas(
+            &st_clone,
+            "Страница · очистка",
+            Some(&src_clone),
+            dest_clone.parent(),
+            effective_page_meta.as_ref(),
+            &rgb,
+            &blocks,
+            clean_opts,
+        )?;
 
         let default_font_path = if let Some(ref df) = explicit_default_font {
             let mut tmp_cfg = cfg.clone();
@@ -1467,11 +1789,28 @@ pub async fn save_edited_page(
         };
         let overflow_mode = overflow_override.unwrap_or(cfg.overflow_mode);
         let font = explicit_default_font.unwrap_or(cfg.default_font);
-        let render_res = st_clone
+        let typo_sig = json!({
+            "font": font,
+            "min": min_fs,
+            "max": max_fs,
+            "scale": scale_pct,
+            "upper": uppercase,
+            "ovf": overflow_mode,
+        });
+        let page_sfx_layers = effective_page_meta
+            .as_ref()
+            .map(crate::redraw_store::parse_page_sfx_layers)
+            .unwrap_or_default();
+        let page_sfx_excl: Vec<miko_core::SfxExclusionRect> = effective_page_meta
+            .as_ref()
+            .and_then(|pm| serde_json::from_value(pm["sfx_exclusions"].clone()).ok())
+            .unwrap_or_default();
+        let (render_res, _) = st_clone
             .renderer
-            .render_page(
-                &clean_res.cleaned,
+            .render_page_with_sfx(
+                &prepared.canvas,
                 &mut blocks,
+                &page_sfx_layers,
                 &RenderOptions {
                     min_font_size: min_fs,
                     max_font_size: max_fs,
@@ -1498,6 +1837,21 @@ pub async fn save_edited_page(
         page["font_scale_pct"] = json!(scale_pct);
         page["overflow_mode"] = json!(overflow_mode);
         page["default_font"] = json!(font);
+        page["source_sha256"] = json!(prepared.source_sha256);
+        page["composite_hash"] = json!(prepared.composite_hash);
+        page["final_render_key"] = json!(crate::redraw_store::compute_final_render_key_with_sfx(
+            &prepared.composite_hash,
+            &blocks,
+            &typo_sig,
+            &page_sfx_excl,
+            &page_sfx_layers,
+        ));
+        if let Some((cb, layers, sfx, sfx_layers)) = restored_layer_state {
+            page["clean_base"] = cb;
+            page["redraw_layers"] = layers;
+            page["sfx_exclusions"] = sfx;
+            page["sfx_layers"] = sfx_layers;
+        }
         let version = store::publish(
             &src_clone,
             &dest_clone,
@@ -1520,7 +1874,9 @@ pub async fn save_edited_page(
             "runtime": "rust",
             "saved_output_path": dest_clone.to_string_lossy(),
             "blocks_rendered": render_res.blocks_rendered,
-            "clean_timings": clean_res.timings,
+            "used_pinned_base": prepared.used_pinned_base,
+            "layers_applied": prepared.layers_applied,
+            "clean_timings": prepared.clean_timings,
             "render_timings": render_res.timings,
             "translated_image": b64_opt,
             "blocks": blocks,

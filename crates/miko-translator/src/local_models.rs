@@ -427,7 +427,11 @@ pub fn inference_profile_for_model(
 
     // Масштабируем рекомендованный размер мега-чанка под фактический размер контекста
     let chunk_sz = if matches!(family, ModelFamily::Sugoi) {
-        if eff_ctx <= 2048 { 16 } else { base_chunk_sz }
+        if eff_ctx <= 2048 {
+            16
+        } else {
+            base_chunk_sz
+        }
     } else if eff_ctx >= 12288 {
         base_chunk_sz + 40
     } else if eff_ctx >= 8192 {
@@ -517,12 +521,9 @@ pub fn validate_ollama_tag(tag: &str) -> Result<String, String> {
         return Err(format!("Недопустимое имя тега Ollama: '{tag}'"));
     }
     let mut chars = t.chars();
-    let first_ok = chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphanumeric());
-    let rest_ok = chars.all(|c| {
-        c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-')
-    });
+    let first_ok = chars.next().is_some_and(|c| c.is_ascii_alphanumeric());
+    let rest_ok =
+        chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'));
     if !first_ok || !rest_ok {
         return Err(format!("Недопустимое имя тега Ollama: '{tag}'"));
     }
@@ -587,28 +588,40 @@ pub fn parse_hf_repo_input(raw: &str) -> Result<(String, Option<String>), String
         return Err("Поддерживаются только ссылки на huggingface.co".to_string());
     }
 
-    let s = s.split('?').next().unwrap_or(&s).split('#').next().unwrap_or(&s).trim();
-    let (repo_and_path, quant_hint) = if !s.contains("/blob/") && !s.contains("/tree/") && !s.contains("/resolve/") {
-        if let Some((left, right)) = s.rsplit_once(':') {
-            (left.trim(), Some(right.trim().to_string()))
+    let s = s
+        .split('?')
+        .next()
+        .unwrap_or(&s)
+        .split('#')
+        .next()
+        .unwrap_or(&s)
+        .trim();
+    let (repo_and_path, quant_hint) =
+        if !s.contains("/blob/") && !s.contains("/tree/") && !s.contains("/resolve/") {
+            if let Some((left, right)) = s.rsplit_once(':') {
+                (left.trim(), Some(right.trim().to_string()))
+            } else {
+                (s, None)
+            }
         } else {
             (s, None)
-        }
-    } else {
-        (s, None)
-    };
+        };
 
     let parts: Vec<&str> = repo_and_path
         .split('/')
         .filter(|p| !p.trim().is_empty())
         .collect();
     if parts.len() < 2 {
-        return Err("Укажите репозиторий в формате автор/модель или полную ссылку Hugging Face".to_string());
+        return Err(
+            "Укажите репозиторий в формате автор/модель или полную ссылку Hugging Face".to_string(),
+        );
     }
     let owner = parts[0].trim();
     let repo = parts[1].trim();
     if !is_valid_hf_segment(owner) || !is_valid_hf_segment(repo) {
-        return Err(format!("Недопустимое имя репозитория Hugging Face: '{owner}/{repo}'"));
+        return Err(format!(
+            "Недопустимое имя репозитория Hugging Face: '{owner}/{repo}'"
+        ));
     }
 
     let mut file_hint = quant_hint;
@@ -681,7 +694,9 @@ pub fn is_auxiliary_non_model(filename: &str) -> bool {
 
 /// Разбирает многотомный split-GGUF вида `model-00001-of-00002.gguf` -> `(base_stem, part_idx, total_parts)`.
 pub fn parse_split_gguf_part(filename: &str) -> Option<(String, u32, u32)> {
-    let stem = filename.strip_suffix(".gguf").or_else(|| filename.strip_suffix(".GGUF"))?;
+    let stem = filename
+        .strip_suffix(".gguf")
+        .or_else(|| filename.strip_suffix(".GGUF"))?;
     let of_pos = stem.rfind("-of-")?;
     let total_str = &stem[of_pos + 4..];
     let left = &stem[..of_pos];
@@ -760,10 +775,7 @@ pub fn extract_gguf_quant(filename: &str) -> String {
             return (*q).to_string();
         }
     }
-    stem.rsplit(['.', '-'])
-        .next()
-        .unwrap_or("GGUF")
-        .to_string()
+    stem.rsplit(['.', '-']).next().unwrap_or("GGUF").to_string()
 }
 
 /// Оценивает посадку файла в память RTX 5070 Ti (16 ГБ VRAM) + 32 ГБ RAM с учётом семейства модели и движка.
@@ -894,12 +906,22 @@ mod tests {
     #[test]
     fn test_parse_hf_repo_input_variants() {
         assert_eq!(
-            parse_hf_repo_input("https://huggingface.co/0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF").unwrap(),
-            ("0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF".to_string(), None)
+            parse_hf_repo_input(
+                "https://huggingface.co/0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF"
+            )
+            .unwrap(),
+            (
+                "0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF".to_string(),
+                None
+            )
         );
         assert_eq!(
-            parse_hf_repo_input("hf.co/mradermacher/gemma-4-31b-it-heretic-ara-i1-GGUF:i1-Q6_K").unwrap(),
-            ("mradermacher/gemma-4-31b-it-heretic-ara-i1-GGUF".to_string(), Some("i1-Q6_K".to_string()))
+            parse_hf_repo_input("hf.co/mradermacher/gemma-4-31b-it-heretic-ara-i1-GGUF:i1-Q6_K")
+                .unwrap(),
+            (
+                "mradermacher/gemma-4-31b-it-heretic-ara-i1-GGUF".to_string(),
+                Some("i1-Q6_K".to_string())
+            )
         );
         assert_eq!(
             parse_hf_repo_input("https://huggingface.co/mradermacher/gemma-4-31b-it-heretic-ara-i1-GGUF/blob/main/gemma-4-31b-it-heretic-ara.i1-Q6_K.gguf").unwrap(),
@@ -923,7 +945,9 @@ mod tests {
         assert!(!is_auxiliary_mtp("RVN-Q6_K-multilingual.gguf"));
         assert!(is_auxiliary_non_model("Qwen4-35B-A3B.imatrix.gguf"));
         assert!(is_auxiliary_non_model("Qwen4-35B-A3B-Uncensored-LoRA.gguf"));
-        assert!(!is_auxiliary_non_model("Qwen4-35B-A3B-ja-clean-Uncensored-Heretic.i1-IQ4_XS.gguf"));
+        assert!(!is_auxiliary_non_model(
+            "Qwen4-35B-A3B-ja-clean-Uncensored-Heretic.i1-IQ4_XS.gguf"
+        ));
     }
 
     #[test]
@@ -937,36 +961,63 @@ mod tests {
             assess_hardware_fit(qwen_ollama.size_bytes_approx, qwen_ollama.hf_quant).tier
         );
 
-        let qwen_ja = find_recommended_model("ollama::qwen4-35b-a3b-ja-clean-heretic:i1-IQ4_XS").unwrap();
+        let qwen_ja =
+            find_recommended_model("ollama::qwen4-35b-a3b-ja-clean-heretic:i1-IQ4_XS").unwrap();
         assert!(!qwen_ja.ollama_only && qwen_ja.is_moe && qwen_ja.is_vlm);
         assert_eq!(
             qwen_ja.fit_tier,
-            assess_hardware_fit_for_model(qwen_ja.hf_filename, qwen_ja.size_bytes_approx, qwen_ja.hf_quant, true).tier
+            assess_hardware_fit_for_model(
+                qwen_ja.hf_filename,
+                qwen_ja.size_bytes_approx,
+                qwen_ja.hf_quant,
+                true
+            )
+            .tier
         );
         assert_eq!(qwen_ja.fit_tier, "comfort_ram");
-        assert_eq!(recommended_n_cpu_moe(qwen_ja.hf_filename, qwen_ja.size_bytes_approx, 0), 20);
+        assert_eq!(
+            recommended_n_cpu_moe(qwen_ja.hf_filename, qwen_ja.size_bytes_approx, 0),
+            20
+        );
 
-        let qwen_v3 = find_recommended_model("ollama::qwen4-35b-a3b-heretic-v3:UD-Q4_K_XL").unwrap();
+        let qwen_v3 =
+            find_recommended_model("ollama::qwen4-35b-a3b-heretic-v3:UD-Q4_K_XL").unwrap();
         assert!(!qwen_v3.ollama_only && qwen_v3.is_moe && qwen_v3.is_vlm);
         assert_eq!(qwen_v3.fit_tier, "comfort_ram");
-        assert_eq!(recommended_n_cpu_moe(qwen_v3.hf_filename, qwen_v3.size_bytes_approx, 0), 24);
+        assert_eq!(
+            recommended_n_cpu_moe(qwen_v3.hf_filename, qwen_v3.size_bytes_approx, 0),
+            24
+        );
 
         let heretic_q8 = find_recommended_model("ollama::gemma4-26b-a4b-heretic:Q8_0").unwrap();
-        assert_eq!(heretic_q8.hf_filename, "gemma-4-26B-A4B-Heretic-Stable.Q8_0.gguf");
+        assert_eq!(
+            heretic_q8.hf_filename,
+            "gemma-4-26B-A4B-Heretic-Stable.Q8_0.gguf"
+        );
         assert!(!heretic_q8.ollama_only);
 
-        let hauhau = find_recommended_model("ollama::gemma4-26b-a4b-hauhaucs-balanced:Q6_K_P").unwrap();
-        assert!(!hauhau.ollama_only && !hauhau.mmproj_filename.is_empty() && !hauhau.mtp_filename.is_empty());
+        let hauhau =
+            find_recommended_model("ollama::gemma4-26b-a4b-hauhaucs-balanced:Q6_K_P").unwrap();
+        assert!(
+            !hauhau.ollama_only
+                && !hauhau.mmproj_filename.is_empty()
+                && !hauhau.mtp_filename.is_empty()
+        );
 
         let ara_v2 = find_recommended_model("ollama::gemma4-26b-a4b-heretic-ara-v2:Q6_K").unwrap();
         assert!(!ara_v2.ollama_only && !ara_v2.mmproj_filename.is_empty());
 
-        assert!(RECOMMENDED_LOCAL_MODELS
-            .iter()
-            .all(|m| !m.ollama_tag.to_ascii_lowercase().contains("qwen2")
-                && !m.ollama_tag.to_ascii_lowercase().contains("qwen3")));
+        assert!(RECOMMENDED_LOCAL_MODELS.iter().all(|m| !m
+            .ollama_tag
+            .to_ascii_lowercase()
+            .contains("qwen2")
+            && !m.ollama_tag.to_ascii_lowercase().contains("qwen3")));
 
-        for name in [qwen_ollama.id, qwen_ja.hf_repo, "unsloth/Qwen4-35B-A3B-GGUF"] {
+        for name in [
+            qwen_ollama.id,
+            qwen_ja.hf_repo,
+            "unsloth/Qwen4-35B-A3B-GGUF",
+        ] {
             let profile = inference_profile_for_model(name, None);
             assert_eq!(profile.family, ModelFamily::Qwen4);
             assert!(profile.is_moe);
@@ -996,19 +1047,20 @@ mod tests {
         assert!(mf_shisa.contains("PARAMETER num_ctx 8192"));
         assert!(mf_shisa.contains("PARAMETER repeat_penalty 1.08"));
 
-        assert!(build_ollama_modelfile(
-            Path::new("bad\"path.gguf"),
-            "shisa",
-            None,
-        )
-        .is_err());
+        assert!(build_ollama_modelfile(Path::new("bad\"path.gguf"), "shisa", None,).is_err());
     }
 
     #[test]
     fn test_recommended_n_cpu_moe_thresholds() {
         // Dense models should return 0 when override_n == 0
-        assert_eq!(recommended_n_cpu_moe("gemma-4-31b-it", 27_000_000_000, 0), 0);
-        assert_eq!(recommended_n_cpu_moe("Qwen3.8-27B-RVN", 30_000_000_000, 0), 0);
+        assert_eq!(
+            recommended_n_cpu_moe("gemma-4-31b-it", 27_000_000_000, 0),
+            0
+        );
+        assert_eq!(
+            recommended_n_cpu_moe("Qwen3.8-27B-RVN", 30_000_000_000, 0),
+            0
+        );
 
         // MoE models scale with size buckets (16 GB VRAM budget)
         let gb = 1024_u64 * 1024 * 1024;

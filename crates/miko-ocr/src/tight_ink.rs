@@ -246,7 +246,10 @@ pub fn crop_bubble_for_ocr(
     if clipped.len() < 3 {
         return crop_with_padding(img, bbox, pad);
     }
-    let local_poly: Vec<[i32; 2]> = clipped.iter().map(|&[px, py]| [px - cx1, py - cy1]).collect();
+    let local_poly: Vec<[i32; 2]> = clipped
+        .iter()
+        .map(|&[px, py]| [px - cx1, py - cy1])
+        .collect();
     let mask = fill_polygon(&local_poly, cw, ch);
     let inside_cnt = mask.iter().filter(|&&v| v > 0).count();
     if inside_cnt < 36 {
@@ -535,13 +538,7 @@ pub fn verify_closed_bubble_cavity(img: &RgbImage, bbox: [i32; 4]) -> bool {
         && (light_perim_total < 40 || light_perim_leaked * 100 <= light_perim_total * 18)
 }
 
-fn check_straight_wall_cov(
-    img: &RgbImage,
-    horizontal: bool,
-    pos: i32,
-    lo: i32,
-    hi: i32,
-) -> bool {
+fn check_straight_wall_cov(img: &RgbImage, horizontal: bool, pos: i32, lo: i32, hi: i32) -> bool {
     if hi <= lo {
         return false;
     }
@@ -552,7 +549,11 @@ fn check_straight_wall_cov(
     for v in lo..hi {
         let mut found = false;
         for d in -2..=2 {
-            let (x, y) = if horizontal { (v, pos + d) } else { (pos + d, v) };
+            let (x, y) = if horizontal {
+                (v, pos + d)
+            } else {
+                (pos + d, v)
+            };
             if x >= 0 && x < iw && y >= 0 && y < ih {
                 let p = img.get_pixel(x as u32, y as u32);
                 if luma_u8(p[0], p[1], p[2]) < 120 {

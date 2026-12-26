@@ -1363,69 +1363,81 @@ async fn verify_installation(
     let st = state.clone();
     let gpu = profile == "cuda";
     tokio::task::spawn_blocking(move || {
-        let _device = st.admit_onnx("Проверка ONNX", crate::resources::Engine::Verify)?;
-        if st.bootstrap_cancel_flag.load(Ordering::SeqCst) {
-            return Err("CANCELLED".into());
-        }
-        let old_ocr = st.ocr_engine.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let old_cleaner = st
-            .cleaner_engine
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if old_ocr.is_some() || old_cleaner.is_some() {
-            miko_ort::drop_on_onnx_thread((old_ocr, old_cleaner));
-        }
-        let Some((stage, files)) = candidates else {
-            return verification::verify(&st.base_dir, gpu, false);
-        };
-        // The active process can already have a different ORT DLL loaded.
-        let mut cmd = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
-        cmd.current_dir(&stage.0)
-            .env_remove("ORT_DYLIB_PATH")
-            .arg("--base-dir")
-            .arg(&stage.0)
-            .arg(if gpu {
-                "--verify-onnx"
-            } else {
-                "--verify-onnx-cpu"
-            });
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        let out = cmd.output().map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(format!(
-                "Пробный запуск ONNX завершился с {}. {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-                    .chars()
-                    .rev()
-                    .take(1600)
-                    .collect::<String>()
-                    .chars()
-                    .rev()
-                    .collect::<String>()
-            ));
-        }
-        if st.bootstrap_cancel_flag.load(Ordering::SeqCst) {
-            return Err("CANCELLED".into());
-        }
-        let update = updates::Update::publish(&files)?;
-        let checks = verification::snapshot(&st.base_dir);
-        if !checks.iter().all(|c| c.ready()) {
-            return Err("Файлы ONNX изменились до завершения установки".into());
-        }
-        update.commit();
-        Ok(checks
-            .into_iter()
-            .filter_map(|c| c.provider)
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>()
-            .join(", "))
+        let device = st.admit_onnx("Проверка ONNX", crate::resources::Engine::Verify)?;
+        let work = device.start(
+            miko_core::storage::operations::Resource::Verify,
+            std::process::id(),
+        )?;
+        let result = (|| {
+            if st.bootstrap_cancel_flag.load(Ordering::SeqCst) {
+                return Err("CANCELLED".into());
+            }
+            let old_ocr = st
+                .ocr_engine
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let old_cleaner = st
+                .cleaner_engine
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if old_ocr.is_some() || old_cleaner.is_some() {
+                miko_ort::drop_on_onnx_thread((old_ocr, old_cleaner));
+            }
+            let Some((stage, files)) = candidates else {
+                return verification::verify(&st.base_dir, gpu, false);
+            };
+            // The active process can already have a different ORT DLL loaded.
+            let mut cmd = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+            crate::device_process::delegate(&mut cmd)?;
+            cmd.current_dir(&stage.0)
+                .env_remove("ORT_DYLIB_PATH")
+                .arg("--base-dir")
+                .arg(&stage.0)
+                .arg(if gpu {
+                    "--verify-onnx"
+                } else {
+                    "--verify-onnx-cpu"
+                });
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+            let out = cmd.output().map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(format!(
+                    "Пробный запуск ONNX завершился с {}. {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr)
+                        .chars()
+                        .rev()
+                        .take(1600)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect::<String>()
+                ));
+            }
+            if st.bootstrap_cancel_flag.load(Ordering::SeqCst) {
+                return Err("CANCELLED".into());
+            }
+            let update = updates::Update::publish(&files)?;
+            let checks = verification::snapshot(&st.base_dir);
+            if !checks.iter().all(|c| c.ready()) {
+                return Err("Файлы ONNX изменились до завершения установки".into());
+            }
+            update.commit();
+            Ok(checks
+                .into_iter()
+                .filter_map(|c| c.provider)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(", "))
+        })();
+        crate::resources::finish_onnx(work, result)
     })
     .await
     .map_err(|e| format!("Ошибка фоновой проверки: {e}"))?

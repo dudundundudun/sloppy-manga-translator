@@ -64,6 +64,38 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     ba.len().cmp(&bb.len())
 }
 
+fn chapter_image(p: &Path) -> bool {
+    is_supported_img(p)
+        && !matches!(
+            p.file_name().and_then(|s| s.to_str()),
+            Some("mascot.png" | "mascot_fox.png" | "mascot_fox_sprites.png")
+        )
+}
+
+/// A read snapshot must not silently turn an unreadable directory into an
+/// empty chapter or follow a link before the caller can check its boundary.
+pub(crate) fn snapshot_names(dir: &Path, limit: usize) -> std::io::Result<Vec<String>> {
+    use std::io::{Error, ErrorKind};
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if !chapter_image(&entry.path()) || entry.file_type()?.is_dir() {
+            continue;
+        }
+        if names.len() >= limit {
+            return Err(Error::from(ErrorKind::FileTooLarge));
+        }
+        names.push(
+            entry
+                .file_name()
+                .into_string()
+                .map_err(|_| Error::from(ErrorKind::InvalidData))?,
+        );
+    }
+    names.sort_by(|a, b| natural_cmp(a, b).then_with(|| a.cmp(b)));
+    Ok(names)
+}
+
 pub fn collect_folder_images(dir: &Path) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -71,19 +103,12 @@ pub fn collect_folder_images(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = rd
         .flatten()
         .map(|e| e.path())
-        .filter(|p| {
-            p.is_file()
-                && is_supported_img(p)
-                && !matches!(
-                    p.file_name().and_then(|s| s.to_str()),
-                    Some("mascot.png" | "mascot_fox.png" | "mascot_fox_sprites.png")
-                )
-        })
+        .filter(|p| chapter_image(p) && p.is_file())
         .collect();
     files.sort_by(|a, b| {
         let na = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let nb = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        natural_cmp(na, nb)
+        natural_cmp(na, nb).then_with(|| na.cmp(nb))
     });
     files
 }
@@ -142,6 +167,13 @@ pub(crate) fn is_page_fully_translated_in_manifest(
         || (page["output_stamp"].is_null() && image::image_dimensions(dest_path).is_err())
     {
         return false;
+    }
+    if let Some(out_dir) = dest_path.parent() {
+        match store::inspect_output_state(out_dir, manifest, fname) {
+            store::OutputIntegrity::Verified | store::OutputIntegrity::LegacyOk => {}
+            store::OutputIntegrity::Incomplete { .. }
+            | store::OutputIntegrity::TamperedConflict { .. } => return false,
+        }
     }
     let Some(blocks_arr) = manifest
         .get("pages")

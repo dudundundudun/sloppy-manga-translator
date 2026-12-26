@@ -6,6 +6,7 @@ use thiserror::Error;
 use url::Url;
 
 pub const PRIVILEGED_ENDPOINTS: &[&str] = &[
+    "/ai",
     "/models",
     "/pull_status",
     "/model_storage",
@@ -125,7 +126,10 @@ pub fn is_loopback_http_url(raw_url: &str) -> bool {
     let Ok(parsed) = Url::parse(raw_url.trim()) else {
         return false;
     };
-    if !matches!(parsed.scheme().to_ascii_lowercase().as_str(), "http" | "https") {
+    if !matches!(
+        parsed.scheme().to_ascii_lowercase().as_str(),
+        "http" | "https"
+    ) {
         return false;
     }
     let Some(host) = parsed.host_str() else {
@@ -142,7 +146,10 @@ pub fn is_safe_public_http_url(raw_url: &str) -> bool {
     let Ok(parsed) = Url::parse(raw_url.trim()) else {
         return false;
     };
-    if !matches!(parsed.scheme().to_ascii_lowercase().as_str(), "http" | "https") {
+    if !matches!(
+        parsed.scheme().to_ascii_lowercase().as_str(),
+        "http" | "https"
+    ) {
         return false;
     }
     let Some(host) = parsed.host_str() else {
@@ -181,6 +188,21 @@ pub fn is_safe_public_http_url(raw_url: &str) -> bool {
         };
     }
     true
+}
+
+/// AI calls originate in the studio document on this exact port. Other local
+/// services and the extension retain their existing permissions elsewhere.
+pub fn is_studio_document(host: &str, origin: &str, referer: &str) -> bool {
+    if host.is_empty() || !is_trusted_host_header(Some(host)) || origin != format!("http://{host}")
+    {
+        return false;
+    }
+    Url::parse(referer).is_ok_and(|url| {
+        url.origin().ascii_serialization() == origin
+            && url.username().is_empty()
+            && url.password().is_none()
+            && matches!(url.path(), "/" | "/ui")
+    })
 }
 
 pub fn is_trusted_local_origin(origin: Option<&str>) -> bool {

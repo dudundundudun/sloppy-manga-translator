@@ -13,6 +13,9 @@ use std::{
 };
 use tower::ServiceExt;
 
+#[path = "reliability/ma00.rs"]
+mod ma00;
+
 #[tokio::test]
 async fn verification_rejects_damaged_models_and_cannot_overlap_a_chapter() {
     let c = Chapter::new("setup");
@@ -55,28 +58,41 @@ struct Chapter {
     src: PathBuf,
     out: PathBuf,
     state: Arc<AppState>,
+    keep: bool,
 }
 impl Drop for Chapter {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        if !self.keep {
+            let _ = fs::remove_dir_all(&self.root);
+        }
     }
 }
 impl Chapter {
     fn new(name: &str) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "miko_reliability_{}_{name}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&root).unwrap();
-        let src = root.join("ch");
-        let out = root.join("ch_EN");
-        fs::create_dir(&src).unwrap();
+        let c = Self::empty(name, "ch", "en");
+        write_image(&c.src.join("1.png"), 160);
+        c
+    }
+    fn empty(name: &str, chapter: &str, lang: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // Two tests can start within one Windows clock tick. Reserve each root exclusively.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = loop {
+            let path = std::env::temp_dir().join(format!(
+                "miko_reliability_{}_{name}_{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => break path,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("Cannot create test directory: {e}"),
+            }
+        };
+        let src = root.join(chapter);
+        let out = output_dir_for_folder(&src, lang);
+        fs::create_dir_all(&src).unwrap();
         fs::create_dir(&out).unwrap();
-        write_image(&src.join("1.png"), 160);
         let state = AppState::init_in_memory(root.clone()).unwrap();
         state.allowed_roots.register_root(&root).unwrap();
         Self {
@@ -84,6 +100,7 @@ impl Chapter {
             src,
             out,
             state,
+            keep: false,
         }
     }
     fn options(&self, reply: &str) -> BatchFolderOptions {

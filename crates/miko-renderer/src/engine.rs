@@ -11,7 +11,9 @@ use crate::typography::{compact_scream_for_narrow_bubble, format_comic_typograph
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use image::RgbImage;
 use miko_cleaner::{compute_rgb_median_and_std, dilate_ellipse, erode_ellipse, fill_polygon};
-use miko_core::{clip_polygon_to_rect, is_translation_effectively_unchanged, TextBlock};
+use miko_core::{
+    clip_polygon_to_rect, is_translation_effectively_unchanged, SfxLayerItem, SfxOutcome, TextBlock,
+};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -60,6 +62,36 @@ pub struct RenderPageResult {
     pub rendered: RgbImage,
     pub blocks_rendered: usize,
     pub timings: RenderTimings,
+}
+
+/// MA-12.3: Collision report between an editable Cyrillic SFX layer and a neighboring dialogue block.
+#[derive(Debug, Clone, Serialize)]
+pub struct SfxNeighborCollision {
+    pub block_id: i64,
+    pub bbox: [i32; 4],
+    pub overlap_area: i64,
+    pub overlap_ratio: f32,
+    pub snippet: String,
+}
+
+/// MA-12.3: Validation report for a single SFX item (glyphs, Cyrillic support, rotated bounds, neighbor bubbles).
+#[derive(Debug, Clone, Serialize)]
+pub struct SfxValidationReport {
+    pub sfx_id: String,
+    pub outcome: SfxOutcome,
+    pub resolved_font: Option<String>,
+    pub font_supports_cyrillic: bool,
+    pub missing_glyphs: Vec<char>,
+    pub rotated_bounds: [i32; 4],
+    pub out_of_bounds: bool,
+    pub neighbor_collisions: Vec<SfxNeighborCollision>,
+    pub valid: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SfxRenderReport {
+    pub rendered_count: usize,
+    pub reports: Vec<SfxValidationReport>,
 }
 
 /// Движок вёрстки и отрисовки переведённого текста на чистом Rust (`ab_glyph`).
@@ -128,7 +160,12 @@ fn compute_suppressed_blocks(blocks: &[TextBlock]) -> Vec<bool> {
             .custom_mask_strokes
             .as_ref()
             .is_some_and(|s| !s.is_empty());
+        let is_sfx_managed = blk
+            .skip_reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("sfx_"));
         if blk.is_deleted
+            || is_sfx_managed
             || (!has_strokes && is_translation_effectively_unchanged(blk))
             || blk.translated_text.trim().is_empty()
         {
@@ -175,8 +212,8 @@ fn compute_suppressed_blocks(blocks: &[TextBlock]) -> Vec<bool> {
             }
             if let Some(p_idx) = enclosing_parent_idx {
                 let p_box = blocks[p_idx].bbox;
-                let area_p = ((p_box[2] - p_box[0]).max(1) as i64)
-                    * ((p_box[3] - p_box[1]).max(1) as i64);
+                let area_p =
+                    ((p_box[2] - p_box[0]).max(1) as i64) * ((p_box[3] - p_box[1]).max(1) as i64);
                 let mut p_child_sum = 0i64;
                 let mut p_child_cnt = 0usize;
                 for (k, cand) in blocks.iter().enumerate() {
@@ -991,5 +1028,382 @@ impl RustRendererEngine {
                 total_ms: t_total.elapsed().as_millis(),
             },
         })
+    }
+
+    fn resolve_sfx_font(
+        &self,
+        item: &SfxLayerItem,
+        default_font: Option<&std::path::Path>,
+    ) -> Result<(Arc<FontVec>, PathBuf, bool), RendererError> {
+        let sample = if item.text.trim().is_empty() {
+            "БАБАХ"
+        } else {
+            item.text.as_str()
+        };
+        let pref_str = item
+            .font_family
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| default_font.and_then(|p| p.to_str()));
+
+        // If user explicitly chose a font file, inspect THAT font first so missing-glyph checks
+        // honestly report unsupported fonts rather than silently masking them!
+        if let Some(pref) = item
+            .font_family
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let direct = {
+                let p = std::path::Path::new(pref);
+                if p.is_file() {
+                    Some(p.to_path_buf())
+                } else {
+                    let cand = self.fonts_dir.join(pref);
+                    cand.is_file().then_some(cand)
+                }
+            };
+            if let Some(fp) = direct {
+                let font = self
+                    .font_cache
+                    .load_font(&fp)
+                    .map_err(RendererError::FontError)?;
+                let has_cyr = self.font_cache.font_supports_text(
+                    &fp,
+                    "АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюя",
+                );
+                return Ok((font, fp, has_cyr));
+            }
+        }
+
+        let font_path = resolve_font_for_text(&self.fonts_dir, &self.font_cache, pref_str, sample)
+            .ok_or(RendererError::NoFontAvailable)?;
+        let font = self
+            .font_cache
+            .load_font(&font_path)
+            .map_err(RendererError::FontError)?;
+        let has_cyr = self
+            .font_cache
+            .font_supports_text(&font_path, "Привет БАБАХ");
+        Ok((font, font_path, has_cyr))
+    }
+
+    /// MA-12.3: Validates an editable SFX layer (glyph coverage, Cyrillic support, rotated bounds,
+    /// and collisions with neighboring speech bubbles) without mutating any image.
+    pub fn validate_sfx_item(
+        &self,
+        item: &SfxLayerItem,
+        page_dims: (u32, u32),
+        blocks: &[TextBlock],
+        default_font: Option<&std::path::Path>,
+    ) -> SfxValidationReport {
+        let (pw, ph) = (page_dims.0 as i32, page_dims.1 as i32);
+        if item.outcome != SfxOutcome::ReplaceRussian || !item.enabled {
+            let bounds = [
+                item.rect[0] as i32,
+                item.rect[1] as i32,
+                item.rect[2] as i32,
+                item.rect[3] as i32,
+            ];
+            return SfxValidationReport {
+                sfx_id: item.id.clone(),
+                outcome: item.outcome,
+                resolved_font: None,
+                font_supports_cyrillic: true,
+                missing_glyphs: Vec::new(),
+                rotated_bounds: bounds,
+                out_of_bounds: false,
+                neighbor_collisions: Vec::new(),
+                valid: true,
+            };
+        }
+
+        let resolved = self.resolve_sfx_font(item, default_font);
+        let Ok((font, font_path, font_supports_cyrillic)) = resolved else {
+            return SfxValidationReport {
+                sfx_id: item.id.clone(),
+                outcome: item.outcome,
+                resolved_font: None,
+                font_supports_cyrillic: false,
+                missing_glyphs: item.text.chars().filter(|c| !c.is_whitespace()).collect(),
+                rotated_bounds: [
+                    item.rect[0] as i32,
+                    item.rect[1] as i32,
+                    item.rect[2] as i32,
+                    item.rect[3] as i32,
+                ],
+                out_of_bounds: false,
+                neighbor_collisions: Vec::new(),
+                valid: false,
+            };
+        };
+
+        let mut missing_glyphs = Vec::new();
+        for ch in item.text.chars() {
+            if ch.is_whitespace() || ch == '\n' || ch == '\r' || matches!(ch, '~' | '♥' | '■' | '█')
+            {
+                continue;
+            }
+            if font.glyph_id(ch).0 == 0 && !missing_glyphs.contains(&ch) {
+                missing_glyphs.push(ch);
+            }
+        }
+
+        let px_size = ((item.font_size.clamp(10, 180) as f32) * item.scale.clamp(0.25, 4.0))
+            .clamp(8.0, 240.0);
+        let stroke_w = item.stroke_width.clamp(0, 16) as f32;
+        let lines: Vec<&str> = item
+            .text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let line_h = px_size * 1.12;
+        let max_w = lines
+            .iter()
+            .map(|l| measure_text_width_scaled(&font, px_size, 1.0, l))
+            .fold(0.0f32, f32::max);
+        let total_w = (max_w + stroke_w * 2.0 + 6.0).max(8.0);
+        let total_h = ((lines.len().max(1) as f32) * line_h + stroke_w * 2.0 + 6.0).max(8.0);
+        let angle = if item.angle.is_finite() {
+            item.angle.clamp(-180.0, 180.0)
+        } else {
+            0.0
+        };
+        let bounds = crate::transform::rotated_bounds(item.pos, total_w, total_h, angle);
+        let out_of_bounds = bounds[0] < 0 || bounds[1] < 0 || bounds[2] > pw || bounds[3] > ph;
+
+        let sfx_area =
+            ((bounds[2] - bounds[0]).max(1) as i64) * ((bounds[3] - bounds[1]).max(1) as i64);
+        let mut neighbor_collisions = Vec::new();
+        for blk in blocks {
+            if blk.is_deleted
+                || item.linked_block_id == Some(blk.id)
+                || blk
+                    .skip_reason
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("sfx_"))
+            {
+                continue;
+            }
+            let b = blk.bbox;
+            let ix0 = bounds[0].max(b[0]);
+            let iy0 = bounds[1].max(b[1]);
+            let ix1 = bounds[2].min(b[2]);
+            let iy1 = bounds[3].min(b[3]);
+            if ix1 <= ix0 || iy1 <= iy0 {
+                continue;
+            }
+            let inter = ((ix1 - ix0) as i64) * ((iy1 - iy0) as i64);
+            let blk_area = ((b[2] - b[0]).max(1) as i64) * ((b[3] - b[1]).max(1) as i64);
+            let ratio = (inter as f32) / (sfx_area.min(blk_area).max(1) as f32);
+            if inter >= 24 && ratio >= 0.04 {
+                let snippet = if !blk.translated_text.trim().is_empty() {
+                    blk.translated_text.trim()
+                } else {
+                    blk.original_text.trim()
+                };
+                neighbor_collisions.push(SfxNeighborCollision {
+                    block_id: blk.id,
+                    bbox: b,
+                    overlap_area: inter,
+                    overlap_ratio: ratio,
+                    snippet: snippet.chars().take(48).collect(),
+                });
+            }
+        }
+
+        let font_name = font_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(ToString::to_string);
+        let has_cyr_text = item
+            .text
+            .chars()
+            .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
+        let valid = !lines.is_empty()
+            && missing_glyphs.is_empty()
+            && (!has_cyr_text || font_supports_cyrillic);
+
+        SfxValidationReport {
+            sfx_id: item.id.clone(),
+            outcome: item.outcome,
+            resolved_font: font_name,
+            font_supports_cyrillic,
+            missing_glyphs,
+            rotated_bounds: bounds,
+            out_of_bounds,
+            neighbor_collisions,
+            valid,
+        }
+    }
+
+    /// MA-12.3: Renders enabled Cyrillic replacement SFX layers onto `page` after dialogue text.
+    /// Uses `transform::Layer` so arbitrary angles never resample the page and surrounding pixels remain intact.
+    pub fn render_sfx_layers(
+        &self,
+        page: &mut RgbImage,
+        sfx_layers: &[SfxLayerItem],
+        blocks: &[TextBlock],
+        default_font: Option<&std::path::Path>,
+    ) -> Result<SfxRenderReport, RendererError> {
+        let mut report = SfxRenderReport::default();
+        let dims = page.dimensions();
+        for item in sfx_layers {
+            let val = self.validate_sfx_item(item, dims, blocks, default_font);
+            if !item.enabled || item.outcome != SfxOutcome::ReplaceRussian {
+                report.reports.push(val);
+                continue;
+            }
+            let lines: Vec<&str> = item
+                .text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            if lines.is_empty() {
+                report.reports.push(val);
+                continue;
+            }
+            let (font, _, _) = self.resolve_sfx_font(item, default_font)?;
+            let px_size = ((item.font_size.clamp(10, 180) as f32) * item.scale.clamp(0.25, 4.0))
+                .clamp(8.0, 240.0);
+            let stroke_w = item.stroke_width.clamp(0, 16);
+            let fill_rgb = parse_hex_color(&item.fill_color).unwrap_or([20, 20, 24]);
+            let stroke_opt = (stroke_w > 0).then(|| {
+                (
+                    parse_hex_color(&item.stroke_color).unwrap_or([255, 255, 255]),
+                    stroke_w,
+                )
+            });
+
+            let scaled = font.as_scaled(PxScale {
+                x: px_size,
+                y: px_size,
+            });
+            let ascent = scaled.ascent();
+            let line_h = px_size * 1.12;
+            let max_w = lines
+                .iter()
+                .map(|l| measure_text_width_scaled(&font, px_size, 1.0, l))
+                .fold(0.0f32, f32::max);
+            let total_h = (lines.len() as f32) * line_h;
+            let pad = (stroke_w + 10) as u32;
+            let layer_w = (max_w.ceil() as u32).saturating_add(pad * 2).max(16);
+            let layer_h = (total_h.ceil() as u32).saturating_add(pad * 2).max(16);
+
+            let mut layer = crate::transform::Layer::new_centered(item.pos, layer_w, layer_h);
+            let start_y = (layer_h as f32 - total_h) * 0.5;
+            for (k, line) in lines.iter().enumerate() {
+                let lw = measure_text_width_scaled(&font, px_size, 1.0, line);
+                let x_left = (layer_w as f32 - lw) * 0.5;
+                let y_base = start_y + (k as f32) * line_h + ascent;
+                crate::painter::draw_scaled(
+                    &mut layer.pixels,
+                    &font,
+                    px_size,
+                    1.0,
+                    x_left,
+                    y_base,
+                    line,
+                    fill_rgb,
+                    stroke_opt,
+                );
+            }
+
+            let angle = if item.angle.is_finite() {
+                item.angle.clamp(-180.0, 180.0)
+            } else {
+                0.0
+            };
+            let _ = layer.composite(page, angle, [0, 0, 0, 0], &[], false);
+            report.rendered_count += 1;
+            report.reports.push(val);
+        }
+        Ok(report)
+    }
+
+    /// MA-12.3: Unified R01 typesetting entry point: renders dialogue `blocks` (excluding any
+    /// block suppressed/linked by an active `SfxLayerItem` to guarantee zero duplication)
+    /// and then composites editable Cyrillic `sfx_layers` cleanly on top.
+    pub fn render_page_with_sfx(
+        &self,
+        cleaned_img: &RgbImage,
+        blocks: &mut [TextBlock],
+        sfx_layers: &[SfxLayerItem],
+        opts: &RenderOptions,
+    ) -> Result<(RenderPageResult, SfxRenderReport), RendererError> {
+        // Temporarily suppress any block linked to or heavily overlapping an active SFX layer
+        // without mutating caller's non-linked blocks permanently.
+        let mut temp_suppressed_prev: Vec<(usize, Option<String>)> = Vec::new();
+        for (idx, blk) in blocks.iter_mut().enumerate() {
+            if blk.is_deleted
+                || blk
+                    .skip_reason
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("sfx_"))
+            {
+                continue;
+            }
+            let covered_by_sfx = sfx_layers.iter().any(|s| {
+                if !s.enabled {
+                    return false;
+                }
+                if s.linked_block_id == Some(blk.id) {
+                    return true;
+                }
+                if !blk.is_free_text {
+                    return false;
+                }
+                let bx0 = blk.bbox[0].max(0) as u32;
+                let by0 = blk.bbox[1].max(0) as u32;
+                let bx1 = blk.bbox[2].max(0) as u32;
+                let by1 = blk.bbox[3].max(0) as u32;
+                let ix0 = bx0.max(s.rect[0]);
+                let iy0 = by0.max(s.rect[1]);
+                let ix1 = bx1.min(s.rect[2]);
+                let iy1 = by1.min(s.rect[3]);
+                if ix1 <= ix0 || iy1 <= iy0 {
+                    return false;
+                }
+                let inter = ((ix1 - ix0) as u64) * ((iy1 - iy0) as u64);
+                let ba = ((bx1.saturating_sub(bx0)) as u64) * ((by1.saturating_sub(by0)) as u64);
+                ba > 0 && inter * 100 >= ba * 55
+            });
+            if covered_by_sfx {
+                temp_suppressed_prev.push((idx, blk.skip_reason.clone()));
+                blk.skip_reason = Some("sfx_managed_layer".to_string());
+            }
+        }
+
+        let mut res = if blocks.is_empty() {
+            RenderPageResult {
+                rendered: cleaned_img.clone(),
+                blocks_rendered: 0,
+                timings: RenderTimings {
+                    layout_ms: 0,
+                    paint_ms: 0,
+                    total_ms: 0,
+                },
+            }
+        } else {
+            self.render_page(cleaned_img, blocks, opts)?
+        };
+
+        for (idx, prev) in temp_suppressed_prev {
+            blocks[idx].skip_reason = prev;
+        }
+
+        let sfx_report = if sfx_layers.is_empty() {
+            SfxRenderReport::default()
+        } else {
+            self.render_sfx_layers(
+                &mut res.rendered,
+                sfx_layers,
+                blocks,
+                opts.default_font_path.as_deref(),
+            )?
+        };
+        Ok((res, sfx_report))
     }
 }

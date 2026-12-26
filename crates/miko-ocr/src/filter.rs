@@ -9,6 +9,131 @@ pub struct FilterReason {
     pub label_ru: String,
 }
 
+/// MA-12.1: Pre-filter OCR candidate category separated BEFORE dialogue filters discard SFX/free text.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OcrCandidateKind {
+    FreeText,
+    LargeSfx,
+}
+
+/// MA-12.1: OCR candidate captured before filtering removes it from dialogue blocks.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OcrPreFilterCandidate {
+    pub kind: OcrCandidateKind,
+    pub bbox: [i32; 4],
+    pub text_bbox: Option<[i32; 4]>,
+    pub reason: String,
+    pub source: String,
+    pub confidence: f32,
+    pub ocr_text: String,
+    pub crosses_strip_seam: bool,
+    pub sfx_protect_suggested: bool,
+}
+
+/// Classifies a recognized OCR detection as a pre-filter candidate (`LargeSfx` or `FreeText`)
+/// BEFORE `skip_sfx`, `dialogue_only`, or `classify_filter_reason` discard it.
+/// Does NOT alter the translatable dialogue list; returns `None` for confirmed dialogue bubbles
+/// or tiny/noisy artifacts.
+#[allow(clippy::too_many_arguments)]
+pub fn classify_pre_filter_candidate(
+    text: &str,
+    bbox: [i32; 4],
+    text_bbox: Option<[i32; 4]>,
+    is_free_text: bool,
+    has_enclosing_frame: bool,
+    has_bubble_polygon: bool,
+    confidence: f32,
+    filtered_out_reason: Option<&str>,
+    crosses_strip_seam: bool,
+) -> Option<OcrPreFilterCandidate> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || is_punct_only(trimmed) {
+        return None;
+    }
+    let bw = (bbox[2] - bbox[0]).max(0);
+    let bh = (bbox[3] - bbox[1]).max(0);
+    let area = i64::from(bw) * i64::from(bh);
+    if bw < 16 || bh < 16 || area < 360 {
+        return None;
+    }
+
+    let is_confirmed_bubble = !is_free_text && has_enclosing_frame && has_bubble_polygon;
+    if is_confirmed_bubble && filtered_out_reason.is_none() {
+        return None;
+    }
+
+    let drawn_sfx = is_drawn_sfx_with_shape(trimmed, Some(bbox));
+    let likely_sfx = is_likely_sfx_text(trimmed);
+    let is_large = bw >= 84 || bh >= 84 || area >= 9_000;
+
+    if (drawn_sfx || likely_sfx) && !is_confirmed_bubble {
+        let kind = if is_large || drawn_sfx {
+            OcrCandidateKind::LargeSfx
+        } else {
+            OcrCandidateKind::FreeText
+        };
+        let reason = if let Some(fr) = filtered_out_reason {
+            format!("Звук/SFX отделён до фильтра ({fr}): «{trimmed}»")
+        } else if is_large {
+            format!("Крупный рисованный звук (SFX) вне баббла: «{trimmed}»")
+        } else {
+            format!("Звукоподражание вне баббла: «{trimmed}»")
+        };
+        return Some(OcrPreFilterCandidate {
+            kind,
+            bbox,
+            text_bbox,
+            reason,
+            source: if crosses_strip_seam {
+                "ocr_strip_seam".to_string()
+            } else {
+                "ocr_pre_filter".to_string()
+            },
+            confidence,
+            ocr_text: trimmed.to_string(),
+            crosses_strip_seam,
+            sfx_protect_suggested: true,
+        });
+    }
+
+    if is_free_text || filtered_out_reason.is_some() {
+        // Free inscription outside bubbles (either filtered out or large unanchored lettering)
+        if confidence < 0.35 && filtered_out_reason.is_none() {
+            return None;
+        }
+        let reason = if let Some(fr) = filtered_out_reason {
+            format!("Свободная надпись вне диалога ({fr}): «{trimmed}»")
+        } else {
+            format!("Свободная надпись поверх фона: «{trimmed}»")
+        };
+        let has_kanji = trimmed.chars().any(is_kanji_char);
+        let treat_as_sfx =
+            is_large && is_free_text && !has_kanji && !is_dialogue_whitelist(trimmed);
+        return Some(OcrPreFilterCandidate {
+            kind: if treat_as_sfx {
+                OcrCandidateKind::LargeSfx
+            } else {
+                OcrCandidateKind::FreeText
+            },
+            bbox,
+            text_bbox,
+            reason,
+            source: if crosses_strip_seam {
+                "ocr_strip_seam".to_string()
+            } else {
+                "ocr_pre_filter".to_string()
+            },
+            confidence,
+            ocr_text: trimmed.to_string(),
+            crosses_strip_seam,
+            sfx_protect_suggested: treat_as_sfx,
+        });
+    }
+
+    None
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct OcrBackendInfo {
     pub engine: &'static str,
@@ -480,7 +605,9 @@ pub fn is_screentone_dialogue_text(text: &str) -> bool {
         return false;
     }
     let core = strip_punct_re().replace_all(text.trim(), "");
-    if core.is_empty() || digits_only_re().is_match(&core) || !miko_core::has_cjk_kana_or_hangul(&core)
+    if core.is_empty()
+        || digits_only_re().is_match(&core)
+        || !miko_core::has_cjk_kana_or_hangul(&core)
     {
         return false;
     }
@@ -531,13 +658,12 @@ pub fn classify_filter_reason(
                     });
                 }
             }
-            "bubbles_no_sighs"
-                if is_likely_sfx_text(text) => {
-                    return Some(FilterReason {
-                        code: "sfx_filtered".to_string(),
-                        label_ru: "Звуковой эффект / ономатопея (SFX)".to_string(),
-                    });
-                }
+            "bubbles_no_sighs" if is_likely_sfx_text(text) => {
+                return Some(FilterReason {
+                    code: "sfx_filtered".to_string(),
+                    label_ru: "Звуковой эффект / ономатопея (SFX)".to_string(),
+                });
+            }
             _ => {}
         }
     }
@@ -705,7 +831,11 @@ fn strip_spurious_ocr_edge_slashes(text: &str) -> String {
     }
     while let Some(rest) = s.strip_suffix(['/', '\\', '|']) {
         let rest_t = rest.trim_end();
-        if rest_t.chars().next_back().is_some_and(is_japanese_script_char) {
+        if rest_t
+            .chars()
+            .next_back()
+            .is_some_and(is_japanese_script_char)
+        {
             s = rest_t;
         } else {
             break;
