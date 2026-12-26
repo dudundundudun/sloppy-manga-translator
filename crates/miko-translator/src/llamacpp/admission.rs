@@ -40,7 +40,9 @@ impl Drop for Work<'_> {
 impl DeviceLease<'_> {
     pub fn check_ready(&self) -> Result<(), String> {
         if let Some(j) = self.manager.journal.get() {
-            if j.current().map_err(|_| UNAVAILABLE.to_string())?.is_some() {
+            if j.current().map_err(|_| UNAVAILABLE.to_string())?.is_some()
+                && !self.manager.try_auto_reconcile_owned_sync()
+            {
                 return Err(BLOCKED.into());
             }
             if j.unresolved_comfy_intent()
@@ -121,6 +123,62 @@ impl LlamaCppManager {
     }
     pub fn bind_journal(&self, db: Arc<Journal>) {
         assert!(self.journal.set(db).is_ok());
+        // Если от прошлого запуска остался старый уже мёртвый PID собственного процесса
+        // (llama-server/ONNX) и датчики памяти в норме — безопасно снимаем устаревший замок.
+        let _ = self.try_auto_reconcile_owned_sync();
+    }
+
+    /// Безопасная автоматическая сверка ТОЛЬКО для собственных управляемых процессов студии
+    /// (GGUF / ONNX / Load / Verify), когда:
+    /// 1) процесс уже гарантированно завершён на уровне ОС (`process_gone(pid) == true`), ИЛИ
+    /// 2) это наш собственный дочерний `llama-server` (`self.active_pid() == Some(pid)`), который
+    ///    мы сами аккуратно останавливаем и проверяем его выход + свободную память.
+    ///
+    /// Живые чужие PID, внешняя Ollama (`kind == "ollama"`) и незавершённые операции ComfyUI
+    /// никогда не сбрасываются автоматически — для них сохраняется строгая ручная сверка MA-01/MA-14.
+    pub fn try_auto_reconcile_owned_sync(&self) -> bool {
+        let Some(journal) = self.journal.get() else {
+            return false;
+        };
+        let Ok(Some(record)) = journal.current() else {
+            return false;
+        };
+        if record.kind == "ollama" || record.pid == 0 {
+            return false;
+        }
+        let mut stopped_own = false;
+        if self.active_pid() == Some(record.pid) {
+            if let Ok(mut guard) = self.running.try_lock() {
+                if guard.as_ref().is_some_and(|r| r.child.id() == record.pid) {
+                    let _ = guard.take();
+                    stopped_own = true;
+                }
+            }
+        }
+        if !process_gone(record.pid) {
+            return false;
+        }
+        if stopped_own {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let sample = crate::gpu::sample();
+        let mem_ok = if sample.device_id.is_some() {
+            sample.permits_transition(sample.device_id.as_deref())
+        } else {
+            sample.host_free().is_none_or(|m| m >= 1536)
+        };
+        if !mem_ok {
+            return false;
+        }
+        if journal.finish(&record.id, Outcome::Stopped).is_ok() {
+            tracing::info!(
+                "[Авто-сверка] Устаревшая блокировка устройства ({}, PID {}) снята автоматически: процесс завершён, память в норме.",
+                record.kind,
+                record.pid
+            );
+            return true;
+        }
+        false
     }
     pub fn active_pid(&self) -> Option<u32> {
         self.running.try_lock().ok()?.as_ref().map(|r| r.child.id())
@@ -224,4 +282,51 @@ pub fn is_oom(message: &str) -> bool {
     ]
     .iter()
     .any(|s| low.contains(s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_reconcile_clears_dead_owned_pid_but_keeps_live_and_ollama_locked() {
+        // 1. Dead PID of owned GGUF process -> auto-cleared cleanly on bind_journal.
+        let j_dead = Arc::new(Journal::memory().unwrap());
+        let dead_pid = 0x7fff_fff0u32;
+        assert!(process_gone(dead_pid));
+        let id = j_dead.begin(Resource::Gguf, dead_pid).unwrap();
+        j_dead.finish(&id, Outcome::Unknown).unwrap();
+        assert!(j_dead.current().unwrap().is_some());
+
+        let mgr = LlamaCppManager::new(Some(std::env::temp_dir()));
+        mgr.bind_journal(j_dead.clone());
+        assert!(
+            j_dead.current().unwrap().is_none(),
+            "dead owned GGUF PID must be auto-reconciled"
+        );
+
+        // 2. Live foreign PID -> MUST stay locked!
+        let j_live = Arc::new(Journal::memory().unwrap());
+        let live_id = j_live.begin(Resource::Gguf, std::process::id()).unwrap();
+        j_live.finish(&live_id, Outcome::Unknown).unwrap();
+        let mgr_live = LlamaCppManager::new(Some(std::env::temp_dir()));
+        mgr_live.bind_journal(j_live.clone());
+        assert_eq!(
+            j_live.current().unwrap().map(|r| r.id),
+            Some(live_id),
+            "live foreign PID must remain locked"
+        );
+
+        // 3. External Ollama (pid=0) -> MUST stay locked!
+        let j_ol = Arc::new(Journal::memory().unwrap());
+        let ol_id = j_ol.begin(Resource::Ollama, 0).unwrap();
+        j_ol.finish(&ol_id, Outcome::Unknown).unwrap();
+        let mgr_ol = LlamaCppManager::new(Some(std::env::temp_dir()));
+        mgr_ol.bind_journal(j_ol.clone());
+        assert_eq!(
+            j_ol.current().unwrap().map(|r| r.id),
+            Some(ol_id),
+            "external Ollama must remain locked until explicit reconcile"
+        );
+    }
 }

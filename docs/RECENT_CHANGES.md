@@ -10,6 +10,12 @@
 ---
 
 ## Последние изменения
+### 2026-12-26 · uncommitted — Безопасная авто-сверка собственных процессов (`llama-server` / ONNX) при устаревшем замке устройства
+
+- В `crates/miko-translator/src/llamacpp/admission.rs` добавлен метод `LlamaCppManager::try_auto_reconcile_owned_sync` (вызывается при привязке журнала `bind_journal` на старте и перед проверкой готовности `DeviceLease::check_ready`): если блокирующая запись относится к собственному управляемому процессу студии (`kind != "ollama"`, `pid != 0`) и этот процесс уже завершён (`process_gone(pid) == true`) либо является активным дочерним `llama-server` текущей студии (например, после «Паузы/Стопа» перевода — процесс аккуратно останавливается), после проверки датчиков памяти замок автоматически снимается (`Outcome::Stopped`).
+- Живые чужие PID, внешняя Ollama и незавершённые операции ComfyUI по-прежнему сохраняют строгую ручную сверку MA-01/MA-14.
+- Проверки: `cargo clippy --locked --offline --workspace --all-targets -- -D warnings` (0 предупреждений), `cargo test --locked --offline --workspace` (**372** пройдено, включая новый тест `auto_reconcile_clears_dead_owned_pid_but_keeps_live_and_ollama_locked`), пересборка `target/release/miko-studio-rs.exe` и живая проверка `--self-check` (автоматически снята старая блокировка `gguf, PID 15964`, `CHAT_ENABLED: True`).
+
 ### 2026-12-26 · v8.0.0 — Выпуск Miko-chan Manga Studio v8.0.0 (Miko AI 2.0), интерактивное руководство `MIKO_MANUAL.html` и портативный релиз
 
 - Версия всех 7 крейтов (`Cargo.toml`), `web_studio.html`, расширения Chrome (`extension/manifest.json`, `content.js`) и документации обновлена до **`8.0.0`**; полностью обновлён `README.md`.
