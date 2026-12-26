@@ -171,9 +171,11 @@ async fn run(
             &state,
             &scope,
             kind,
+            &scope.lang,
             &profile,
             stop.subscribe(),
             current,
+            |_| {},
             |_| {},
         )
         .await;
@@ -272,9 +274,11 @@ pub(crate) async fn generate_story_for_workflow(
         &state,
         &scope,
         kind,
+        &scope.lang,
         &profile,
         stop.subscribe(),
         current,
+        |_| {},
         |_| {},
     )
     .await

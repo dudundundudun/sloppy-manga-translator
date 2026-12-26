@@ -10,8 +10,12 @@ fn book(b: &Bench) -> Value {
     }
     let line =
         |s: &str| json!({"id":7,"bbox":[0,0,10,20],"original_text":"灯台","translated_text":s});
+    // Block 8 is still untranslated: that is a real gap. The wordless page
+    // 2.png alone would not make the chapter partial.
+    let untranslated =
+        json!({"id":8,"bbox":[0,30,10,50],"original_text":"灯台","translated_text":""});
     let data = json!({"source_dir":dir,"target_lang":"ru","pages":{
-       "1.png":{"blocks":[line("PRIVATE_A")]}, "2.png":{"blocks":[]},
+       "1.png":{"blocks":[line("PRIVATE_A"), untranslated]}, "2.png":{"blocks":[]},
        "10.png":{"blocks":[line("PRIVATE_B")]}
     }});
     fs::write(out.join(".translation_state.json"), data.to_string()).unwrap();

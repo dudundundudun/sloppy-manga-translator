@@ -1940,5 +1940,160 @@ async function testAiRedrawManualMask() {
   assert(ui.includes("async function aiRedrawRunBenchmark("), "Missing MA-15 aiRedrawRunBenchmark helper");
 }
 
+async function testMikoChatAutoRetell() {
+  const script = ui.slice(ui.lastIndexOf("<script>") + 8, ui.lastIndexOf("</script>"));
+  assert(!/localStorage|sessionStorage|innerHTML/.test(script));
+  const fields = {};
+  const node = () => ({
+    style: {}, dataset: {}, classList: { toggle() {}, remove() {} }, children: [], value: "", textContent: "",
+    checked: false, hidden: false, disabled: false,
+    get firstChild() { return this.children[0]; },
+    focus() {}, querySelector: () => node(), setAttribute(k, v) { this[k] = v; },
+    append(...children) { this.children.push(...children); },
+    replaceChildren(...children) { this.children = children; },
+  });
+  const get = id => (fields[id] ||= node());
+  const el = id => get("miko-" + id);
+  el("panel").showModal = () => { el("panel").open = true; };
+  el("panel").close = () => { el("panel").open = false; el("panel").onclose(); };
+  el("save-history").checked = true;
+
+  const calls = [];
+  let savedPayloads = [];
+  let generatePayload = null;
+  let chatStartCalls = 0;
+  let conversation = "conv-retell-1";
+  let currentJob = null;
+
+  const context = {
+    document: { getElementById: get, createElement: node },
+    window: { addEventListener() {} },
+    crypto: require("node:crypto").webcrypto,
+    AbortController, AbortSignal, TextDecoder, TextEncoder, ReadableStream, Response,
+    clearTimeout() {}, setTimeout() { return 1; },
+    currentFolder: "LOCAL_CHAPTER", targetLang: "en",
+    folderPages: [1, 2, 3].map(i => ({ index: i, filename: `${i}.png`, version: { revision: 2 } })),
+    selectedPage: { index: 1, filename: "1.png", version: { revision: 2 } },
+    currentBlocks: [{ id: 1 }], activeBlockId: 1, popupBlockId: null,
+    pageSavePending: () => false, confirm: () => true,
+    async fetch(path, options) {
+      calls.push(path);
+      if (path === "/ai/session") return { ok: true, headers: { get: () => "sec-retell" } };
+      if (path === "/ai/capabilities") {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            profile: { model: "gemma.gguf", context: 8192 },
+            queue: { busy: false, waiting: 0 },
+            chat_enabled: true,
+            features: { chat: true, reading: true, history: true },
+            conversation_id: conversation,
+            device: { kind: "gguf", state: "idle", review: null },
+          }),
+        };
+      }
+      if (path === "/ai/chat/history/list") return { ok: true, status: 200, json: async () => ({ chats: [] }) };
+      const body = options.body ? JSON.parse(options.body) : {};
+      if (path === "/ai/chat/history/save") {
+        savedPayloads.push(body);
+        return { ok: true, status: 200, json: async () => ({ chat: { id: body.id, title: body.title, turns_count: body.turns.length, updated_at: 1000 } }) };
+      }
+      if (path === "/ai/reading/open") {
+        conversation = "conv-chapter-2";
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            conversation_id: conversation, snapshot_id: "snap-ch", version: "v1",
+            scope: "chapter", language: "en", lines: 724, total: 50, indexed: 48,
+            gaps: { empty: 2 }, partial: false,
+          }),
+        };
+      }
+      if (path === "/ai/reading/check") {
+        return { ok: true, status: 200, json: async () => ({ snapshot_id: "snap-ch", version: "v1" }) };
+      }
+      if (path === "/ai/story/open") {
+        assert.equal(body.folder_path, "LOCAL_CHAPTER");
+        assert.equal(body.target_lang, "en");
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            conversation_id: conversation, scope_id: "scope-retell-1",
+            snapshot_version: "v1", pages: 50, lines: 724, partial: true,
+          }),
+        };
+      }
+      if (path === "/ai/story/generate") {
+        generatePayload = body;
+        currentJob = {
+          conversation_id: conversation, request_id: body.request_id, job_id: "job-retell-1",
+          scope_id: body.scope_id, kind: "retelling", seq: 1, phase: "queued", terminal: false, text: "",
+        };
+        return { ok: true, status: 202, json: async () => currentJob };
+      }
+      if (path === "/ai/story/stream") {
+        const frame = obj => "data: " + JSON.stringify({ ...currentJob, ...obj }) + "\r\n\r\n";
+        const raw =
+          frame({ seq: 2, phase: "running", stage_note: "Читаю главу целиком: часть 1 из 3…", delta: "" }) +
+          frame({ seq: 3, phase: "running", stage_note: "Собираю полный пересказ по всей главе…", delta: "Мизуки " }) +
+          frame({ seq: 4, phase: "done", terminal: true, delta: "попадает в переделку до самого финала.", edition_id: "ed-1" });
+        const chunks = new TextEncoder().encode(raw);
+        return new Response(new ReadableStream({ start(c) { c.enqueue(chunks); c.close(); } }));
+      }
+      if (path === "/ai/story/status") {
+        return {
+          ok: true, status: 200,
+          json: async () => ({ ...currentJob, seq: 4, phase: "done", terminal: true, text: "Мизуки попадает в переделку до самого финала.", edition_id: "ed-1" }),
+        };
+      }
+      if (path === "/ai/chat/start") {
+        chatStartCalls++;
+        return {
+          ok: true, status: 202,
+          json: async () => ({
+            conversation_id: conversation, request_id: body.request_id, job_id: "job-qa-1",
+            snapshot_id: "snap-ch", seq: 2, phase: "done", terminal: true, text: "Ответ по странице 3",
+            citations: [{ snapshot_id: "snap-ch", page: 3, block: 1, revision: 2, target_lang: "en", filename: "3.png", kind: "translation", quote: "test" }],
+          }),
+        };
+      }
+      assert.fail("Unexpected path in testMikoChatAutoRetell: " + path);
+    },
+  };
+
+  vm.runInNewContext(script, context);
+  const settle = () => new Promise(r => setImmediate(r));
+  el("open").onclick();
+  await settle();
+  el("area").value = "chapter";
+  await el("area").onchange();
+  await settle();
+
+  // 1. Russian full-retelling prompt on an EN chapter auto-routes to Story retelling with output_lang: "ru"
+  el("input").value = "перескажи сюжет всей манги, про что тут";
+  el("input").oninput();
+  await el("send").onclick();
+  await settle();
+  await settle();
+
+  assert.equal(chatStartCalls, 0, "full retelling prompt must route to Story, not partial Q&A");
+  assert(generatePayload, "expected /ai/story/generate call");
+  assert.equal(generatePayload.kind, "retelling");
+  assert.equal(generatePayload.output_lang, "ru", "Russian question on EN chapter must request Russian output_lang");
+  assert.equal(generatePayload.allow_partial, true);
+  const retellTurn = el("thread").children.at(-1);
+  assert.equal(retellTurn.children[2].textContent, "Мизуки попадает в переделку до самого финала.");
+  assert.match(retellTurn.children[3].textContent, /Полный пересказ главы \(50 стр\. · 724 реплик\)/);
+  assert.equal(savedPayloads.length, 1, "completed full retelling must be saved to chat history");
+  assert.equal(savedPayloads[0].turns[0].assistant, "Мизуки попадает в переделку до самого финала.");
+
+  // 2. Specific single-page question must stay in normal Q&A (/ai/chat/start), NOT trigger full retelling
+  el("input").value = "перескажи страницу 3";
+  el("input").oninput();
+  await el("send").onclick();
+  await settle();
+  assert.equal(chatStartCalls, 1, "specific page question must stay on regular /ai/chat/start");
+}
+
 const watchdog=setTimeout(()=>{throw Error("UI test timeout");},15000);
-Promise.all([testMikoReadiness(), testMikoStory(), testSavedPage(), testMonitor(), testFolderRecovery(), testModelCatalogAndQwen4(), testEditor(), testChapterEditor(), testChapterFont(), testReadings(), testExtension(), testUiAccessibilityAndModals(), testAiRedrawManualMask()]).then(()=>console.log("OK: Miko readiness and chat, Story scopes, drafts and export, SSE and polling, folder recovery, Qwen4 catalog, draft protection, editor, AI Redraw & Smart/SFX/Upscale, kana and kanji, chapter import and render, find, reports, extension, UI accessibility, modals, syntax and unique IDs")).catch(e=>{console.error(e);process.exitCode=1}).finally(()=>clearTimeout(watchdog));
+Promise.all([testMikoReadiness(), testMikoStory(), testMikoChatAutoRetell(), testSavedPage(), testMonitor(), testFolderRecovery(), testModelCatalogAndQwen4(), testEditor(), testChapterEditor(), testChapterFont(), testReadings(), testExtension(), testUiAccessibilityAndModals(), testAiRedrawManualMask()]).then(()=>console.log("OK: Miko readiness and chat, auto full-chapter retelling, Story scopes, drafts and export, SSE and polling, folder recovery, Qwen4 catalog, draft protection, editor, AI Redraw & Smart/SFX/Upscale, kana and kanji, chapter import and render, find, reports, extension, UI accessibility, modals, syntax and unique IDs")).catch(e=>{console.error(e);process.exitCode=1}).finally(()=>clearTimeout(watchdog));

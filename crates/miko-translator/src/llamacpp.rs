@@ -1780,7 +1780,7 @@ impl LlamaCppManager {
                         }
                     }
                     if heavy
-                        && !crate::gpu::sample().permits_transition(target.device_id.as_deref())
+                        && !crate::gpu::sample().permits_reuse(target.device_id.as_deref())
                     {
                         return Err(admission::NO_SENSOR.to_string().into());
                     }

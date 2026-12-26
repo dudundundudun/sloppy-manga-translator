@@ -233,21 +233,26 @@ impl AppState {
         let manager = self.translator.llamacpp();
         let lease = manager.admit_blocking(label)?;
         let switching = manager.loaded_model().is_some();
+        let mut host_tight = false;
         if switching {
             let sample = gpu::sample();
             if sample.device_id.is_none()
-                || sample.commit_free_mib.is_none_or(|m| m < 1536)
-                || sample.host_free().is_none_or(|m| m < 1536)
                 || sample.free_mib.is_none()
+                || sample.host_free().is_none()
+                || sample.commit_free_mib.is_none()
             {
                 return Err(miko_translator::llamacpp::admission::NO_SENSOR.into());
             }
+            host_tight = sample.host_free().is_some_and(|m| m < 1536)
+                || sample.commit_free_mib.is_some_and(|m| m < 1536);
         }
         let mut pressure = gpu::pressure(read());
-        if matches!(
-            pressure,
-            Pressure::Limited | Pressure::Low | Pressure::Critical
-        ) {
+        if host_tight
+            || matches!(
+                pressure,
+                Pressure::Limited | Pressure::Low | Pressure::Critical
+            )
+        {
             let dropped_ocr = if engine != Engine::Ocr {
                 self.ocr_engine
                     .lock()
@@ -270,13 +275,24 @@ impl AppState {
                 pressure = gpu::pressure(read());
             }
         }
-        if matches!(pressure, Pressure::Low | Pressure::Critical) && manager.unload_for_onnx(&lease)
+        if (host_tight || matches!(pressure, Pressure::Low | Pressure::Critical))
+            && manager.unload_for_onnx(&lease)
         {
             self.note_pressure("Перед обработкой изображения выгружена локальная модель");
+            if !delay.is_zero() {
+                thread::sleep(delay);
+            }
             pressure = gpu::pressure(read());
         }
-        if switching && pressure == Pressure::Unknown {
-            return Err(miko_translator::llamacpp::admission::NO_SENSOR.into());
+        if switching {
+            let after = gpu::sample();
+            if after.device_id.is_none()
+                || after.commit_free_mib.is_none_or(|m| m < 1536)
+                || after.host_free().is_none_or(|m| m < 1536)
+                || pressure == Pressure::Unknown
+            {
+                return Err(miko_translator::llamacpp::admission::NO_SENSOR.into());
+            }
         }
         if pressure == Pressure::Critical {
             self.note_pressure("Ожидание свободной видеопамяти");

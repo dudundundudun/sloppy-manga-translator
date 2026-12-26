@@ -5210,21 +5210,47 @@
       width:min(474px, calc(100vw - 24px)); height:calc(100dvh - 24px);
       max-width:100vw; max-height:100dvh; overflow:hidden; border:1px solid var(--border-soft);
       background:var(--surface-1); color:var(--text-primary); font:inherit; text-align:left;
-      border-radius:20px; box-shadow:0 24px 88px #070510aa; color-scheme:dark;
+      border-radius:20px; box-shadow:0 24px 88px #070510aa; color-scheme:dark; cursor:default;
     }
-    #miko-panel[open] { display:grid; grid-template-rows:auto minmax(0,1fr) auto; }
-    #miko-panel::backdrop { background:#08051382; }
+    #miko-panel[open] { display:grid; grid-template-rows:auto auto minmax(0,1fr) auto; }
+    #miko-panel::backdrop { background:#08051382; cursor:pointer; }
     #miko-panel [hidden] { display:none !important; }
     #miko-panel * { min-width:0; }
     #miko-panel button { min-height:32px; height:auto; font-size:12px; white-space:normal; justify-content:center; }
     #miko-panel button:disabled { opacity:.5; cursor:default; }
     #miko-panel :focus-visible { outline:2px solid var(--sakura); outline-offset:2px; }
     #miko-panel .miko-bar { display:flex; align-items:center; gap:8px; }
-    #miko-panel header { padding:16px 18px 12px; background:linear-gradient(130deg,#31214055,transparent);
-      border-bottom:1px solid var(--border-subtle); max-height:43dvh; overflow:auto; }
+    #miko-panel .miko-titlebar {
+      padding:13px 16px 11px; background:linear-gradient(130deg,#31214070,var(--surface-1));
+      border-bottom:1px solid var(--border-subtle); flex-shrink:0;
+    }
+    #miko-panel header { padding:8px 18px 12px; background:linear-gradient(130deg,#31214033,transparent);
+      border-bottom:1px solid var(--border-subtle); max-height:40dvh; overflow:auto; }
     #miko-panel h2 { font-size:19px; letter-spacing:-.4px; margin:0 auto 0 0; }
     #miko-panel .miko-mark { width:30px; height:30px; flex-shrink:0; color:var(--sakura); }
-    #miko-close { padding:4px 9px; }
+    #miko-expand { padding:4px 9px; font-size:14px; }
+    #miko-close { padding:4px 10px; font-size:14px; font-weight:700; }
+    #miko-close:hover { border-color:var(--rose); color:var(--rose); }
+    #miko-panel.miko-expanded {
+      inset:14px; margin:0; width:calc(100vw - 28px); height:calc(100dvh - 28px);
+      max-width:calc(100vw - 28px); max-height:calc(100dvh - 28px); border-radius:16px;
+    }
+    @media(min-width:960px) {
+      #miko-panel.miko-expanded[open] {
+        grid-template-columns:minmax(360px, 440px) minmax(0, 1fr);
+        grid-template-rows:auto minmax(0, 1fr) auto;
+      }
+      #miko-panel.miko-expanded .miko-titlebar { grid-column:1 / -1; grid-row:1; }
+      #miko-panel.miko-expanded header {
+        grid-column:1; grid-row:2 / 4; max-height:none;
+        border-bottom:0; border-right:1px solid var(--border-subtle); padding:12px 18px 16px;
+      }
+      #miko-panel.miko-expanded #miko-messages { grid-column:2; grid-row:2; padding:22px 28px; }
+      #miko-panel.miko-expanded footer { grid-column:2; grid-row:3; padding:12px 24px 16px; }
+      #miko-panel.miko-expanded:has(#miko-story[open]) header {
+        grid-column:1 / -1; grid-row:2 / 4; border-right:0;
+      }
+    }
     #miko-panel .miko-route { display:flex; gap:7px; align-items:center; margin:13px 0 7px; }
     #miko-model { flex:1; font-size:13px; font-weight:600; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
     #miko-panel .miko-dot { width:7px; height:7px; background:var(--text-muted); border-radius:50%; flex:none; }
@@ -5241,8 +5267,46 @@
     #miko-exclude { margin:4px 0; padding:0; border:0; max-height:105px; overflow:auto; }
     #miko-exclude label { display:flex; align-items:center; gap:7px; padding:4px 0; cursor:pointer; }
     #miko-exclude input { width:16px; height:16px; accent-color:var(--sakura); }
-    #miko-panel #miko-agree { display:flex; gap:7px; align-items:center; cursor:pointer; color:var(--amber); }
+    #miko-panel #miko-agree {
+      display:flex; gap:8px; align-items:center; cursor:pointer; color:var(--amber); font-weight:500;
+      padding:8px 10px; margin:0 0 7px; border-radius:10px;
+      background:#f59e0b18; border:1px solid #f59e0b55;
+    }
     #miko-panel #miko-partial { flex:none; width:16px; height:16px; accent-color:var(--sakura); }
+    #miko-panel #miko-coverage { margin:0 0 6px; }
+    #miko-panel #miko-recover { margin:0 0 6px; }
+    #miko-panel .miko-chats {
+      display:block; margin:8px 0 4px; padding:7px 9px;
+      border:1px solid var(--border-subtle); border-radius:12px; background:#1b152a70;
+    }
+    #miko-panel .miko-chats > summary {
+      display:flex; align-items:center; justify-content:space-between; gap:6px;
+      padding:2px 0; color:var(--text-primary); font-weight:600; font-size:12px;
+    }
+    #miko-panel .miko-chats-bar {
+      display:flex; align-items:center; justify-content:space-between; gap:8px;
+      margin:6px 0 5px; flex-wrap:wrap;
+    }
+    #miko-panel .miko-chats-bar label { display:flex; align-items:center; gap:5px; cursor:pointer; }
+    #miko-panel .miko-chats-bar input[type="checkbox"] { width:14px; height:14px; accent-color:var(--sakura); }
+    #miko-panel #miko-chats-list { display:flex; flex-direction:column; gap:4px; max-height:140px; overflow-y:auto; }
+    #miko-panel.miko-expanded #miko-chats-list { max-height:34dvh; }
+    #miko-panel .miko-chat-row { display:flex; align-items:center; gap:4px; }
+    #miko-panel .miko-chat-item {
+      flex:1; min-width:0; display:flex; flex-direction:column; align-items:flex-start; gap:2px;
+      padding:6px 9px; border-radius:9px; border:1px solid transparent; background:var(--surface-2);
+      color:var(--text-primary); text-align:left; cursor:pointer; font-size:12px; line-height:1.35;
+    }
+    #miko-panel .miko-chat-item:hover { border-color:var(--border-strong); background:var(--surface-3); }
+    #miko-panel .miko-chat-item[aria-current="true"] { border-color:var(--sakura); background:#f472b618; }
+    #miko-panel .miko-chat-title { width:100%; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    #miko-panel .miko-chat-meta { width:100%; font-size:11px; color:var(--text-muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    #miko-panel .miko-chat-del {
+      flex:none; min-width:28px; min-height:28px; padding:2px 7px; border-radius:8px;
+      border:1px solid transparent; background:transparent; color:var(--text-muted); cursor:pointer; font-size:13px;
+    }
+    #miko-panel .miko-chat-del:hover { border-color:var(--rose); color:var(--rose); background:#fb718514; }
+    #miko-panel #miko-hint.miko-hint-warn { color:var(--amber); font-weight:500; }
     #miko-panel .miko-sources { display:flex; flex-direction:column; gap:6px; margin-top:8px; }
     #miko-panel .miko-sources button { display:block; width:100%; text-align:left; padding:9px 11px; font:inherit;
       border:1px solid var(--border-soft); border-radius:10px; background:var(--surface-2); color:var(--text-primary);
@@ -5256,8 +5320,8 @@
     #miko-panel details .miko-bar { margin:8px 0 4px; flex-wrap:wrap; }
     #miko-panel .miko-story { display:block; }
     #miko-panel .miko-story > summary { padding:6px 0; color:var(--sakura); font-weight:600; }
-    #miko-panel:has(#miko-story[open]) header { max-height:100%; grid-row:1 / -1; }
-    #miko-panel:has(#miko-story[open]) :is(#miko-reading,#miko-agree,#miko-coverage,.miko-summary,#miko-messages,footer) { display:none; }
+    #miko-panel:has(#miko-story[open]) header { max-height:100%; grid-row:2 / -1; }
+    #miko-panel:has(#miko-story[open]) :is(#miko-reading,#miko-chats,#miko-agree,#miko-coverage,.miko-summary,#miko-messages,footer) { display:none; }
     #miko-panel #miko-story-warning, #miko-panel #miko-story-unsaved { color:var(--amber); }
     #miko-panel #miko-story-preview { white-space:pre-wrap; max-height:26dvh; overflow:auto; }
     #miko-panel .miko-story-controls { display:grid; gap:6px; margin-top:7px; }
@@ -5269,7 +5333,7 @@
     #miko-panel .miko-story-list button[aria-pressed="true"] { border-color:var(--sakura); }
     #miko-panel .miko-link { font:inherit; font-size:12px; border:none; background:transparent; color:var(--sakura); padding:2px 4px; cursor:pointer; }
     #miko-panel .miko-link:hover { text-decoration:underline; }
-    #miko-panel #miko-note { font-size:12px; line-height:1.45; overflow-wrap:anywhere; color:var(--amber); margin:8px 0 0; }
+    #miko-panel #miko-note { font-size:12px; line-height:1.45; overflow-wrap:anywhere; color:var(--amber); margin:0 0 6px; }
     #miko-messages { min-height:0; overflow-y:auto; padding:18px; overscroll-behavior:contain; scrollbar-gutter:stable; }
     #miko-empty { display:grid; justify-items:center; align-content:center; text-align:center; min-height:100%; padding:12px; }
     #miko-empty svg { width:62px; height:62px; padding:13px; color:var(--sakura); border:1px solid var(--border-soft);
@@ -5302,8 +5366,8 @@
     #miko-status:empty, #miko-budget:empty { display:none; }
     @media(max-width:640px) {
       #miko-open { position:fixed; top:8px; right:10px; z-index:3; background:var(--surface-2); }
-      #miko-panel { margin:0; width:100vw; height:100dvh; border:0; border-radius:0; }
-      #miko-panel header, #miko-panel footer, #miko-messages { padding:12px; }
+      #miko-panel, #miko-panel.miko-expanded { inset:0; margin:0; width:100vw; height:100dvh; max-width:100vw; max-height:100dvh; border:0; border-radius:0; }
+      #miko-panel .miko-titlebar, #miko-panel header, #miko-panel footer, #miko-messages { padding:10px 12px; }
       #miko-panel footer { padding-bottom:max(12px,env(safe-area-inset-bottom)); }
       #miko-panel #miko-input { font-size:16px; }
     }
@@ -24406,13 +24470,14 @@ Style & Localization Guidelines:
     }
   </script>
   <dialog id="miko-panel" aria-labelledby="miko-title">
+    <div class="miko-bar miko-titlebar">
+      <svg class="miko-mark" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true"><path d="M14 3Q15 16 27 17Q15 18 14 31Q13 18 1 17Q13 16 14 3M25 0Q25 6 31 7Q25 8 25 14Q24 8 19 7Q24 6 25 0"/></svg>
+      <h2 id="miko-title">Мико</h2>
+      <button id="miko-new" type="button" class="icon-action-btn" title="Очистить контекст и начать новый диалог" disabled>＋ Новый чат</button>
+      <button id="miko-expand" type="button" class="icon-action-btn" aria-label="Развернуть панель Мико на весь экран" aria-pressed="false" title="На весь экран / компактно">⤢</button>
+      <button id="miko-close" type="button" class="icon-action-btn" aria-label="Закрыть панель Мико" title="Закрыть (Esc или клик вне окна)">✕</button>
+    </div>
     <header>
-      <div class="miko-bar">
-        <svg class="miko-mark" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true"><path d="M14 3Q15 16 27 17Q15 18 14 31Q13 18 1 17Q13 16 14 3M25 0Q25 6 31 7Q25 8 25 14Q24 8 19 7Q24 6 25 0"/></svg>
-        <h2 id="miko-title">Мико</h2>
-        <button id="miko-new" type="button" class="icon-action-btn" title="Очистить контекст и начать новый диалог" disabled>＋ Новый чат</button>
-        <button id="miko-close" type="button" class="icon-action-btn" aria-label="Свернуть панель Мико" title="Свернуть (Esc)">✕</button>
-      </div>
       <div class="miko-route">
         <span id="miko-dot" class="miko-dot" aria-hidden="true"></span>
         <span id="miko-model">Модель не выбрана</span>
@@ -24432,6 +24497,14 @@ Style & Localization Guidelines:
           <fieldset id="miko-exclude" aria-label="Не использовать эти страницы"></fieldset>
         </details>
       </div>
+      <details id="miko-chats" class="miko-chats" open>
+        <summary><span id="miko-chats-title">💬 История чатов</span><span id="miko-chats-count" class="miko-sub"></span></summary>
+        <div class="miko-chats-bar">
+          <label class="miko-sub" title="Сохранять завершённые диалоги на этом ПК в папке .miko/chat_history/"><input type="checkbox" id="miko-save-history" checked> Сохранять на ПК</label>
+          <button type="button" id="miko-chats-clear" class="miko-link" hidden>Очистить все</button>
+        </div>
+        <div id="miko-chats-list" role="list" aria-label="Сохранённые чаты"></div>
+      </details>
       <details id="miko-story" class="miko-scope miko-story">
         <summary>История главы</summary>
         <div class="miko-story-controls">
@@ -24852,16 +24925,12 @@ Style & Localization Guidelines:
         </div>
       </details>
       <div class="miko-summary miko-sub"><span id="miko-vision-state">Vision: Не загружено</span><span id="miko-access">Доступ к главе закрыт</span></div>
-      <div id="miko-coverage" class="miko-sub" role="status" hidden></div>
-      <label id="miko-agree" class="miko-sub" hidden><input type="checkbox" id="miko-partial">Использовать только доступный сохранённый текст</label>
       <details id="miko-details">
         <summary><span id="miko-queue">Проверяем очередь…</span></summary>
         <div class="miko-sub" id="miko-profile"></div>
         <div class="miko-sub" id="miko-operation"></div>
         <div class="miko-bar"><button type="button" id="miko-refresh" class="icon-action-btn">Проверить снова</button></div>
       </details>
-      <p id="miko-note" role="status" hidden></p>
-      <button type="button" id="miko-recover" class="icon-action-btn" hidden>Сверить устройство</button>
     </header>
     <section id="miko-messages" aria-label="Сообщения" tabindex="0">
       <div id="miko-empty">
@@ -24870,12 +24939,16 @@ Style & Localization Guidelines:
           <path d="m21 1 2.4 6.6L30 10l-6.6 2.4L21 19l-2.4-6.6L12 10l6.6-2.4Z"/>
         </svg>
         <h3>О чём поговорим?</h3>
-        <p>Ответит модель на этом компьютере. Переписка доступна только в этой вкладке до её обновления или окончания сеанса.</p>
+        <p>Ответит модель на этом компьютере. Завершённые диалоги автоматически сохраняются в «Истории чатов» на вашем ПК.</p>
       </div>
       <div id="miko-thread"><p id="miko-boundary" hidden></p></div>
       <div id="miko-cards"></div>
     </section>
     <footer>
+      <div id="miko-coverage" class="miko-sub" role="status" hidden></div>
+      <label id="miko-agree" class="miko-sub" hidden><input type="checkbox" id="miko-partial"><span id="miko-agree-text">Глава переведена не полностью — отвечать только по уже готовым страницам</span></label>
+      <p id="miko-note" role="status" hidden></p>
+      <button type="button" id="miko-recover" class="icon-action-btn" hidden>Сверить устройство</button>
       <div id="miko-status" class="miko-sub" role="status"></div>
       <div id="miko-budget" class="miko-sub"></div>
       <div class="miko-compose">
@@ -24896,7 +24969,8 @@ Style & Localization Guidelines:
     const el = name => document.getElementById("miko-" + name);
     const panel = el("panel"), input = el("input"), thread = el("thread"), viewport = el("messages");
     const state = { tab:null, secret:null, conversation:null, active:null, turns:[], completed:0,
-      ready:false, enabled:false, review:null, rotate:false, resetting:false, epoch:0, timer:null, reader:null, lastFrame:0 };
+      ready:false, enabled:false, review:null, rotate:false, resetting:false, epoch:0, timer:null, reader:null, lastFrame:0,
+      historyEnabled:false, historyLoaded:false, historyBusy:false, historyList:[], savedChatId:null, savedChatTitle:"" };
     const randomId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
       byte => byte.toString(16).padStart(2,"0")).join("");
     const phases = { queued:"В очереди", loading:"Подготовка модели…", running:"Мико отвечает…",
@@ -25209,7 +25283,7 @@ Style & Localization Guidelines:
           el("story-preview").textContent=data.text;
           el("story-preview").hidden=false;
         }
-        storyStatus(job.publishing?"Сохраняем версию…":job.stopping?phases.cancelling:phases[data.phase]||"Готовим текст…");
+        storyStatus(job.publishing?"Сохраняем версию…":job.stopping?phases.cancelling:data.stage_note||phases[data.phase]||"Готовим текст…");
       }
       storyButtons();
       return data.terminal;
@@ -25359,11 +25433,11 @@ Style & Localization Guidelines:
       if (!g || reading.stale) return;
       reading.dirty=pendingPage();
       const dirty=reading.dirty ? " Есть несохранённые правки. Они не попадут в ответ." : "";
-      const names={empty:"без текста",unprocessed:"без обработки",stale:"устарели",
-        partial:"частичный перевод",excluded:"все реплики исключены",unavailable:"недоступны"};
+      const names={empty:"страниц без текста (обложка/арт)",unprocessed:"ещё не обработано",stale:"устарели",
+        partial:"переведены частично",excluded:"только звуки/служебные надписи",unavailable:"недоступны"};
       const gaps=Object.entries(g.gaps).filter(([name])=>names[name]).map(([k,n])=>names[k]+" — "+n);
       if (g.missing) gaps.push("нет исходника — "+g.missing);
-      if (g.omitted) gaps.push("исключено реплик — "+g.omitted);
+      if (g.omitted) gaps.push("пропущено звуков/надписей — "+g.omitted);
       if (g.untranslated) gaps.push("без перевода — "+g.untranslated);
       if (g.disagreements) gaps.push("расхождения со словарём — "+g.disagreements);
       const label=g.scope==="chapter" ? "Глава" : "Стр. "+selectedPage?.index+
@@ -25373,6 +25447,9 @@ Style & Localization Guidelines:
       coverage("Проверено страниц с текстом "+g.indexed+" из "+g.total+" · реплик "+g.lines+
         (gaps.length ? " · "+gaps.join(" · ") : "")+"."+dirty+hint);
       el("agree").hidden=!g.lines || !(g.partial || reading.dirty);
+      el("agree-text").textContent=g.partial ?
+        "Глава переведена не полностью — отвечать только по уже готовым страницам" :
+        "В редакторе есть несохранённые правки — отвечать по последней сохранённой версии";
       el("partial").checked=false;
       el("empty").querySelector("h3").textContent=g.lines?"Что узнать по тексту?":"Нет доступных реплик";
       el("empty").querySelector("p").textContent="Мико читает только сохранённые реплики в выбранных границах. При смене источника начнётся новый чат.";
@@ -27730,6 +27807,21 @@ Style & Localization Guidelines:
       el("cf-cancel-btn").onclick = cfCancelJob;
       el("cf-reconcile-btn").onclick = cfReconcile;
     }
+    function sendBlockReason() {
+      if (state.resetting) return "Обновляем источник…";
+      if (state.review) return "Сначала нажмите «Сверить устройство» выше.";
+      if (!state.enabled) return "Чат отключён при запуске студии.";
+      if (!state.ready) return "Модель ещё не готова — проверьте выбор GGUF выше.";
+      if (el("area").value !== "none") {
+        if (reading.stale) return "Глава обновилась — нажмите «Перечитать» выше.";
+        if (!reading.grant) return "Сначала выберите реплику/страницу или «Без контекста».";
+        if (!reading.grant.lines) return "В выбранной области нет сохранённых реплик (нужен OCR или перевод).";
+        if (!el("agree").hidden && !el("partial").checked) {
+          return "Отметьте галочку в жёлтой рамке выше ↑";
+        }
+      }
+      return "";
+    }
     function buttons() {
       const active = state.active;
       const canAsk = state.ready && !thread.hidden && readingReady();
@@ -27738,6 +27830,12 @@ Style & Localization Guidelines:
       el("send").hidden = !!active;
       el("stop").hidden = !active;
       el("stop").disabled = !active?.job || active.stopping;
+      const hintEl = el("hint");
+      if (hintEl) {
+        const block = !active && input.value.trim() && el("send").disabled ? sendBlockReason() : "";
+        hintEl.textContent = block || "Shift + Enter для новой строки";
+        hintEl.classList?.toggle?.("miko-hint-warn", !!block);
+      }
       for (const name of ["area","reread","line","limit","exclude"]) el(name).disabled=state.resetting || !state.conversation;
       for (const t of state.turns) t.retry.disabled = !canAsk || !!active || state.resetting;
       storyButtons();
@@ -27772,12 +27870,181 @@ Style & Localization Guidelines:
       state.active = null;
       state.turns = [];
       state.completed = 0;
+      state.savedChatId = null;
+      state.savedChatTitle = "";
       thread.replaceChildren(el("boundary"));
       el("boundary").hidden = true;
       el("empty").hidden = false;
       el("budget").textContent = "";
       status("");
+      renderChatHistoryList();
       buttons();
+    }
+    function formatChatTime(ts) {
+      if (!ts) return "";
+      const d = new Date(ts * 1000);
+      const now = new Date();
+      const pad = n => String(n).padStart(2, "0");
+      const hm = pad(d.getHours()) + ":" + pad(d.getMinutes());
+      const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+      return sameDay ? "сегодня " + hm : pad(d.getDate()) + "." + pad(d.getMonth() + 1) + " " + hm;
+    }
+    function currentScopeLabel() {
+      if (reading.grant) {
+        return reading.grant.scope === "chapter" ? "Глава · " + reading.grant.language.toUpperCase() :
+          "Стр. " + (selectedPage?.index || "?") + (reading.grant.scope === "line" ? " · № " + el("line").value : "");
+      }
+      return "Без контекста";
+    }
+    function renderChatHistoryList() {
+      const box = el("chats-list");
+      if (!box) return;
+      box.replaceChildren();
+      if (el("chats-count")) el("chats-count").textContent = state.historyList.length ? "(" + state.historyList.length + ")" : "";
+      if (el("chats-clear")) el("chats-clear").hidden = !state.historyList.length;
+      if (!state.historyList.length) {
+        box.append(element("div", "miko-sub", "Сохранённых диалогов пока нет."));
+        return;
+      }
+      for (const item of state.historyList) {
+        const row = element("div", "miko-chat-row");
+        row.setAttribute?.("role", "listitem");
+        const openBtn = element("button", "miko-chat-item");
+        openBtn.type = "button";
+        if (item.id === state.savedChatId) openBtn.setAttribute?.("aria-current", "true");
+        openBtn.title = item.preview ? item.title + "\n" + item.preview : item.title;
+        const titleNode = element("span", "miko-chat-title", item.title || "Диалог с Мико");
+        const metaParts = [];
+        if (item.turns_count) metaParts.push(item.turns_count + " сообщ.");
+        if (item.scope_label) metaParts.push(item.scope_label);
+        const when = formatChatTime(item.updated_at);
+        if (when) metaParts.push(when);
+        const metaNode = element("span", "miko-chat-meta", metaParts.join(" · "));
+        openBtn.append(titleNode, metaNode);
+        openBtn.onclick = () => openSavedChat(item.id);
+        const delBtn = element("button", "miko-chat-del", "×");
+        delBtn.type = "button";
+        delBtn.title = "Удалить чат из истории";
+        delBtn.setAttribute?.("aria-label", "Удалить чат " + (item.title || ""));
+        delBtn.onclick = () => deleteSavedChat(item.id);
+        row.append(openBtn, delBtn);
+        box.append(row);
+      }
+    }
+    async function loadChatHistoryList() {
+      if (!state.historyEnabled || !state.secret) return;
+      try {
+        const res = await (await request("chat/history/list")).json();
+        state.historyList = Array.isArray(res.chats) ? res.chats : [];
+        state.historyLoaded = true;
+        renderChatHistoryList();
+      } catch {}
+    }
+    function collectSavedTurns() {
+      return state.turns
+        .filter(t => t.complete && t.question?.trim() && t.answer?.textContent?.trim())
+        .map(t => ({
+          user: t.question,
+          assistant: t.answer.textContent,
+          citations: Array.isArray(t.citations) ? t.citations : [],
+          created_at: t.createdAt || Math.floor(Date.now() / 1000),
+        }));
+    }
+    async function saveCurrentChat() {
+      if (!state.historyEnabled || !state.secret) return;
+      if (el("save-history") && !el("save-history").checked) return;
+      const turns = collectSavedTurns();
+      if (!turns.length) return;
+      state.savedChatId ||= "chat_" + randomId();
+      if (!state.savedChatTitle) state.savedChatTitle = turns[0].user;
+      try {
+        const res = await (await request("chat/history/save", {
+          id: state.savedChatId,
+          title: state.savedChatTitle,
+          scope_label: currentScopeLabel(),
+          turns,
+        })).json();
+        if (res.chat?.id) {
+          state.historyList = [res.chat, ...state.historyList.filter(c => c.id !== res.chat.id)];
+          renderChatHistoryList();
+        }
+      } catch {}
+    }
+    function renderSavedTurn(saved) {
+      const turn = addTurn(saved.user);
+      turn.answer.textContent = saved.assistant;
+      turn.copy.hidden = !saved.assistant;
+      turn.complete = true;
+      turn.citations = Array.isArray(saved.citations) ? saved.citations : [];
+      turn.createdAt = saved.created_at || 0;
+      turn.ordinal = ++state.completed;
+      if (turn.citations.length) {
+        const links = element("div", "miko-sources");
+        for (const ref of turn.citations) {
+          const box = element("div", "miko-sub",
+            "Стр. " + (ref.page ?? "?") + " · реплика № " + (ref.block ?? "?") + ": «" + (ref.quote || "") + "»");
+          links.append(box);
+        }
+        turn.row.append(links);
+      }
+      return turn;
+    }
+    async function openSavedChat(chatId) {
+      if (!state.historyEnabled || !state.secret || !state.conversation || state.active || state.resetting || state.historyBusy) return;
+      if (!storyLeave()) return;
+      state.historyBusy = true;
+      status("Загружаем сохранённый диалог…");
+      try {
+        const data = await (await request("chat/history/get", { id: chatId })).json();
+        const chat = data.chat;
+        if (!chat || !Array.isArray(chat.turns)) return;
+        const resumed = await (await request("chat/history/resume", {
+          conversation_id: state.conversation,
+          turns: chat.turns.map(t => ({ user: t.user, assistant: t.assistant })),
+        })).json();
+        state.conversation = resumed.conversation_id;
+        dropScope();
+        clearThread();
+        state.savedChatId = chat.id;
+        state.savedChatTitle = chat.title || "";
+        for (const saved of chat.turns) renderSavedTurn(saved);
+        renderChatHistoryList();
+        status("Открыт сохранённый диалог" + (chat.scope_label ? " (" + chat.scope_label + ")" : "") + ". Можно продолжить переписку.");
+        viewport.scrollTop = viewport.scrollHeight;
+        buttons();
+        input.focus();
+      } catch (code) {
+        if ([401,403,409].includes(code)) invalidate(code);
+        else status("Не удалось открыть сохранённый чат.");
+      } finally {
+        state.historyBusy = false;
+      }
+    }
+    async function deleteSavedChat(chatId) {
+      if (!state.historyEnabled || !state.secret || state.historyBusy) return;
+      try {
+        await request("chat/history/delete", { id: chatId });
+        state.historyList = state.historyList.filter(c => c.id !== chatId);
+        if (state.savedChatId === chatId) {
+          state.savedChatId = null;
+          state.savedChatTitle = "";
+        }
+        renderChatHistoryList();
+      } catch {}
+    }
+    if (el("chats-clear")) {
+      el("chats-clear").onclick = async () => {
+        if (!state.historyEnabled || !state.secret || !state.historyList.length) return;
+        if (!confirm("Удалить всю сохранённую историю чатов с Мико с этого ПК?")) return;
+        try {
+          await request("chat/history/delete", { all: true });
+          state.historyList = [];
+          state.savedChatId = null;
+          state.savedChatTitle = "";
+          renderChatHistoryList();
+          status("История чатов очищена.");
+        } catch {}
+      };
     }
     function invalidate(code) {
       dropScope();
@@ -27785,6 +28052,7 @@ Style & Localization Guidelines:
       state.epoch++;
       state.review = null;
       state.ready = state.enabled = false;
+      state.historyEnabled = state.historyLoaded = false;
       state.rotate = code === 409;
       if (!state.rotate) state.secret = state.tab = null;
       state.conversation = null;
@@ -27829,6 +28097,9 @@ Style & Localization Guidelines:
       el("reading").hidden = !data.features?.reading;
       if (!data.features?.reading && reading.grant) {dropScope();clearThread();}
       state.enabled = data.chat_enabled;
+      state.historyEnabled = !!data.features?.history;
+      if (el("chats")) el("chats").hidden = !state.historyEnabled;
+      if (state.historyEnabled && !state.historyLoaded) loadChatHistoryList();
       state.review = job.review;
       state.ready = !!data.features?.chat && !job.review;
       el("dot").classList.toggle("ready",state.ready);
@@ -27873,7 +28144,10 @@ Style & Localization Guidelines:
         // The server sends an SSE heartbeat every 8 seconds. A half-open
         // connection must not prevent recovery through the status endpoint.
         if (state.reader && Date.now()-state.lastFrame>24000) disconnect();
-        if (state.active && !state.reader && !state.active.starting) observe(state.active,true);
+        if (state.active && !state.reader && !state.active.starting) {
+          if (state.active.mode === "story_retell") observeStoryTurn(state.active, true);
+          else observe(state.active, true);
+        }
         state.timer = setTimeout(check,4000);
       } catch (code) {
         if (epoch !== state.epoch) return;
@@ -28008,6 +28282,7 @@ Style & Localization Guidelines:
         if (data.phase==="done") {
           if (!(await verifyScope()) || !matches(t,data) || data.seq<=t.seq) return;
           if (!data.citations?.length || data.citations.some(c=>c.snapshot_id!==t.snapshot)) {markStale();return;}
+          t.citations = data.citations;
           attachSources(t,data.citations,data.source_pages,data.source_fragments);
         }
       }
@@ -28020,7 +28295,12 @@ Style & Localization Guidelines:
       t.label.textContent = errors[data.error] || phases[data.phase] || "";
       budgetInfo(data.budget,data.omitted);
       if (data.terminal) {
-        if (data.phase === "done") t.ordinal=++state.completed;
+        if (data.phase === "done") {
+          t.ordinal=++state.completed;
+          t.complete=true;
+          t.createdAt=Math.floor(Date.now()/1000);
+          saveCurrentChat();
+        }
         state.active = null;
         if (data.error === "unknown") { state.ready = false; check(); }
         if (data.phase === "cancelled" && t.answer.textContent) t.label.textContent += " · вне контекста";
@@ -28092,8 +28372,200 @@ Style & Localization Guidelines:
       input.style.height="auto";
       input.style.height=Math.min(Math.max(48,input.scrollHeight),150)+"px";
     }
+    function isFullChapterRetellRequest(text) {
+      if (el("area").value !== "chapter" || !reading.grant || reading.stale || !story.enabled) return false;
+      if (typeof currentFolder === "undefined" || !currentFolder || !folderPages?.length) return false;
+      const norm = String(text || "").toLowerCase().replace(/ё/g, "е").replace(/\s+/g, " ").trim();
+      if (!norm || norm.length > 360) return false;
+      const mentionsWhole = /(всей\s+(глав|манг|истори)|всю\s+(глав|манг|истори)|весь\s+сюжет|полный\s+(сюжет|пересказ)|до\s+(самой\s+)?последн|до\s+конца|целиком|полностью|\b(whole|entire|full)\s+(chapter|manga|story|plot)\b)/i.test(norm);
+      const asksSpecificPage = /((^|[^а-яa-z])(стр\.?|страниц[аеуы]|реплик[аеуи]|облачк[аоеу]|page|bubble)\s*(№|#)?\s*\d+)/i.test(norm);
+      if (asksSpecificPage && !mentionsWhole) return false;
+      return /(перескаж|пересказ|саммар|самар|резюме|синопсис|краткое\s+(содержание|описание|изложение)|расскажи\s+(весь\s+|мне\s+)?сюжет|распиши\s+(весь\s+)?сюжет|весь\s+сюжет|полный\s+сюжет|сюжет\s+(всей|этой|главы|манги|до\s+конца|полностью)|((о\s+чем|про\s+что)\s+(эта\s+|вся\s+|тут\s+|здесь\s+)?(манга|глава|история|тайтл|тут|здесь|она|речь))|(что\s+(тут\s+|здесь\s+)?происходит\s+(в\s+(этой\s+)?(главе|манге|истории)|вообще|в\s+целом))|\b(summarize|summary|retell|retelling|recap|synopsis|tldr|tl;dr)\b|\b(full|whole|entire)\s+(plot|story|chapter)\b|\bwhat\s+is\s+this\s+(manga|chapter|story)\s+about\b|\bwhat\s+happens\s+in\s+this\s+(manga|chapter)\b)/i.test(norm);
+    }
+    function detectQuestionLang(text) {
+      if (/[а-яё]/i.test(text || "")) return "ru";
+      if (/[a-z]/i.test(text || "")) return "en";
+      return targetLang === "ru" ? "ru" : "en";
+    }
+    const matchesStoryTurn = (t, data) => t === state.active && t.mode === "story_retell" &&
+      data.conversation_id === t.conversation && data.request_id === t.request &&
+      data.scope_id === t.storyScopeId && data.kind === "retelling" &&
+      (!t.job || data.job_id === t.job);
+    async function applyStoryTurn(t, data, full) {
+      if (!matchesStoryTurn(t, data) || data.seq <= t.seq) return;
+      const atEnd = viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop < 52;
+      t.seq = data.seq;
+      t.job = data.job_id;
+      if (full) {
+        if (data.text) t.answer.textContent = data.text;
+      } else if (data.delta) {
+        t.answer.textContent += data.delta;
+      }
+      t.copy.hidden = !t.answer.textContent;
+      if (data.phase === "cancelling") t.stopping = true;
+      if (data.terminal) {
+        if (data.phase === "done") {
+          t.ordinal = ++state.completed;
+          t.complete = true;
+          t.createdAt = Math.floor(Date.now() / 1000);
+          t.label.textContent = "📖 Полный пересказ главы (" + t.storyPages + " стр. · " + t.storyLines + " реплик) · также сохранён в «Истории главы»";
+          saveCurrentChat();
+        } else if (data.phase === "cancelled") {
+          t.label.textContent = "Пересказ остановлен" + (t.answer.textContent ? " · вне контекста" : "");
+        } else {
+          const failure = String(data.error || "").replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
+          t.label.textContent = errors[failure] ||
+            (failure === "limit" || failure === "too_long" ? "Достигнут лимит обработки. Попробуйте сузить границы главы." : "Не удалось завершить пересказ.");
+          if (failure === "unknown") { state.ready = false; check(); }
+        }
+        state.active = null;
+      } else {
+        t.label.textContent = data.phase === "publishing" ? "Сохраняю полный пересказ…" :
+          t.stopping ? phases.cancelling :
+          data.stage_note || phases[data.phase] || "Читаю главу целиком…";
+      }
+      buttons();
+      if (atEnd) viewport.scrollTop = viewport.scrollHeight;
+    }
+    async function snapshotStoryTurn(t) {
+      const data = await (await request("story/status", address(t))).json();
+      if (!matchesStoryTurn(t, data)) return;
+      await applyStoryTurn(t, data, true);
+    }
+    async function consumeStoryTurn(t, signal) {
+      const response = await request("story/stream", { ...address(t), seq: t.seq }, signal);
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder("utf-8", { fatal: true });
+      let buffer = "";
+      try {
+        while (t === state.active && !signal.aborted) {
+          const { value, done } = await reader.read();
+          if (done || signal.aborted) break;
+          state.lastFrame = Date.now();
+          buffer += decoder.decode(value, { stream: true });
+          let match;
+          while ((match = /\r?\n\r?\n/.exec(buffer))) {
+            if (match.index > 240 * 1024) throw Error("frame");
+            const frame = buffer.slice(0, match.index);
+            buffer = buffer.slice(match.index + match[0].length);
+            const raw = frame.split(/\r?\n/).filter(line => line.startsWith("data:"))
+              .map(line => line.slice(5).replace(/^ /, "")).join("\n");
+            if (!raw || signal.aborted) continue;
+            const data = JSON.parse(raw);
+            if (!matchesStoryTurn(t, data) || data.seq <= t.seq) continue;
+            if (data.seq !== t.seq + 1) await snapshotStoryTurn(t);
+            else await applyStoryTurn(t, data, false);
+          }
+          if (buffer.length > 240 * 1024) throw Error("frame");
+        }
+        decoder.decode();
+      } finally { await reader.cancel().catch(() => {}); }
+    }
+    async function observeStoryTurn(t, resync) {
+      if (!panel.open || state.active !== t || state.reader) return;
+      const reader = new AbortController();
+      state.reader = reader;
+      state.lastFrame = Date.now();
+      try {
+        if (resync) await snapshotStoryTurn(t);
+        if (t !== state.active || !t.job || reader.signal.aborted) return;
+        await consumeStoryTurn(t, reader.signal);
+        if (t === state.active && !reader.signal.aborted) await snapshotStoryTurn(t);
+      } catch (code) {
+        if (reader.signal.aborted || t !== state.active) return;
+        if (code === 412) { markStale(); return; }
+        if ([401, 403, 409].includes(code)) { invalidate(code); return; }
+        if (code === 404) {
+          state.active = null;
+          t.label.textContent = "Задача пересказа не найдена. Повторите вручную.";
+          buttons();
+          return;
+        }
+        t.label.textContent = "Связь прервалась. Проверяем состояние пересказа…";
+      } finally {
+        if (state.reader === reader) state.reader = null;
+      }
+    }
+    async function sendFullRetellingInChat(text, repeat = false) {
+      if (story.active || story.opening || story.pending) {
+        status("Сейчас уже выполняется операция в «Истории главы» — дождитесь завершения или остановите её.");
+        return;
+      }
+      if (!storyLeave()) return;
+      if (story.scope) {
+        story.serial++;
+        clearTimeout(story.timer);
+        storyClearEdition();
+        storyClearPreview();
+        story.scope = story.active = story.pending = null;
+        story.items = [];
+        el("story-listbox").replaceChildren();
+        storyButtons();
+      }
+      disconnect();
+      const turn = addTurn(text);
+      turn.mode = "story_retell";
+      turn.storyScopeId = null;
+      turn.storyPages = 0;
+      turn.storyLines = 0;
+      state.active = turn;
+      turn.label.textContent = "📖 Открываю всю главу для полного пересказа…";
+      status("");
+      if (!repeat) { input.value = ""; resize(); }
+      buttons();
+      input.focus();
+      try {
+        const through = el("limit").value || null;
+        const exclude = exclusions();
+        const expected_end = through
+          ? folderPages.find(p => p.filename === through)?.index
+          : folderPages.length;
+        const scopeData = await (await request("story/open", {
+          conversation_id: turn.conversation,
+          folder_path: currentFolder,
+          target_lang: targetLang,
+          through,
+          boundary_page: through,
+          expected_end,
+          exclude,
+        })).json();
+        if (state.active !== turn) return;
+        turn.storyScopeId = scopeData.scope_id;
+        turn.storyPages = scopeData.pages || 0;
+        turn.storyLines = scopeData.lines || 0;
+        turn.label.textContent = "📖 Читаю главу целиком (" + turn.storyPages + " стр. · " + turn.storyLines + " реплик)…";
+        const genData = await (await request("story/generate", {
+          conversation_id: turn.conversation,
+          request_id: turn.request,
+          scope_id: scopeData.scope_id,
+          kind: "retelling",
+          allow_partial: !!scopeData.partial,
+          output_lang: detectQuestionLang(text),
+        })).json();
+        await applyStoryTurn(turn, genData, true);
+      } catch (code) {
+        if (state.active !== turn) return;
+        if (!repeat && !input.value) { input.value = text; resize(); }
+        if (code === 412) { markStale(); return; }
+        if (code === 401 || code === 403) { invalidate(code); return; }
+        state.active = null;
+        turn.label.textContent = code === 409 ? "Глава или профиль изменились — нажмите «Перечитать» и повторите." :
+          code === 413 ? "Глава превышает лимит объёма для полного пересказа." :
+          code === 422 ? "В выбранной главе нет сохранённых реплик для пересказа." :
+          "Не удалось запустить полный пересказ. Проверьте доступность модели.";
+        buttons();
+      } finally {
+        turn.starting = false;
+        if (state.active === turn && turn.job) observeStoryTurn(turn, false);
+      }
+    }
     async function send(text,repeat=false) {
       if (!state.ready || state.active || state.resetting || thread.hidden || !text.trim() || !readingReady()) return;
+      if (isFullChapterRetellRequest(text)) {
+        if (!sameSelection()) { await changeScope("none"); return; }
+        await sendFullRetellingInChat(text, repeat);
+        return;
+      }
       const payload={conversation_id:state.conversation,text};
       if (reading.grant) {
         if (!sameSelection()) {await changeScope("none");return;}
@@ -28135,6 +28607,17 @@ Style & Localization Guidelines:
       const t=state.active;
       if (!t?.job || t.stopping) return;
       t.stopping=true; buttons();
+      if (t.mode === "story_retell") {
+        try { await applyStoryTurn(t, await (await request("story/cancel", address(t))).json(), true); }
+        catch (code) {
+          if (state.active!==t) return;
+          if ([401,403].includes(code)) {invalidate(code);return;}
+          t.stopping=false;
+          t.label.textContent="Отмена не подтверждена. Сверяем состояние…";
+          disconnect(); observeStoryTurn(t,true); buttons();
+        }
+        return;
+      }
       try { await apply(t,await (await request("chat/cancel",address(t))).json(),true); }
       catch (code) {
         if (state.active!==t) return;
@@ -28205,6 +28688,36 @@ Style & Localization Guidelines:
       check();
     };
     el("close").onclick=()=>panel.close();
+    const expandBtn = el("expand");
+    function setMikoExpanded(expanded) {
+      panel.classList.toggle("miko-expanded", !!expanded);
+      if (expandBtn) {
+        expandBtn.setAttribute("aria-pressed", expanded ? "true" : "false");
+        expandBtn.textContent = expanded ? "⤡" : "⤢";
+        expandBtn.title = expanded ? "Вернуть компактную боковую панель" : "Развернуть на весь экран";
+        expandBtn.setAttribute("aria-label", expanded ? "Свернуть панель Мико к боковому размеру" : "Развернуть панель Мико на весь экран");
+      }
+    }
+    if (expandBtn) {
+      expandBtn.onclick = () => setMikoExpanded(!panel.classList.contains("miko-expanded"));
+    }
+    // Закрытие панели Мико кликом вне окна (по тёмному фону ::backdrop), но не при выделении текста
+    let mikoBackdropDown = false;
+    function isOutsideMikoDialog(ev) {
+      if (ev.target !== panel) return false;
+      const r = panel.getBoundingClientRect();
+      return ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom;
+    }
+    if (panel.addEventListener) {
+      panel.addEventListener("pointerdown", (ev) => {
+        mikoBackdropDown = isOutsideMikoDialog(ev);
+      });
+      panel.addEventListener("click", (ev) => {
+        const outside = mikoBackdropDown && isOutsideMikoDialog(ev);
+        mikoBackdropDown = false;
+        if (outside && panel.open) panel.close();
+      });
+    }
     el("refresh").onclick=check;
     el("recover").onclick=async()=>{
       if (!state.review || !state.secret || el("recover").disabled) return;
@@ -28231,6 +28744,7 @@ Style & Localization Guidelines:
       wfStopPoll();
       cfStopPoll();
       disconnect();
+      state.historyLoaded=false;
       if (!state.secret) state.tab=null;
       resumePageSave();
     };

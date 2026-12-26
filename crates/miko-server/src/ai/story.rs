@@ -280,6 +280,7 @@ struct Progress {
     budget: Option<chat::Budget>,
     edition_id: Option<String>,
     error: Option<String>,
+    stage_note: Option<String>,
 }
 struct Job {
     id: String,
@@ -287,6 +288,7 @@ struct Job {
     conversation: String,
     scope: Arc<Scope>,
     kind: StoryKind,
+    output_lang: String,
     profile: Profile,
     changes: watch::Sender<Progress>,
     stop: watch::Sender<bool>,
@@ -297,6 +299,7 @@ impl Job {
         request: String,
         scope: Arc<Scope>,
         kind: StoryKind,
+        output_lang: String,
         profile: Profile,
     ) -> Result<Self> {
         Ok(Self {
@@ -305,6 +308,7 @@ impl Job {
             conversation,
             scope,
             kind,
+            output_lang,
             profile,
             changes: watch::channel(Progress {
                 phase: Phase::Queued,
@@ -314,10 +318,28 @@ impl Job {
                 budget: None,
                 edition_id: None,
                 error: None,
+                stage_note: None,
             })
             .0,
             stop: watch::channel(false).0,
         })
+    }
+    fn set_stage(&self, note: &str) {
+        self.changes.send_if_modified(|p| {
+            if p.phase.terminal() || p.phase == Phase::Cancelling {
+                return false;
+            }
+            if p.stage_note.as_deref() == Some(note) {
+                return false;
+            }
+            p.offset = p.text.len();
+            p.stage_note = Some(note.to_owned());
+            if p.phase == Phase::Queued {
+                p.phase = Phase::Running;
+            }
+            p.seq += 1;
+            true
+        });
     }
     fn update(&self, update: chat::Update<'_>) {
         self.changes.send_if_modified(|p| {
@@ -380,6 +402,9 @@ impl Job {
             value["text"] = json!(p.text);
         } else {
             value["delta"] = json!(&p.text[p.offset..]);
+        }
+        if let Some(note) = &p.stage_note {
+            value["stage_note"] = json!(note);
         }
         value
     }
@@ -763,6 +788,8 @@ struct Item {
 struct Generate {
     #[serde(default)]
     allow_partial: bool,
+    #[serde(default)]
+    output_lang: Option<String>,
     conversation_id: String,
     request_id: String,
     scope_id: String,
@@ -1025,11 +1052,18 @@ pub(crate) async fn generate(
                 "Запрос уже использован",
             ));
         }
+        let output_lang = match data.output_lang.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => safe_language(raw).ok_or_else(|| {
+                StoryError::with(StatusCode::BAD_REQUEST, "Недопустимый язык ответа")
+            })?,
+            _ => scope.lang.clone(),
+        };
         let job = Arc::new(Job::new(
             data.conversation_id.clone(),
             data.request_id.clone(),
             scope,
             data.kind,
+            output_lang,
             profile,
         )?);
         session.story.used.insert(data.request_id.clone());
@@ -1048,10 +1082,12 @@ async fn run(state: Arc<AppState>, tab: String, job: Arc<Job>) {
         &state,
         &job.scope,
         job.kind,
+        &job.output_lang,
         &job.profile,
         job.stop.subscribe(),
         current,
         |update| job.update(update),
+        |stage| job.set_stage(stage),
     )
     .await;
     let finished = match result {
@@ -1285,6 +1321,7 @@ mod tests {
             "request".into(),
             scope,
             StoryKind::Synopsis,
+            "ru".into(),
             profile,
         )
         .unwrap()

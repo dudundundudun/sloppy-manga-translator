@@ -215,12 +215,18 @@ impl Binding {
             missing,
         })
     }
+    /// A scope is partial only when real gaps exist: missing source pages,
+    /// pages that were never processed, stale or unavailable results, or
+    /// lines that still lack a translation. Covers, wordless art pages
+    /// (`empty`), pages whose blocks were all filtered (`excluded`) and
+    /// intentionally skipped SFX/signage are a normal part of a finished
+    /// chapter and must not demand an extra confirmation from the user.
     pub fn partial(&self) -> bool {
         self.missing > 0
             || self
                 .pages
                 .iter()
-                .any(|p| p.state != "ready" || p.skipped > 0)
+                .any(|p| !matches!(p.state, "ready" | "empty" | "excluded"))
     }
     fn view(&self, conversation: &str) -> Value {
         let available = self.pages.iter().filter(|p| !p.lines.is_empty()).count();
@@ -539,6 +545,9 @@ mod tests {
         })
         .unwrap();
         assert_eq!(through.view("c")["omitted"], 2);
+        // A finished chapter with a wordless page and skipped SFX is complete.
+        assert!(!through.partial());
+        assert!(!omit.partial());
         assert_eq!(b.disagreements, 1);
         for (g, include, exclude) in [
             (&a, "PRIVATE_A", "PRIVATE_B"),

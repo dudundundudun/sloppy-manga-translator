@@ -103,7 +103,9 @@ fn script_suffix(links: &[StoryCitation], lang: &str) -> Generation<String> {
 async fn compose<F: Future<Output = Generation<String>>>(
     scope: &Scope,
     kind: StoryKind,
+    output_lang: &str,
     context: u32,
+    mut on_stage: impl FnMut(&str),
     mut request: impl FnMut(String, bool) -> F,
 ) -> Generation<(String, Vec<StoryCitation>)> {
     let (mut rows, links) = project(scope);
@@ -111,7 +113,7 @@ async fn compose<F: Future<Output = Generation<String>>>(
         return Err(chat::Failure::NoEvidence);
     }
     let script = if kind == StoryKind::Script {
-        script_suffix(&links, &scope.lang)?
+        script_suffix(&links, output_lang)?
     } else {
         String::new()
     };
@@ -125,9 +127,14 @@ async fn compose<F: Future<Output = Generation<String>>>(
     for level in 0..12 {
         let bytes = rows.iter().map(|row| row.len() + 1).sum::<usize>();
         if bytes <= chat::INPUT_BYTES - 2048 {
+            if level > 0 {
+                on_stage("Собираю полный пересказ по всей главе…");
+            } else {
+                on_stage("Читаю главу и готовлю текст…");
+            }
             let prompt = build_story_prompt(
                 kind.code(),
-                &scope.lang,
+                output_lang,
                 &rows.join("\n"),
                 boundary.as_deref(),
                 scope.partial,
@@ -143,7 +150,14 @@ async fn compose<F: Future<Output = Generation<String>>>(
         }
         let mut next = Vec::new();
         let mut cursor = 0usize;
+        let mut part_idx = 0usize;
+        let est_total = bytes.div_ceil(budget).max(1);
         while cursor < rows.len() {
+            part_idx += 1;
+            let shown_total = est_total.max(part_idx);
+            on_stage(&format!(
+                "Читаю главу целиком: часть {part_idx} из {shown_total}…"
+            ));
             // One preceding complete line or numbered part joins neighbouring
             // windows. Advance only after the entire window succeeds.
             let mut start = cursor.saturating_sub(1);
@@ -161,7 +175,7 @@ async fn compose<F: Future<Output = Generation<String>>>(
             loop {
                 let prompt = build_story_prompt(
                     "summary",
-                    &scope.lang,
+                    output_lang,
                     &rows[start..end].join("\n"),
                     boundary.as_deref(),
                     true,
@@ -195,21 +209,26 @@ async fn compose<F: Future<Output = Generation<String>>>(
     Err(chat::Failure::Limit)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn generate<F: Future<Output = bool>>(
     state: &AppState,
     scope: &Scope,
     kind: StoryKind,
+    output_lang: &str,
     profile: &Profile,
     stop: watch::Receiver<bool>,
     current: impl Fn() -> F,
     emit: impl Fn(chat::Update<'_>),
+    on_stage: impl Fn(&str),
 ) -> Generation<(String, Vec<StoryCitation>)> {
     let started = Instant::now();
     let (emit, stop, current) = (&emit, &stop, &current);
     compose(
         scope,
         kind,
+        output_lang,
         profile.context,
+        on_stage,
         |prompt, final_answer| async move {
             if *stop.borrow() {
                 return Err(chat::Failure::Cancelled);
@@ -291,7 +310,15 @@ mod tests {
         scope.pages[0].lines[0].original = long.clone();
         let mut windows = Vec::new();
         let mut rejected = 0;
-        let (text, links) = compose(&scope, StoryKind::Synopsis, 4096, |prompt, final_answer| {
+        let mut stages = Vec::new();
+        let (text, links) = compose(
+            &scope,
+            StoryKind::Synopsis,
+            "ru",
+            4096,
+            |s| stages.push(s.to_owned()),
+            |prompt, final_answer| {
+                assert!(prompt.contains("Write in Russian."));
             assert!(!prompt.contains("PRIVATE_"));
             assert!(prompt.len() <= chat::INPUT_BYTES);
             if prompt.len() > 3600 {
@@ -318,6 +345,14 @@ mod tests {
         assert_eq!(links[0].quote, long);
         let source = windows.join("\n");
         assert!(source.contains("END_OF_LINE"));
+        assert!(
+            stages.iter().any(|s| s.contains("Читаю главу целиком:")),
+            "expected multi-part progress stage updates: {stages:?}"
+        );
+        assert!(
+            stages.iter().any(|s| s.contains("Собираю полный пересказ")),
+            "expected final assembly stage update: {stages:?}"
+        );
         for (i, link) in links.iter().enumerate() {
             assert_eq!((link.page, link.block), (i + 1, 7));
             assert!(source.contains(&link.translation));
@@ -343,7 +378,9 @@ mod tests {
             let result = compose(
                 &scope,
                 StoryKind::Script,
+                "ru",
                 4096,
+                |_| {},
                 |_, _| -> std::future::Ready<Generation<String>> {
                     panic!("oversized script dispatched")
                 },
@@ -362,7 +399,9 @@ mod tests {
         let (text, links) = compose(
             &scope,
             StoryKind::Script,
+            "ru",
             4096,
+            |_| {},
             |prompt, final_answer| async move {
                 assert!(final_answer);
                 assert_eq!(prompt.matches("</story-data>").count(), 1);
@@ -379,7 +418,9 @@ mod tests {
         let result = compose(
             &chapter(300),
             StoryKind::Timeline,
+            "ru",
             4096,
+            |_| {},
             |_, final_answer| {
                 assert!(!final_answer);
                 calls += 1;

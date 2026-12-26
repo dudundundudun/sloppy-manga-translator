@@ -2163,6 +2163,26 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(ai::chat::reset).layer(axum::extract::DefaultBodyLimit::max(1024)),
         )
         .route(
+            "/ai/chat/history/list",
+            post(ai::history::list).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/ai/chat/history/get",
+            post(ai::history::get).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/chat/history/save",
+            post(ai::history::save).layer(axum::extract::DefaultBodyLimit::max(512 * 1024)),
+        )
+        .route(
+            "/ai/chat/history/delete",
+            post(ai::history::delete).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/ai/chat/history/resume",
+            post(ai::history::resume).layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route(
             "/ai/story/open",
             post(ai::story::open).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
         )

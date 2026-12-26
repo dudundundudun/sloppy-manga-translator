@@ -4,6 +4,7 @@ pub(super) mod artist;
 pub(super) mod chat;
 pub(super) mod comfyui;
 pub(super) mod editorial;
+pub(super) mod history;
 pub(super) mod layers;
 pub(super) mod memory;
 pub(super) mod qa;
@@ -697,6 +698,7 @@ pub(super) async fn capabilities(
         "device":{"state":phase,"kind":device_kind,"review":review},
         "conversation_id":conversation_id, "chat_enabled":state.chat_enabled(),
         "features":{"profile":true,"chat":state.chat_enabled() && pinned.is_ok() && waiting.is_none() && comfy_waiting.is_none(),
+            "history":state.chat_enabled(),
             "vision":vision_ready,"reading":state.reading_enabled(),"read_chapter":state.reading_enabled() && scope!="none",
             "actions":state.actions_enabled(),"editorial":state.editorial_enabled(),"qa":state.qa_enabled(),"memory":state.memory_enabled(),
             "layers_read":true,"layers_editor":state.layers_editor_enabled(),"redraw":state.layers_editor_enabled(),

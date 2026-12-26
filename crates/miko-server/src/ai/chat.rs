@@ -82,6 +82,14 @@ impl Conversation {
             self.omitted += 1;
         }
     }
+    pub(super) fn restore_turns(&mut self, turns: Vec<Turn>) -> usize {
+        self.history.clear();
+        self.omitted = 0;
+        for t in turns {
+            self.commit(t, 0);
+        }
+        self.history.len()
+    }
 }
 impl Drop for Conversation {
     fn drop(&mut self) {

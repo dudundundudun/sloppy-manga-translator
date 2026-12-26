@@ -29,6 +29,17 @@ impl Sample {
             && self.host_free().is_some_and(|m| m >= 1536)
             && self.commit_free_mib.is_some_and(|m| m >= 1536)
     }
+
+    /// Проверка для повторного использования УЖЕ загруженной в память модели (без новой аллокации):
+    /// подтверждает ту же GPU, отсутствие дефицита VRAM и здоровый системный commit, не бракуя
+    /// 21+ ГБ MoE-модель из-за того, что её собственные веса уже заняли большую часть ОЗУ.
+    pub fn permits_reuse(&self, expected: Option<&str>) -> bool {
+        self.device_id.is_some()
+            && self.device_id.as_deref() == expected
+            && self.free_mib.is_some_and(|m| m >= 1024)
+            && self.host_free().is_some()
+            && self.commit_free_mib.is_some_and(|m| m >= 1536)
+    }
 }
 
 pub fn sample() -> Sample {
@@ -231,6 +242,27 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permits_reuse_allows_resident_heavy_moe_when_commit_and_vram_are_healthy() {
+        let s = Sample {
+            device_id: Some("GPU-RTX5070TI".into()),
+            free_mib: Some(2358),
+            ram_total_mib: Some(31_863),
+            ram_used_mib: Some(31_371), // 492 MiB physical RAM left because 21 GB MoE is resident
+            commit_free_mib: Some(54_404),
+            ..Default::default()
+        };
+        assert!(!s.permits_transition(Some("GPU-RTX5070TI")));
+        assert!(s.permits_reuse(Some("GPU-RTX5070TI")));
+        // Must still block on mismatched GPU, critical VRAM, or exhausted commit
+        assert!(!s.permits_reuse(Some("GPU-OTHER")));
+        assert!(!Sample {
+            free_mib: Some(512),
+            ..s
+        }
+        .permits_reuse(Some("GPU-RTX5070TI")));
+    }
     #[test]
     fn pressure_boundaries_and_missing_sensor() {
         assert_eq!(pressure(None), Pressure::Unknown);
