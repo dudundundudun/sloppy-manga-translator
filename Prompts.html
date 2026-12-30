@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="ru" data-theme="night">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>Мои промпты · Разработка</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32'%3E%3Crect width='32' height='32' fill='%23bbaaff' rx='8'/%3E%3Cpath d='m7 9 7 7-7 7m9-1h9' stroke='%23171a2b' stroke-width='3' fill='none'/%3E%3C/svg%3E">
+<style>
+*{box-sizing:border-box}
+:root{
+ color-scheme:dark;--bg:#101116;--panel:#1a1b23;--panel2:#21232d;--ink:#f3f3fb;--soft:#b1b4c5;--line:#30323f;--quiet:#9295aa;
+ --accent:#c3b4ff;--on-accent:#241745;--action:#302b46;--active:#65dfbb;--active-bg:#16372f;--git:#ffcb86;--git-bg:#392d23;--glow:#8374fd10;
+ --c1:#b7a6ff;--c2:#7dcaff;--c3:#6ddec2;--c4:#f9ba7d;--c5:#82cbfc;--c6:#f7a59c;--c7:#c2afff;--c8:#6ddec2;--c9:#fb9ac8
+}
+:root[data-theme=day]{
+ color-scheme:light;--bg:#f3f4f9;--panel:#fff;--panel2:#edeef5;--ink:#222239;--soft:#51566c;--line:#dddeea;--quiet:#656982;
+ --accent:#6446c4;--on-accent:#fff;--action:#f0ebff;--active:#006f56;--active-bg:#dbf6eb;--git:#924e10;--git-bg:#fff1de;--glow:#7b53ec08;
+ --c1:#7451ca;--c2:#1863ae;--c3:#03745e;--c4:#a55b05;--c5:#1967b0;--c6:#b44530;--c7:#6a41c5;--c8:#0a7859;--c9:#b63574
+}
+body{margin:0;background:radial-gradient(ellipse at top left,var(--glow),transparent 58%),var(--bg);min-height:100vh;color:var(--ink);font:15px/1.4 "Segoe UI",system-ui,sans-serif}
+main{width:min(1150px,94%);margin:auto;padding:clamp(18px,3.4vh,42px) 0 16px}
+button,input,label{cursor:pointer}button{display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:0 12px;min-height:38px;background:none;border:0;border-radius:10px;color:inherit;font:600 14px/1.2 "Segoe UI",system-ui,sans-serif;transition:background .15s,color .15s}
+button:hover{background:var(--panel2);color:var(--ink)}button:focus-visible,input:focus-visible,textarea:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
+svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.8;flex:none}
+header,.flex,.options,.bar,.actions,footer,.entry,.dhead,.dbottom{display:flex;align-items:center;gap:10px}
+header,.bar,.actions,footer,.dhead,.dbottom{justify-content:space-between}
+header{margin-bottom:clamp(15px,2.8vh,26px);flex-wrap:wrap}
+.brand{height:46px;width:46px;display:grid;place-items:center;border-radius:14px;color:#23193e;background:linear-gradient(145deg,#d4c8ff,#9e88f7);margin-right:4px;box-shadow:0 4px 18px #8e74ff1c}
+.brand svg{width:29px;height:29px;stroke-width:2.2}
+h1,h2,p{margin:0}h1{font-size:clamp(26px,3vw,33px);line-height:1.05;letter-spacing:-1.2px;font-weight:700}
+.eyebrow{font-size:10px;color:var(--quiet);font-weight:650;letter-spacing:1.8px;text-transform:uppercase;margin-top:5px}
+.options,.options>div{display:flex;align-items:center}
+.options>div,#theme{border-radius:12px;padding:4px;border:1px solid var(--line);background:var(--panel)}
+.options>div button{min-height:32px;font-size:13px;color:var(--soft);padding:0 11px;border-radius:8px}
+.options>div svg{width:16px;height:16px}.options button[aria-pressed=true]{color:var(--accent);background:var(--action)}
+#theme{width:42px;height:42px;color:var(--soft)}#theme:hover{color:var(--accent)}
+.bar{padding:12px 18px;border-radius:15px;background:var(--panel);border:1px solid var(--line);margin-bottom:16px;cursor:pointer;gap:12px}
+.bar svg{color:var(--soft);width:23px;height:23px}
+.bar strong{font-size:15px;font-weight:600}.bar .info{flex:1;display:flex;gap:16px;align-items:baseline}.bar .desc{color:var(--soft);font-size:14px}
+.bar:has(input:checked){border-color:var(--active);background:var(--active-bg)}.bar:has(input:checked) svg{color:var(--active)}
+input{margin:0;appearance:none;width:43px;height:24px;background:var(--quiet);padding:3px;flex:none;border-radius:30px}
+input:checked{background:#1da885}input:before{content:"";display:block;width:18px;height:18px;background:white;border-radius:50%;box-shadow:0 1px 3px #0003;transition:transform .15s}input:checked:before{transform:translateX(19px)}
+#grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+article{padding:17px 19px 16px;position:relative;display:flex;flex-direction:column;min-width:0;border-radius:17px;background:var(--panel);border:1px solid var(--line);box-shadow:0 3px 10px #14142805;transition:border-color .16s}
+article:hover,article:focus-within{border-color:color-mix(in srgb,var(--tone),var(--line) 48%)}
+.ico{display:grid;place-items:center;width:37px;height:37px;border-radius:11px;color:var(--tone);background:color-mix(in srgb,var(--tone) 13%,transparent);flex:none}
+.ico svg{height:21px;width:21px}
+.num{margin-left:auto;font:600 13px/1.2 Consolas,monospace;color:var(--quiet);letter-spacing:1px}
+.tag{background:var(--git-bg);color:var(--git);font-size:11px;letter-spacing:.2px;font-weight:600;border-radius:6px;padding:3px 7px;white-space:nowrap}
+h2{font-size:clamp(18px,1.7vw,21px);line-height:1.22;letter-spacing:-.45px;font-weight:650;overflow-wrap:anywhere}
+.summary{padding:12px 0 16px}.summary p{font-size:14px;line-height:1.45;color:var(--soft);margin-top:6px;max-width:43ch}
+.actions{margin-top:auto;gap:6px}
+.view{color:var(--soft);padding:0 8px;margin-left:-6px;font-weight:500}.view svg{width:18px}
+.copy{color:var(--accent);background:var(--action);min-width:146px}
+.copy:hover,article:nth-child(7) .copy,#full{background:var(--accent);color:var(--on-accent)}
+article:nth-child(7) .copy:hover,#full:hover{filter:brightness(1.08)}
+.copy.ok,article:nth-child(7) .copy.ok,#full.ok{background:var(--active-bg);color:var(--active)}
+.copy svg{width:17px;height:17px}
+footer{font-size:13px;color:var(--quiet);padding-top:18px;flex-wrap:wrap}
+.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--active);margin-right:7px}
+kbd{font:12px Consolas,monospace;border:1px solid var(--line);padding:3px 6px;border-radius:5px;color:var(--soft);background:var(--panel)}
+dialog{width:min(670px,95vw);padding:22px;border-radius:20px;background:var(--panel);color:var(--ink);border:1px solid var(--line);box-shadow:0 25px 80px #0004}
+dialog::backdrop{background:#070917b3;backdrop-filter:blur(4px)}
+.dhead h2{flex:1}.dhead button{width:38px;padding:0}.dbottom{color:var(--soft);font-size:13px}
+textarea{margin:16px 0;display:block;resize:vertical;height:55vh;max-height:65vh;width:100%;border:1px solid var(--line);border-radius:10px;background:var(--bg);font:15px/1.55 "Segoe UI",system-ui,sans-serif;padding:16px;color:inherit}
+#msg{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:var(--ink);color:var(--bg);box-shadow:0 6px 28px #0004;border-radius:12px;max-width:94vw;width:max-content;font-weight:600;font-size:14px;padding:12px 16px;pointer-events:none}#msg:empty{display:none}
+body.list #grid{grid-template-columns:1fr;gap:8px}
+body.list article{display:grid;grid-template-columns:18px 37px minmax(0,1fr) auto auto;gap:14px;padding:10px 16px;align-items:center;border-radius:12px}
+body.list .summary{padding:0;display:grid;grid-template-columns:192px 1fr;align-items:center;gap:10px}
+body.list .summary p{font-size:13px;margin:0;max-width:none}
+body.list .summary h2{font-size:16px}
+body.list .actions{margin:0;grid-column:5;grid-row:1}
+body.list .num{order:-1;margin:0}
+@media(min-width:651px){
+ body.list .entry{display:contents}
+ body.list .tag{grid-column:4;grid-row:1}
+ body.list .summary{grid-column:3;grid-row:1}
+}
+@media(max-height:850px) and (min-width:941px){
+ main{padding-top:18px}header{margin-bottom:14px}.bar{padding:10px 16px;margin-bottom:12px}
+ #grid{gap:11px}article{padding:13px 17px 12px}.summary{padding:8px 0 12px}.summary p{margin-top:4px;line-height:1.35}.ico{height:33px;width:33px}footer{padding-top:12px}
+}
+@media(max-width:940px){
+ #grid{grid-template-columns:repeat(2,minmax(0,1fr))}.bar .info{display:block}.bar .desc{display:block;margin-top:3px;font-size:13px}
+ body.list .summary p,body.list .view span{display:none}body.list .summary{grid-template-columns:1fr}
+}
+@media(max-width:650px){
+ main{width:95%;padding:12px 0}header{margin-bottom:14px}h1{font-size:24px}.brand{height:36px;width:36px;border-radius:11px;margin:0}.brand svg{width:23px;height:23px}.eyebrow{font-size:9px;letter-spacing:1px}
+ .options>div{display:none}.bar{gap:8px;padding:10px 12px;margin-bottom:10px}.bar strong{font-size:14px}.bar .desc{font-size:12px}
+ #grid,body.list #grid{grid-template-columns:1fr;gap:7px}
+ article,body.list article{display:grid;align-items:center;grid-template-columns:1fr auto;grid-template-rows:auto auto;gap:4px;padding:8px 12px;border-radius:12px}
+ .entry,body.list .entry{grid-row:1;grid-column:1;width:auto;gap:7px}.num{order:-1;margin:0;font-size:12px}.ico{width:23px;height:23px;border-radius:7px}.ico svg{width:16px;height:16px}
+ .tag,body.list .tag{font-size:10px;position:static;padding:2px 5px}
+ .summary,body.list .summary,body.list article:has(.tag) .summary{grid-row:2;grid-column:1;padding:0}
+ .summary h2,body.list .summary h2{font-size:16px}
+ .actions,body.list .actions{grid-row:1/3;grid-column:2;margin:0;gap:3px}
+ .summary p,.view span,footer span:last-child{display:none}.view{width:36px;min-height:40px;margin:0;padding:0}.copy{font-size:13px;min-width:120px;gap:5px;padding:0 7px;min-height:40px}
+ dialog{padding:14px}textarea{padding:10px;font-size:14px}
+}
+@media(max-width:440px){
+ article .copy span,.bar>svg{display:none}article .copy{min-width:42px}article .copy svg{width:20px;height:20px}
+ .bar .desc{font-size:11.5px}.bar .info{min-width:0}.dbottom{flex-wrap:wrap}
+}
+@media(max-height:785px) and (min-width:941px){
+ header{margin-bottom:11px}main{padding-top:12px}.bar{margin-bottom:10px}
+ body.list article{padding-block:7px}body.list #grid{gap:6px}
+ .summary{padding:7px 0 10px}.summary p{line-height:1.3}
+}
+@media(max-height:800px) and (max-width:650px){
+ #grid,body.list #grid{gap:5px}header{margin-bottom:9px}article,body.list article{padding-block:6px}
+}
+button[hidden]{display:none}
+#float{min-height:42px;background:var(--panel);border:1px solid var(--line);border-radius:12px;color:var(--soft);font-size:13px}
+#float:hover,#float[aria-pressed=true]{background:var(--action);color:var(--accent)}
+@media(max-width:485px){#float span{display:none}#float{padding:0;width:42px}}
+body.mini{min-height:0}
+.mini main{max-width:530px;width:100%;padding:9px}
+.mini header,.mini footer,.mini .bar>svg,.mini .desc,.mini .summary p,.mini article .copy span,.mini .view span,.mini .num{display:none}
+.mini .bar{padding:8px 12px;margin-bottom:8px;border-radius:11px}
+.mini .bar strong{font-size:14px}
+.mini #grid{grid-template-columns:1fr;gap:6px}
+.mini article{display:flex;align-items:center;flex-direction:row;gap:8px;padding:7px 8px;border-radius:11px}
+.mini .summary{flex:1;min-width:0;padding:0}
+.mini .summary h2{font-size:14px;font-weight:600;letter-spacing:-.15px}
+.mini .entry{gap:0;width:26px}
+.mini .ico{width:26px;height:26px;border-radius:7px}
+.mini .ico svg{width:16px;height:16px}
+.mini .tag{font-size:10px;display:inline-block;margin-top:3px;padding:1px 5px}
+.mini .actions{margin:0;gap:3px}
+.mini article .copy,.mini .view{padding:0;margin:0;min-width:36px;width:36px;min-height:35px}
+.mini article .copy svg{width:18px;height:18px}
+.mini article .copy::after{content:"";position:absolute;inset:0;border-radius:11px}
+.mini .view{position:relative;z-index:1}
+.mini #msg{font-size:13px;padding:9px 12px;bottom:10px}
+.mini dialog{padding:12px}.mini dialog h2{font-size:17px}.mini .dbottom{flex-wrap:wrap}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style></head>
+<body>
+<main>
+<header>
+<div class="flex"><span class="brand"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6l6 6-6 6m9-1h7"/></svg></span>
+<div><h1>Мои промпты</h1><div class="eyebrow">Разработка с ИИ</div></div></div>
+<div class="options">
+<button id="float" aria-label="Поверх окон" aria-pressed="false" title="Открыть компактную панель поверх других окон" hidden><svg viewBox="0 0 24 24"><path d="M10 19H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h15a2 2 0 0 1 2 2v4M5 6l5 5m-4 0h4V7M13 12h9v8h-9z"/></svg><span>Поверх окон</span></button>
+<div role="group" aria-label="Отображение промптов"><button id="cards" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>Карточки</button>
+<button id="list" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 5h2m4 0h12M3 12h2m4 0h12M3 19h2m4 0h12"/></svg>Список</button></div>
+<button id="theme" aria-label="Сменить тему"></button>
+</div>
+</header>
+<label class="bar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l8 3v6q0 7-8 11-8-4-8-11V5zM8 12l3 3 5-6"/></svg>
+<span class="info"><strong>Программа запущена</strong><span id="hint" class="desc"></span></span>
+<input id="safe" type="checkbox" role="switch" aria-label="Добавлять защиту текущей работы"></label>
+<section id="grid" aria-label="Промпты"></section>
+<noscript>Разрешите JavaScript для этого файла, чтобы видеть и копировать промпты.</noscript>
+<footer><span><span class="dot"></span>Работает без интернета</span><span>Вставить в чат &nbsp; <kbd>Ctrl</kbd> + <kbd>V</kbd></span></footer>
+</main>
+<dialog id="preview" aria-labelledby="title">
+<div class="dhead"><h2 id="title"></h2><button id="close" aria-label="Закрыть" title="Закрыть · Esc"><svg viewBox="0 0 24 24"><path d="M6 6l12 12m0-12L6 18"/></svg></button></div>
+<textarea id="text" readonly aria-label="Текст для копирования" spellcheck="false"></textarea>
+<div class="dbottom"><span id="help" role="status"></span><button class="copy" id="full"></button></div>
+</dialog>
+<div id="msg" role="status" aria-live="polite"></div>
+<script>
+'use strict';
+const items = [
+  [
+    "Полный аудит",
+    "Найти ошибки, оценить риски и подготовить отчёт без правки кода.",
+    "M10.5 3a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15M16 16l5 5M7 11h2l1.5-3 1.5 5 1-2h1",
+    "Проведи полный комплексный аудит этой программы как опытный архитектор ПО, Senior-разработчик и QA-инженер.\n\nСначала изучи существующую документацию, структуру проекта, исходный код и историю изменений.\n\nПроверь следующие аспекты.\n1. Архитектуру и качество кода.\n2. Логические ошибки и потенциальные баги.\n3. Надёжность и сохранность пользовательских данных.\n4. Производительность, потребление RAM, VRAM, CPU и диска.\n5. Безопасность и конфиденциальность.\n6. Многопоточность, асинхронность и возможные конфликты.\n7. Корректность работы кэша.\n8. Обработку ошибок и восстановление после сбоев.\n9. Взаимодействие интерфейса и серверной части.\n10. Полноту реализации заявленных функций.\n11. Интерфейс и удобство использования.\n12. Устаревший, дублирующийся и неиспользуемый код.\n13. Зависимости, сборку, установку и обновление.\n14. Покрытие тестами.\n15. Возможности дальнейшего развития программы.\n\nПо возможности воспроизводи обнаруженные проблемы на изолированных тестовых данных.\n\nДля каждой проблемы укажи\n- приоритет P0–P3\n- конкретные файлы и функции\n- причину возникновения\n- последствия для пользователя\n- рекомендуемое решение\n- способ проверки исправления.\n\nРазделяй подтверждённые ошибки и предположения. Не придумывай проблемы ради количества. Предложи также собственные идеи улучшения программы, включая те, о которых я мог не подумать.\n\nСохрани подробный отчёт в docs/AUDIT.md. В чате предоставь понятное резюме и приоритетный список рекомендаций на русском языке.\n\nНа данном этапе исходный код программы не изменяй. Не вмешивайся в работу запущенной программы."
+  ],
+  [
+    "Техническое задание",
+    "Разбить работу на этапы с приоритетами и критериями приёмки.",
+    "M9 5H5v16h14V5h-4M9 3h6v4H9zM8 12l1 1 2-2m2 1h3m-8 5h8",
+    "На основании проведённого аудита составь полноценное техническое задание и поэтапный план модернизации программы.\n\nСгруппируй задачи по логическим этапам, учитывая критичность, зависимости между изменениями, риски и трудоёмкость.\n\nДля каждой задачи укажи\n- уникальный номер\n- приоритет\n- текущую проблему\n- ожидаемый результат\n- рекомендуемый способ реализации\n- затрагиваемые файлы и модули\n- зависимости от других задач\n- возможные риски\n- критерии приёмки\n- необходимые тесты\n- примерную сложность\n- текущий статус.\n\nРасставь задачи в оптимальном порядке выполнения. Сохрани результат в docs/NEXT_STEPS.md.\n\nДокумент должен быть самодостаточным, чтобы другой ИИ-агент или программист мог продолжить работу без доступа к истории нашего разговора и без повторного полного аудита.\n\nВ начале документа размести краткий статус проекта и указание, с какой задачи следует продолжать.\n\nИсходный код пока не изменяй."
+  ],
+  [
+    "Реализация этапа",
+    "Исправить код, запустить тесты и собрать версию без публикации.",
+    "M7 7l-5 5 5 5M17 7l5 5-5 5M14 4l-4 16",
+    "Изучи AGENTS.md, docs/NEXT_STEPS.md и необходимые разделы проектной документации.\n\nПродолжай работу с первого незавершённого этапа согласно ТЗ. Выполни все задачи данного этапа максимально качественно и самостоятельно.\n\nТребования\n- Устраняй первопричины ошибок.\n- Сохраняй существующую функциональность.\n- Учитывай обратную совместимость.\n- Не допускай потери пользовательских данных.\n- Не ломай ранее реализованные улучшения.\n- Избегай ненужного переписывания работающего кода.\n- Учитывай особенности моего оборудования.\n- Добавляй регрессионные тесты.\n- Проверяй взаимодействие изменённых компонентов.\n\nЕсли во время работы обнаружишь связанные проблемы, исправь их в рамках текущего этапа. Остальные внеси в ТЗ.\n\nПосле реализации выполни следующие шаги.\n1. Проведи тестирование.\n2. Проведи самопроверку внесённых изменений.\n3. Исправь обнаруженные регрессии.\n4. Собери рабочую версию программы.\n5. Обнови документацию и журнал изменений.\n6. Обнови docs/NEXT_STEPS.md, отметив выполненные задачи и указав следующий этап.\n\nНе останавливайся на составлении плана. Доведи текущий этап до рабочего и проверенного результата.\n\nВ конце предоставь краткий отчёт на русском языке. Git commit и push пока не выполняй."
+  ],
+  [
+    "Независимое ревью",
+    "Проверить последние изменения и найти возможные регрессии.",
+    "M2 12Q12-3 22 12Q12 27 2 12ZM9 12l2 2 4-4",
+    "Проведи независимое профессиональное ревью последних изменений программы.\n\nИзучи Git diff, последние коммиты, техническое задание и журнал изменений.\n\nПри проверке ответь на следующие вопросы.\n- Полностью ли выполнено техническое задание?\n- Действительно ли устранены исходные проблемы?\n- Не появились ли новые ошибки?\n- Не потеряна ли существующая функциональность?\n- Сохранена ли обратная совместимость?\n- Корректно ли обрабатываются исключительные ситуации?\n- Нет ли рисков потери данных?\n- Не ухудшилась ли производительность?\n- Достаточно ли тестов?\n- Соответствует ли документация реальному коду?\n\nНе принимай утверждения предыдущего разработчика за доказательство исправности. Проверяй реализацию непосредственно по исходному коду и по возможности воспроизводи проблемные сценарии.\n\nСоставь список замечаний по приоритетам. Для каждого замечания предложи конкретное решение.\n\nСохрани результаты в docs/CODE_REVIEW.md. На данном этапе код не изменяй."
+  ],
+  [
+    "Передача проекта",
+    "Подготовить документацию и стартовый промпт для нового чата.",
+    "M3 6h7l2 2h9v12H3zM8 14h8m-3-3 3 3-3 3",
+    "Подготовь проект к продолжению работы в новом чате, другой ИИ-модели или другим программистом.\n\nАктуализируй проектную документацию с учётом всех внесённых изменений. Создай или обнови следующие файлы.\n- AGENTS.md — инструкции для ИИ-разработчиков.\n- PROJECT_CONTEXT.md — архитектура и устройство программы.\n- docs/API_AND_CONFIG.md — API и конфигурация.\n- docs/RECENT_CHANGES.md — журнал изменений.\n- docs/NEXT_STEPS.md — актуальное ТЗ и дорожная карта.\n- docs/HANDOFF.md — краткая передача текущего состояния.\n\nВ HANDOFF.md укажи следующие сведения.\n1. Назначение и текущее состояние программы.\n2. Что уже реализовано и проверено.\n3. Что осталось незавершённым.\n4. Известные проблемы и ограничения.\n5. Важные архитектурные решения.\n6. Какие файлы изучить в первую очередь.\n7. Команды сборки и тестирования.\n8. Состояние Git и незакоммиченные изменения.\n9. Следующую конкретную задачу.\n10. Готовый стартовый промпт для нового чата.\n\nУстрани противоречия между документами. Не включай секреты и персональные данные.\n\nСделай HANDOFF.md компактным, чтобы следующий агент мог быстро войти в контекст с минимальным расходом токенов. Не начинай следующий этап разработки."
+  ],
+  [
+    "Сборка и Git push",
+    "Проверить проект, собрать релиз и отправить коммит в репозиторий.",
+    "M6 3a3 3 0 1 0 0 6 3 3 0 1 0 0-6M6 9v6m0 0a3 3 0 1 0 0 6 3 3 0 1 0 0-6m3 3q9 0 9-9m0 0a3 3 0 1 0 0-6 3 3 0 1 0 0 6",
+    "Подготовь текущие изменения программы к публикации в Git.\n\n1. Проверь состояние рабочего дерева и Git diff.\n2. Убедись, что все необходимые новые файлы учтены.\n3. Проверь отсутствие API-ключей, паролей, токенов, личных данных, пользовательских настроек, баз данных, моделей, временных файлов и лишних артефактов.\n4. Проверь корректность .gitignore.\n5. Выполни необходимые тесты и строгую проверку кода.\n6. Исправь обнаруженные ошибки текущих изменений.\n7. Собери рабочую release-версию программы.\n8. Проверь её запуск в безопасном изолированном окружении.\n9. Актуализируй документацию, журнал изменений и ТЗ.\n10. После успешных проверок создай содержательный Git commit с описанием изменений.\n11. Выполни git push в текущую отслеживаемую ветку существующего удалённого репозитория.\n12. Проверь успешность отправки и синхронизацию веток.\n\nНе включай посторонние изменения без проверки. Не используй force push и не удаляй чужие изменения. Не останавливай запущенную программу.\n\nВ конце сообщи хеш и ссылку на коммит, результаты тестирования, количество изменённых файлов, статус сборки и состояние синхронизации с удалённым репозиторием."
+  ],
+  [
+    "Экономичный режим",
+    "Пройти следующий этап ТЗ с минимальным расходом контекста.",
+    "M14 2L4 14h7l-1 8 10-13h-7z",
+    "Продолжай разработку по docs/NEXT_STEPS.md.\n\nИзучи AGENTS.md и только необходимые для текущего этапа разделы документации и исходного кода.\n\nНе повторяй полный аудит. Экономно расходуй контекст. Не перечитывай без необходимости большие файлы целиком.\n\nВыполни следующий незавершённый этап ТЗ. Самостоятельно реализуй, протестируй и проверь изменения. Собери рабочую версию программы.\n\nОбнови документацию, журнал изменений и план дальнейшей работы. Отметь выполненные задачи.\n\nПосле успешных проверок выполни Git commit и push.\n\nРаботай автономно. Задавай вопросы только при действительно существенной неопределённости или риске потери данных.\n\nВ конце предоставь краткий отчёт на русском языке."
+  ],
+  [
+    "Защита текущей работы",
+    "Проводить все проверки в копии, пока программа работает.",
+    "M12 2l8 3v6q0 7-8 11-8-4-8-11V5zM8 12l3 3 5-6",
+    "ВАЖНО! Сейчас программа запущена и выполняет полезную работу.\n\nНе останавливай, не перезапускай и не нарушай её работу. Не изменяй используемые ею базы данных, настройки, рабочие файлы и активные исполняемые файлы.\n\nДля сборки и тестирования используй изолированную копию проекта, временные данные и локальные имитаторы.\n\nНе создавай значительной нагрузки на CPU, GPU, RAM и VRAM, которая может помешать текущей задаче.\n\nЕсли задача предусматривает сборку, проверь её и оставь отдельно. Сообщи, как безопасно перейти на новую версию после завершения текущей работы."
+  ],
+  [
+    "Miko · Этап 2",
+    "Начать этап конфиденциальности с задачи 2.1 по ТЗ Miko-chan.",
+    "M3 12V3l6 4h6l6-4v9c0 4-4 7-9 9-5-2-9-5-9-9ZM7 12l2 1m8-1-2 1m-4 3h2",
+    "Продолжай работу по docs/NEXT_STEPS.md с этапа 2. Выполни его полностью, протестируй, обнови документацию, собери release, сделай commit и push. Экономь контекст, повторный аудит не нужен."
+  ]
+];
+const template=['main','dialog','#msg'].map(s=>document.querySelector(s).cloneNode(true));
+function start(win,mini=false){
+const document=win.document,navigator=win.navigator;
+const $=id=>document.getElementById(id);
+const safe=$('safe'), preview=$('preview'), area=$('text');
+const icon=d=>'<svg aria-hidden="true" viewBox="0 0 24 24"><path d="'+d+'"/></svg>';
+const copyLabel=icon('M11 9h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2ZM15 6V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h1')+'<span>Копировать</span>';
+const eye=icon('M2 12Q12-3 22 12Q12 27 2 12ZM9 12a3 3 0 1 0 6 0 3 3 0 1 0-6 0');
+let current=0,timer;
+function read(key){try{return localStorage.getItem('prompts.v1.'+key)}catch{return null}}
+function save(key,value){try{localStorage.setItem('prompts.v1.'+key,value)}catch{}}
+function theme(day){
+ document.documentElement.dataset.theme=day?'day':'night';
+ const label=day?'Тёмная тема':'Светлая тема';
+ $('theme').title=label;
+ $('theme').setAttribute('aria-label',label);
+ $('theme').innerHTML=icon(day?'M20 15A9 9 0 0 1 9 3a9 9 0 1 0 11 12Z':'M8 12a4 4 0 1 0 8 0 4 4 0 1 0-8 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1');
+}
+theme(read('theme')==='day');
+$('theme').onclick=()=>{theme(document.documentElement.dataset.theme!=='day');save('theme',document.documentElement.dataset.theme)};
+function layout(list){
+ if(mini)list=false;
+ document.body.classList.toggle('list',list);
+ $('cards').setAttribute('aria-pressed',!list);
+ $('list').setAttribute('aria-pressed',list);
+}
+layout(read('layout')==='list');
+for(const id of ['cards','list']) $(id).onclick=()=>{layout(id==='list');save('layout',id)};
+function withProtection(i){return safe.checked && i!==7}
+function content(i){return items[i][3]+(withProtection(i)?'\n\n'+items[7][3]:'')}
+function hint(){
+ $('hint').textContent=safe.checked?'К каждому промпту добавляется защита текущей работы из № 8.':'Включите, чтобы при копировании добавлять к тексту промпт № 8.';
+}
+safe.checked=read('protection')==='on';
+let floating,child;
+function setProtection(on){safe.checked=on;hint();if(preview.open)show(current)}
+safe.onchange=()=>{
+ hint();save('protection',safe.checked?'on':'off');
+ if(mini)mainUI.setProtection(safe.checked);
+ else child?.setProtection(safe.checked);
+};hint();
+if(!mini&&win.documentPictureInPicture?.requestWindow){
+ const open=$('float');
+ open.hidden=false;
+ open.onclick=async()=>{
+  if(floating&&!floating.closed){floating.close();return}
+  try{
+   floating=await win.documentPictureInPicture.requestWindow({width:395,height:585});
+   floating.addEventListener('pagehide',()=>{
+    child=null;floating=null;
+    open.setAttribute('aria-pressed','false');open.title='Открыть компактную панель поверх других окон';
+   },{once:true});
+   const doc=floating.document;
+   doc.documentElement.lang='ru';
+   doc.title='Мои промпты';
+   doc.head.append(document.querySelector('style').cloneNode(true));
+   doc.body.className='mini';
+   doc.body.replaceChildren(...template.map(el=>doc.importNode(el,true)));
+   child=start(floating,true);
+   child.setProtection(safe.checked);
+   child.theme(document.documentElement.dataset.theme==='day');
+   open.setAttribute('aria-pressed','true');open.title='Закрыть плавающую панель';
+  }catch{
+   if(floating&&!floating.closed)floating.close();
+   clearTimeout(timer);$('msg').textContent='Браузер не открыл панель. Попробуйте отдельное узкое окно.';
+   timer=setTimeout(()=>{$('msg').textContent=''},4200);
+  }
+ };
+ $('theme').addEventListener('click',()=>child?.theme(document.documentElement.dataset.theme==='day'));
+}
+function reset(btn){clearTimeout(btn.resetTimer);btn.innerHTML=copyLabel;btn.classList.remove('ok')}
+function show(i){
+ current=i;
+ $('title').textContent=items[i][0];
+ area.value=content(i);
+ $('help').textContent=area.value.length.toLocaleString('ru-RU')+' знаков'+(withProtection(i)?' · включая № 8':'');
+ reset($('full'));
+ if(!preview.open)preview.showModal();
+ area.scrollTop=0;
+}
+$('close').onclick=()=>preview.close();
+preview.onclick=e=>{if(e.target===preview){const b=preview.getBoundingClientRect();if(e.clientX<b.left||e.clientX>b.right||e.clientY<b.top||e.clientY>b.bottom)preview.close()}};
+$('full').onclick=()=>copy(current,$('full'));
+$('full').innerHTML=copyLabel;
+function legacyCopy(value,btn){
+ const field=document.createElement('textarea');
+ field.value=value;
+ field.style.cssText='position:fixed;left:0;top:0;opacity:0';
+ (preview.open?preview:document.body).append(field);
+ try{field.focus();field.select();field.setSelectionRange(0,value.length);return document.execCommand('copy')}
+ catch{return false}
+ finally{field.remove();btn.focus({preventScroll:true})}
+}
+async function copy(i,btn){
+ const value=content(i),extra=withProtection(i);
+ let ok=false;
+ try{if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(value);ok=true}}catch{}
+ if(!ok)ok=legacyCopy(value,btn);
+ if(!ok){show(i);area.focus();area.select();$('help').textContent='Текст выделен. Нажмите Ctrl + C.';return}
+ clearTimeout(btn.resetTimer);
+ btn.innerHTML=icon('M4 12l5 5L20 6')+'<span>Скопировано</span>';
+ btn.classList.add('ok');
+ btn.resetTimer=setTimeout(()=>reset(btn),1500);
+ clearTimeout(timer);
+ if(preview.open){$('help').textContent='Готово. Вставьте в чат через Ctrl + V.'}
+ else{$('msg').textContent='Скопировано · '+items[i][0]+(extra?' + № 8':'');timer=setTimeout(()=>{$('msg').textContent=''},1900)}
+}
+items.forEach(([name,desc,path],i)=>{
+ const a=document.createElement('article');
+ a.style.setProperty('--tone','var(--c'+(i+1)+')');
+ const git=[5,6,8].includes(i)?'<span class="tag" title="Промпт разрешает отправку коммита в удалённый репозиторий">Git push</span>':'';
+ a.innerHTML='<div class="entry"><span class="ico">'+icon(path)+'</span>'+git+'<span class="num">0'+(i+1)+'</span></div><div class="summary"><h2>'+name+'</h2><p>'+desc+'</p></div><div class="actions"><button class="view">'+eye+'<span>Текст</span></button><button class="copy">'+copyLabel+'</button></div>';
+ const [view,cp]=a.querySelectorAll('button');
+ view.title='Посмотреть текст · '+name;
+ cp.title='Копировать · '+name;
+ view.setAttribute('aria-label',view.title);
+ cp.setAttribute('aria-label',cp.title);
+ view.onclick=()=>show(i);
+ cp.onclick=()=>copy(i,cp);
+ if(mini&&git)a.querySelector('.summary').append(a.querySelector('.tag'));
+ $('grid').append(a)
+});
+return {setProtection,theme};
+}
+const mainUI=start(window);
+</script>
+</body></html>

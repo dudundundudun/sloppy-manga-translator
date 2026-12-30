@@ -114,6 +114,7 @@ pub fn ocr_candidates_to_redraw(
             crosses_strip_seam: c.crosses_strip_seam,
             sfx_protect_suggested: c.sfx_protect_suggested,
             art_class_hint: None,
+            seg_mask_b64: None,
         });
     }
     out

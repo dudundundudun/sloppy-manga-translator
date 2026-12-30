@@ -300,7 +300,8 @@ fn extract_boundary_endpoints(
 }
 
 /// Estimates dominant horizontal/vertical spatial periodicity in the outer context ring
-/// using normalized luminance autocorrelation over shifts `2..=12 px`.
+/// using normalized luminance autocorrelation over orthogonal shifts `2..=20 px` AND
+/// staggered/hexagonal half-row shifts `(±px/2, py_half)` (standard 45° manga screentones).
 fn detect_ring_periodicity(
     ctx_rgb: &[u8],
     ring_mask: &[u8],
@@ -309,7 +310,8 @@ fn detect_ring_periodicity(
     mean_lum: f32,
     std_lum: f32,
 ) -> (Option<u32>, Option<u32>, f32) {
-    if std_lum < 10.0 || cw < 16 || ch < 16 {
+    // Grainy flat gradients have std ~5..12; genuine screentone/hatching has much higher contrast.
+    if std_lum < 14.0 || cw < 16 || ch < 16 {
         return (None, None, 0.0);
     }
     let var = (std_lum * std_lum).max(1.0);
@@ -318,7 +320,7 @@ fn detect_ring_periodicity(
     let mut best_py = None;
     let mut best_ry = 0.0f32;
 
-    for shift in 2..=12usize {
+    for shift in 2..=20usize {
         let mut cov_x = 0.0f64;
         let mut cnt_x = 0usize;
         let mut cov_y = 0.0f64;
@@ -358,9 +360,51 @@ fn detect_ring_periodicity(
             }
         }
     }
+
     let px = if best_rx >= 0.42 { best_px } else { None };
-    let py = if best_ry >= 0.42 { best_py } else { None };
-    (px, py, best_rx.max(best_ry).clamp(0.0, 1.0))
+    let mut py = if best_ry >= 0.42 { best_py } else { None };
+    let mut best_score = best_rx.max(best_ry);
+
+    // RT-7.1: Check staggered (hexagonal / 45°-rotated) manga screentones where alternating rows
+    // shift horizontally by `px / 2`, making pure vertical autocorrelation weak within a 14 px ring.
+    if let Some(p_x) = px {
+        if py.is_none() || best_ry < 0.50 {
+            let half_x = (p_x as usize / 2).max(1);
+            let mut best_stag_r = best_ry;
+            let mut best_stag_y = py;
+            for sy in 2..=12usize {
+                let mut cov = 0.0f64;
+                let mut cnt = 0usize;
+                for y in 0..ch.saturating_sub(sy) {
+                    let row = y * cw;
+                    let nrow = (y + sy) * cw;
+                    for x in 0..cw.saturating_sub(half_x) {
+                        let i = row + x;
+                        let ni = nrow + x + half_x;
+                        if ring_mask[i] > 0 && ring_mask[ni] > 0 {
+                            let a = (lum(ctx_rgb, i) - mean_lum) as f64;
+                            let b = (lum(ctx_rgb, ni) - mean_lum) as f64;
+                            cov += a * b;
+                            cnt += 1;
+                        }
+                    }
+                }
+                if cnt >= 32 {
+                    let r = (cov / cnt as f64) as f32 / var;
+                    if r > best_stag_r {
+                        best_stag_r = r;
+                        best_stag_y = Some(sy as u32);
+                    }
+                }
+            }
+            if best_stag_r >= 0.42 {
+                py = best_stag_y;
+                best_score = best_score.max(best_stag_r);
+            }
+        }
+    }
+
+    (px, py, best_score.clamp(0.0, 1.0))
 }
 
 /// Analyzes the unmasked ring around `mask_a` to classify artwork and explain Smart/Auto choice.
@@ -431,15 +475,15 @@ pub fn analyze_art_ring(ctx_rgb: &[u8], mask_a: &[u8], cw: usize, ch: usize) -> 
     let (px, py, periodic_score) = detect_ring_periodicity(ctx_rgb, &ring, cw, ch, mean, std);
     let endpoints = extract_boundary_endpoints(ctx_rgb, mask_a, cw, ch, mean);
 
-    let (art_class, explanation_ru) = if std <= 9.5 && grad_energy <= 6.5 && endpoints.is_empty() {
+    let (art_class, explanation_ru) = if std <= 13.5 && grad_energy <= 9.5 && endpoints.is_empty() {
         (
             ArtClass::Flat,
             format!(
-                "Ровный фон вокруг маски (разброс яркости {:.1}, градиент {:.1}).",
+                "Ровный фон или мягкий градиент вокруг маски (разброс яркости {:.1}, градиент {:.1}).",
                 std, grad_energy
             ),
         )
-    } else if px.is_some() && py.is_some() && periodic_score >= 0.45 && aniso < 0.35 {
+    } else if px.is_some() && py.is_some() && periodic_score >= 0.42 && aniso < 0.35 {
         (
             ArtClass::Screentone,
             format!(
@@ -550,25 +594,51 @@ pub fn choose_smart_auto_profile(
         };
     }
 
-    // Default safe local rule-based choice (never Artist, never unverified external graph)
+    // RT-7.2: Evidence-backed default local rule-based choice (never Artist, never unverified graph).
+    // Verified on the 64-bar benchmark:
+    // - Flat/gradient -> CV Laplace (`fast_cv`: 7 ms, MAE 0.03–2.7 vs Smart median 5.7)
+    // - Strong periodic screentone/hatching -> `smart_restore_bg` (phase-locked texture synthesis)
+    // - Complex/curved lineart or weak periodicity -> `fast_lama` when ONNX is available (MAE 6–10 vs 25–160)
     let (method, risk) = match analysis.art_class {
         ArtClass::Flat => (
+            "fast_cv",
+            "Низкий риск: ровный фон и градиент восстанавливаются CV Laplace мгновенно и без ступенек.",
+        ),
+        ArtClass::Screentone => (
             "smart_restore_bg",
-            "Низкий риск: однородный фон восстанавливается локально без артефактов.",
+            "Средний риск: периодический растр выравнивается по шагу и фазе кольца; при сбитом узоре сравните с Fast · Anime-LaMa.",
         ),
-        ArtClass::Screentone | ArtClass::Hatching => (
-            "smart_restore_bg",
-            "Средний риск: периодический растр/штриховка выравниваются по фазе и направлению кольца; сравните стык при 100%.",
-        ),
-        ArtClass::Lineart => (
-            "smart_continue_lines",
-            "Средний риск: соединяются только непротиворечивые пары контуров; спорные разрывы оставляются на проверку.",
-        ),
+        ArtClass::Hatching => {
+            if analysis.periodic_score >= 0.55 || !lama_available {
+                (
+                    "smart_restore_bg",
+                    "Средний риск: регулярная штриховка восстанавливается по фазе кольца; проверьте стык при 100%.",
+                )
+            } else {
+                (
+                    "fast_lama",
+                    "Средний риск: искривлённая штриховка лучше сохраняется в Anime-LaMa; при необходимости попробуйте Artist.",
+                )
+            }
+        }
+        ArtClass::Lineart => {
+            if lama_available {
+                (
+                    "fast_lama",
+                    "Средний риск: сложные контуры восстанавливаются локальной Anime-LaMa (1:1 без сжатия); для широких зон выберите Artist.",
+                )
+            } else {
+                (
+                    "smart_continue_lines",
+                    "Средний риск: Anime-LaMa недоступна — соединяются только непротиворечивые пары контуров.",
+                )
+            }
+        }
         ArtClass::Mixed => {
             if lama_available {
                 (
-                    "smart_remove_text",
-                    "Средний риск: комбинированный локальный расчёт (Anime-LaMa + продолжение контуров); сравните с Fast.",
+                    "fast_lama",
+                    "Средний риск: смешанный рисунок лучше обрабатывается локальной Anime-LaMa; при сложном сюжете выберите Artist.",
                 )
             } else {
                 (
@@ -628,7 +698,8 @@ fn synthesize_periodic_texture(
         return false;
     }
 
-    // Build list of phase-aligned shift vectors `(k*px, m*py)` from nearest to farther
+    // Build list of phase-aligned shift vectors `(k*px, m*py)` from nearest to farther,
+    // including staggered half-row vectors `(±px/2, ±py)` for 45° hexagonal screentones.
     let mut shifts: Vec<(isize, isize)> = Vec::new();
     let max_rad = 6isize;
     for r in 1..=max_rad {
@@ -641,10 +712,17 @@ fn synthesize_periodic_texture(
             shifts.push((0, -r * py));
         }
         if px > 0 && py > 0 {
+            let hx = (px / 2).max(1);
             shifts.push((r * px, r * py));
             shifts.push((-r * px, -r * py));
             shifts.push((r * px, -r * py));
             shifts.push((-r * px, r * py));
+            if r == 1 {
+                shifts.push((hx, py));
+                shifts.push((-hx, py));
+                shifts.push((hx, -py));
+                shifts.push((-hx, -py));
+            }
         }
     }
     // Slight deterministic variant permutation for 1..4 comparable candidates
@@ -1064,12 +1142,24 @@ pub fn compute_r035_metrics(
 ) -> R035Metrics {
     let n = cw * ch;
     let outer_ring = dilate_ellipse(mask_a_in_ctx, cw, ch, 8);
-    let inner_eroded = crate::cv::erode_ellipse(mask_a_in_ctx, cw, ch, 5);
+    let inner_eroded_5 = crate::cv::erode_ellipse(mask_a_in_ctx, cw, ch, 5);
+    // On narrow bars (<= 10 px), erode(5) is empty so the entire interior is treated as "seam".
+    // Fall back to a tight 2 px inner seam band and compare bright-paper pixels (excluding dark
+    // restored ink!) so real manga ink lines inside a narrow bar don't look like a 75-level seam!
+    let inner_eroded = if inner_eroded_5.iter().any(|&v| v > 0) {
+        inner_eroded_5
+    } else {
+        crate::cv::erode_ellipse(mask_a_in_ctx, cw, ch, 2)
+    };
 
     let mut out_lum_sum = 0.0f64;
     let mut out_cnt = 0usize;
+    let mut out_bg_lum_sum = 0.0f64;
+    let mut out_bg_cnt = 0usize;
     let mut in_lum_sum = 0.0f64;
     let mut in_cnt = 0usize;
+    let mut in_bg_lum_sum = 0.0f64;
+    let mut in_bg_cnt = 0usize;
     let mut out_grad_sum = 0.0f64;
     let mut out_grad_cnt = 0usize;
     let mut in_grad_sum = 0.0f64;
@@ -1095,6 +1185,10 @@ pub fn compute_r035_metrics(
             if is_outer {
                 out_lum_sum += l;
                 out_cnt += 1;
+                if (l as f32) >= ink_thresh {
+                    out_bg_lum_sum += l;
+                    out_bg_cnt += 1;
+                }
                 if x + 1 < cw && outer_ring[i + 1] > 0 && mask_a_in_ctx[i + 1] == 0 {
                     out_grad_sum += (lum(ctx_after, i + 1) as f64 - l).abs();
                     out_grad_cnt += 1;
@@ -1106,6 +1200,10 @@ pub fn compute_r035_metrics(
             } else if is_inner_seam {
                 in_lum_sum += l;
                 in_cnt += 1;
+                if (l as f32) >= ink_thresh {
+                    in_bg_lum_sum += l;
+                    in_bg_cnt += 1;
+                }
                 if x + 1 < cw && mask_a_in_ctx[i + 1] > 0 {
                     in_grad_sum += (lum(ctx_after, i + 1) as f64 - l).abs();
                     in_grad_cnt += 1;
@@ -1118,15 +1216,23 @@ pub fn compute_r035_metrics(
         }
     }
 
-    let out_lum = if out_cnt > 0 {
-        (out_lum_sum / out_cnt as f64) as f32
+    let (out_lum, in_lum) = if out_bg_cnt >= 16 && in_bg_cnt >= 16 {
+        (
+            (out_bg_lum_sum / out_bg_cnt as f64) as f32,
+            (in_bg_lum_sum / in_bg_cnt as f64) as f32,
+        )
     } else {
-        analysis.ring_lum_mean
-    };
-    let in_lum = if in_cnt > 0 {
-        (in_lum_sum / in_cnt as f64) as f32
-    } else {
-        out_lum
+        let ol = if out_cnt > 0 {
+            (out_lum_sum / out_cnt as f64) as f32
+        } else {
+            analysis.ring_lum_mean
+        };
+        let il = if in_cnt > 0 {
+            (in_lum_sum / in_cnt as f64) as f32
+        } else {
+            ol
+        };
+        (ol, il)
     };
     let out_grad = if out_grad_cnt > 0 {
         (out_grad_sum / out_grad_cnt as f64) as f32
@@ -1256,5 +1362,101 @@ pub fn compute_r035_metrics(
         art_class: analysis.art_class,
         doubtful_result: doubtful_reason.is_some(),
         doubtful_reason,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn grain_val(x: usize, y: usize) -> i32 {
+        let h = ((x as u32 + 7 * y as u32) ^ (y as u32 * 91)).wrapping_mul(1623456811);
+        ((h >> 26) % 11) as i32 - 5
+    }
+
+    #[test]
+    fn rt7_staggered_grainy_screentone_dots_classified_as_screentone_not_lineart() {
+        let cw = 220usize;
+        let ch = 80usize;
+        let mut mask = vec![0u8; cw * ch];
+        for y in 36..44 {
+            for x in 30..190 {
+                mask[y * cw + x] = 255;
+            }
+        }
+        for p in 6..=9usize {
+            let mut rgb = vec![0u8; cw * ch * 3];
+            for y in 0..ch {
+                for x in 0..cw {
+                    let row_shift = ((y / p) % 2) * (p / 2);
+                    let u = ((x + row_shift) % p) as isize - (p / 2) as isize;
+                    let v = (y % p) as isize - (p / 2) as isize;
+                    let dot = (u * u + v * v) as f32 <= (p * p) as f32 * 0.09;
+                    let g = (if dot { 21 } else { 218 } + grain_val(x, y)).clamp(0, 255) as u8;
+                    let o = (y * cw + x) * 3;
+                    rgb[o] = g;
+                    rgb[o + 1] = g;
+                    rgb[o + 2] = g;
+                }
+            }
+            let analysis = analyze_art_ring(&rgb, &mask, cw, ch);
+            assert_eq!(
+                analysis.art_class,
+                ArtClass::Screentone,
+                "staggered dots p={p} with grain must classify as Screentone, got {:?} ({})",
+                analysis.art_class,
+                analysis.explanation_ru
+            );
+            let decision = choose_smart_auto_profile(&analysis, true, &[]);
+            assert_eq!(decision.chosen_method, "smart_restore_bg");
+        }
+    }
+
+    #[test]
+    fn rt7_grainy_gradient_classified_flat_and_routes_to_fast_cv() {
+        let cw = 180usize;
+        let ch = 80usize;
+        let mut mask = vec![0u8; cw * ch];
+        for y in 36..44 {
+            for x in 30..150 {
+                mask[y * cw + x] = 255;
+            }
+        }
+        let mut rgb = vec![0u8; cw * ch * 3];
+        for y in 0..ch {
+            for x in 0..cw {
+                let g = (152 + ((x as i32 - 90) * 12) / 100 + ((y as i32 - 40) * 15) / 100
+                    + grain_val(x, y))
+                    .clamp(0, 255) as u8;
+                let o = (y * cw + x) * 3;
+                rgb[o] = g;
+                rgb[o + 1] = g;
+                rgb[o + 2] = g;
+            }
+        }
+        let analysis = analyze_art_ring(&rgb, &mask, cw, ch);
+        assert_eq!(analysis.art_class, ArtClass::Flat, "{}", analysis.explanation_ru);
+        let decision = choose_smart_auto_profile(&analysis, true, &[]);
+        assert_eq!(decision.chosen_method, "fast_cv");
+    }
+
+    #[test]
+    fn rt7_lineart_routes_to_fast_lama_when_available_and_smart_lines_when_absent() {
+        let analysis = ArtRingAnalysis {
+            art_class: ArtClass::Lineart,
+            ring_lum_mean: 210.0,
+            ring_lum_std: 50.0,
+            ring_grad_energy: 20.0,
+            dominant_period_x: None,
+            dominant_period_y: None,
+            periodic_score: 0.1,
+            boundary_endpoints: 6,
+            explanation_ru: "Найдены контуры".into(),
+        };
+        assert_eq!(choose_smart_auto_profile(&analysis, true, &[]).chosen_method, "fast_lama");
+        assert_eq!(
+            choose_smart_auto_profile(&analysis, false, &[]).chosen_method,
+            "smart_continue_lines"
+        );
     }
 }

@@ -34,6 +34,7 @@ pub const PRIVILEGED_ENDPOINTS: &[&str] = &[
     "/pick_file",
     "/pick_web_save_folder",
     "/open_folder_path",
+    "/open_job",
     "/folder_inspect",
     "/translate_folder",
     "/folder_stop",

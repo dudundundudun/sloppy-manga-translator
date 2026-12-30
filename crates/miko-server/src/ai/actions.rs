@@ -23,7 +23,7 @@ use axum::{
 use miko_core::storage::operations::{ActionIntent, ActionState};
 use read::AuthorizedChapter;
 use registry::*;
-pub(super) use registry::{GlossaryChangeItem, GlossaryChangeOp};
+pub(super) use registry::{GlossaryChangeItem, GlossaryChangeOp, RestoreStrokeArg};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -605,6 +605,7 @@ pub(crate) async fn propose(
                     r_args.expected_revision,
                     r_args.mask_version,
                     &r_args.reason,
+                    &r_args.restore_strokes,
                 )
             })?;
         (pv, None, None, Vec::new(), Some(commit_payload), None, None)

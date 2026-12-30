@@ -170,9 +170,77 @@ pub(crate) struct ComfyRuntime {
     /// Tracks `(endpoint, checkpoint, resident_vram_mib)` left warm in ComfyUI VRAM cache
     /// so subsequent runs of the same checkpoint do not double-count ComfyUI's own weights.
     warm_checkpoint: Mutex<Option<(String, String, u64)>>,
+    /// Short-lived cache (90 s) for `/object_info` + `/models/checkpoints` probe per endpoint.
+    probe_cache: Mutex<HashMap<String, (Instant, transport::ComfyProbeReport)>>,
+    /// LRU-bounded cache (max 32 entries) for WD14 Tagger results per `(page, source_sha256, wd14_rect, model)`
+    /// so repeated retries on the same panel do not evict SDXL from VRAM!
+    wd14_cache: Mutex<HashMap<String, (Instant, String, String)>>,
+    /// Tracks the last Artist run `(signature, base_seed)` so identical retry clicks automatically
+    /// bump seed instead of burning 35 s on bit-identical SHA-256 duplicates.
+    last_artist_sig: Mutex<Option<(String, u64)>>,
 }
 
 impl ComfyRuntime {
+    pub(crate) fn cached_probe(&self, endpoint: &str) -> Option<transport::ComfyProbeReport> {
+        let now = Instant::now();
+        self.probe_cache.lock().ok().and_then(|g| {
+            g.get(endpoint)
+                .filter(|(ts, rep)| rep.reachable && now.duration_since(*ts) < Duration::from_secs(90))
+                .map(|(_, rep)| rep.clone())
+        })
+    }
+
+    pub(crate) fn store_probe(&self, endpoint: &str, report: &transport::ComfyProbeReport) {
+        if let Ok(mut g) = self.probe_cache.lock() {
+            if report.reachable {
+                g.insert(endpoint.to_string(), (Instant::now(), report.clone()));
+            } else {
+                g.remove(endpoint);
+            }
+        }
+    }
+
+    pub(crate) fn invalidate_probe(&self, endpoint: &str) {
+        if let Ok(mut g) = self.probe_cache.lock() {
+            g.remove(endpoint);
+        }
+    }
+
+    pub(crate) fn cached_wd14(&self, key: &str) -> Option<(String, String)> {
+        self.wd14_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.get(key).map(|(_, raw, cleaned)| (raw.clone(), cleaned.clone())))
+    }
+
+    pub(crate) fn store_wd14(&self, key: String, raw_tags: String, cleaned_tags: String) {
+        if let Ok(mut g) = self.wd14_cache.lock() {
+            if g.len() >= 32 && !g.contains_key(&key) {
+                if let Some(oldest) = g
+                    .iter()
+                    .min_by_key(|(_, (ts, _, _))| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    g.remove(&oldest);
+                }
+            }
+            g.insert(key, (Instant::now(), raw_tags, cleaned_tags));
+        }
+    }
+
+    pub(crate) fn dedup_or_bump_seed(&self, sig: &str, seed: u64) -> (u64, bool) {
+        if let Ok(mut g) = self.last_artist_sig.lock() {
+            if let Some((prev_sig, prev_seed)) = g.as_ref() {
+                if prev_sig == sig && *prev_seed == seed {
+                    let bumped = seed.wrapping_add(1009).max(1);
+                    *g = Some((sig.to_string(), bumped));
+                    return (bumped, true);
+                }
+            }
+            *g = Some((sig.to_string(), seed));
+        }
+        (seed, false)
+    }
     pub(crate) fn record_warm_checkpoint(
         &self,
         endpoint: &str,
@@ -366,11 +434,19 @@ fn gpu_sample_json(s: &miko_translator::gpu::Sample) -> Value {
 }
 
 pub(super) fn release_idle_onnx_engines(state: &AppState) {
-    if let Ok(mut g) = state.ocr_engine.try_lock() {
-        g.take();
-    }
-    if let Ok(mut g) = state.cleaner_engine.try_lock() {
-        g.take();
+    let ocr = state.ocr_engine.try_lock().ok().and_then(|mut g| g.take());
+    let cleaner = state
+        .cleaner_engine
+        .try_lock()
+        .ok()
+        .and_then(|mut g| g.take());
+    let censor = state
+        .censor_detector
+        .try_lock()
+        .ok()
+        .and_then(|mut g| g.take());
+    if ocr.is_some() || cleaner.is_some() || censor.is_some() {
+        miko_ort::drop_on_onnx_thread((ocr, cleaner, censor));
     }
 }
 
@@ -525,11 +601,14 @@ pub(crate) async fn check(
     let endpoint = resolve_loopback_endpoint(host, port)
         .await
         .map_err(|e| ActionError::msg(StatusCode::BAD_REQUEST, e))?;
+    let endpoint_key = endpoint.endpoint_key();
+    state.ai_sessions.comfy.invalidate_probe(&endpoint_key);
     let client = ComfyClient::new(endpoint)
         .map_err(|e| ActionError::msg(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let report = client
         .probe(REQUIRED_GRAPH_NODES, FORBIDDEN_NETWORK_NODES)
         .await;
+    state.ai_sessions.comfy.store_probe(&endpoint_key, &report);
     let unresolved = state.db.operations.unresolved_comfy_intent().ok().flatten();
     let calibrations = load_calibrations(&state.base_dir);
     let checkpoint_found =
@@ -856,8 +935,9 @@ struct ComfyStartRequest {
     expected_request_digest: Option<String>,
     #[serde(default)]
     operation_key: Option<String>,
-    /// Explicit acknowledgement of pre-transfer disclosure (MA-14.3).
-    consent_disclosure: bool,
+    /// Optional legacy field kept for backward-compatible JSON parsing (Rule 26).
+    #[serde(default, rename = "consent_disclosure")]
+    _consent_disclosure: bool,
 }
 
 pub(crate) async fn start(
@@ -872,12 +952,6 @@ pub(crate) async fn start(
         ));
     }
     let req: ComfyStartRequest = parse_strict_body(&body)?;
-    if !req.consent_disclosure {
-        return Err(ActionError::msg(
-            StatusCode::BAD_REQUEST,
-            "Требуется явное подтверждение передачи данных в локальный ComfyUI (consent_disclosure=true)",
-        ));
-    }
 
     // X13 idempotency check in FULL SQLite BEFORE consuming in-memory proposal!
     if let Some(op_key) = req
@@ -1673,8 +1747,9 @@ async fn run_comfy_job(
     }
 
     // Check execution status in history_entry
-    if history_entry["status"]["status_str"].as_str() == Some("error") {
-        let msg = "ComfyUI завершил выполнение графа с ошибкой".to_string();
+    if let Some(msg) =
+        transport::extract_comfy_history_error(&history_entry, &proposal.params.checkpoint)
+    {
         let _ = state.db.operations.update_comfy_stage(
             &intent_id,
             ComfyIntentStage::Failed,
@@ -1747,14 +1822,9 @@ async fn run_comfy_job(
         j.stage_label = stage_label_ru("downloading").into();
     });
 
+    let (exp_w, exp_h) = proposal.transform.expected_comfy_dims();
     let sanitized = match client
-        .download_and_sanitize_output(
-            out_fname,
-            out_sub,
-            out_type,
-            proposal.transform.padded_w,
-            proposal.transform.padded_h,
-        )
+        .download_and_sanitize_output(out_fname, out_sub, out_type, exp_w, exp_h)
         .await
     {
         Ok(s) => s,
@@ -2110,14 +2180,9 @@ pub(crate) async fn calibrate(
     let out_fname = img_meta["filename"].as_str().unwrap_or("");
     let out_sub = img_meta["subfolder"].as_str().unwrap_or("");
     let out_type = img_meta["type"].as_str().unwrap_or("");
+    let (cal_exp_w, cal_exp_h) = prep.transform.expected_comfy_dims();
     let sanitized = client
-        .download_and_sanitize_output(
-            out_fname,
-            out_sub,
-            out_type,
-            prep.transform.padded_w,
-            prep.transform.padded_h,
-        )
+        .download_and_sanitize_output(out_fname, out_sub, out_type, cal_exp_w, cal_exp_h)
         .await
         .map_err(|e| ActionError::msg(StatusCode::BAD_GATEWAY, e))?;
     let composed = compose_comfy_output(&base, &mask_a, &prep.transform, &sanitized.rgb, 2)

@@ -22,13 +22,15 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::Response,
 };
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use miko_cleaner::{
-    detect_visual_candidates, LocalMethodProfile, R035Metrics, RedrawCandidateRequest,
-    RedrawMaskInput, RedrawMethod, RustCleanerEngine, CLEAN_ALGO_VERSION,
+    detect_visual_candidates, estimate_rect_art_class_hint, LocalMethodProfile, R035Metrics,
+    RedrawCandidateRequest, RedrawMaskInput, RedrawMethod, RustCleanerEngine, CLEAN_ALGO_VERSION,
 };
 use miko_core::{
-    atomic::StagedFile, compute_rgb_pixels_sha256, suggested_sfx_exclusions, RedrawCandidate,
-    RedrawCandidateKind, RedrawCandidateState, TextBlock,
+    atomic::StagedFile, compute_rgb_pixels_sha256, make_redraw_candidate_id,
+    suggested_sfx_exclusions, RedrawCandidate, RedrawCandidateKind, RedrawCandidateState,
+    TextBlock,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -289,10 +291,15 @@ impl BatchGalleryJob {
     }
 }
 
+struct ScannedPage {
+    source_sha256: String,
+    candidates: Vec<RedrawCandidate>,
+}
+
 #[derive(Default)]
 pub(super) struct SmartSession {
     /// Per `(folder, lang, page)` candidate list with live edit/dismiss/protected_sfx state.
-    candidates: HashMap<(String, String, String), Vec<RedrawCandidate>>,
+    candidates: HashMap<(String, String, String), ScannedPage>,
     galleries: HashMap<String, Arc<BatchGalleryJob>>,
     gallery_order: VecDeque<String>,
 }
@@ -316,6 +323,7 @@ impl SmartSession {
     ) -> Option<&RedrawCandidate> {
         self.candidates
             .get(&(folder.to_string(), lang.to_string(), page.to_string()))?
+            .candidates
             .iter()
             .find(|c| c.id == candidate_id)
     }
@@ -383,6 +391,47 @@ struct CandidatesScanRequest {
     include_suggested_sfx_exclusions: bool,
 }
 
+const MAX_SEGMENT_PIXELS: usize = 1_500_000;
+
+/// A rectangle edit crops a page-space segmentation. It must never translate or
+/// scale the mask, even if the old and new rectangles have the same area.
+fn reframe_segmentation(mask: &str, old: [u32; 4], new: [u32; 4]) -> Option<String> {
+    let [ox, oy, ox1, oy1] = old.map(|n| n as usize);
+    let [nx, ny, nx1, ny1] = new.map(|n| n as usize);
+    let (left, top) = (ox.max(nx), oy.max(ny));
+    let (right, bottom) = (ox1.min(nx1), oy1.min(ny1));
+    if left >= right || top >= bottom {
+        return None;
+    }
+    let (ow, nw) = (ox1 - ox, nx1 - nx);
+    let len = nw.checked_mul(ny1 - ny)?;
+    if len > MAX_SEGMENT_PIXELS || ow.checked_mul(oy1 - oy)? > MAX_SEGMENT_PIXELS {
+        return None;
+    }
+    let original = BASE64.decode(mask).ok()?;
+    if original.len() != ow * (oy1 - oy) {
+        return None;
+    }
+    let mut clipped = vec![0; len];
+    let width = right - left;
+    for y in top..bottom {
+        let src = (y - oy) * ow + (left - ox);
+        let dst = (y - ny) * nw + (left - nx);
+        clipped[dst..dst + width].copy_from_slice(&original[src..src + width]);
+    }
+    clipped.contains(&255).then(|| BASE64.encode(clipped))
+}
+
+fn update_candidate_rect(candidate: &mut RedrawCandidate, rect: [u32; 4]) -> Option<()> {
+    if candidate.rect != rect {
+        if let Some(mask) = &candidate.seg_mask_b64 {
+            candidate.seg_mask_b64 = Some(reframe_segmentation(mask, candidate.rect, rect)?);
+        }
+        candidate.rect = rect;
+    }
+    Some(())
+}
+
 /// `POST /ai/redraw/candidates/scan` — scans a page for free text, large SFX, censor bars,
 /// mosaic, and scan defects without altering dialogue blocks or writing to disk (MA-12.1).
 pub(crate) async fn candidates_scan(
@@ -424,32 +473,140 @@ pub(crate) async fn candidates_scan(
         Vec::new()
     };
 
+    let t_scan = Instant::now();
+    let neural_ready = state.has_neural_censor_detector();
+    let st_scan = state.clone();
     let src_clone = src_p.clone();
-    let detected = tokio::task::spawn_blocking(move || -> Result<Vec<RedrawCandidate>, String> {
+    let (detected, neural_error) = tokio::task::spawn_blocking(move || {
         let rgb = image::open(&src_clone)
             .map_err(|e| format!("Ошибка декодирования страницы: {e}"))?
             .to_rgb8();
-        Ok(detect_visual_candidates(&rgb, &blocks, &manifest_cands))
+        let mut neural_cands: Vec<RedrawCandidate> = Vec::new();
+        let mut neural_error = None;
+        if neural_ready {
+            // ORT errors may contain model paths. Log only the error category.
+            let regions = st_scan
+                .detect_neural_censors(rgb.clone())
+                .unwrap_or_else(|error| {
+                    neural_error = Some(crate::resources::classify_error(&error).unwrap_or("onnx"));
+                    Vec::new()
+                });
+            for reg in regions {
+                let rw = reg.rect[2].saturating_sub(reg.rect[0]);
+                let rh = reg.rect[3].saturating_sub(reg.rect[1]);
+                let source = if reg.kind == RedrawCandidateKind::Mosaic {
+                    "yolo11_mosaic_seg"
+                } else {
+                    "yolo11_censor_seg"
+                };
+                if reg.rect[2] > pw
+                    || reg.rect[3] > ph
+                    || reg.mask_a.len() != (rw as usize) * (rh as usize)
+                    || reg.mask_a.len() > MAX_SEGMENT_PIXELS
+                    || !reg.mask_a.contains(&255)
+                {
+                    // Never offer the bounding box as a replacement for a missing mask.
+                    neural_error = Some("invalid_mask");
+                    continue;
+                }
+                let seg_mask_b64 = Some(BASE64.encode(&reg.mask_a));
+                let art_hint = estimate_rect_art_class_hint(&rgb, reg.rect);
+                let reason = if reg.kind == RedrawCandidateKind::Mosaic {
+                    format!(
+                        "Нейросеть нашла мозаику ({rw}×{rh} px, точность {:.0}%)",
+                        reg.confidence * 100.0
+                    )
+                } else if reg.bar_count > 1 {
+                    format!(
+                        "Нейросеть нашла цензуру: {} полосок ({rw}×{rh} px, рисунок между ними защищён)",
+                        reg.bar_count
+                    )
+                } else {
+                    format!(
+                        "Нейросеть нашла полосу цензуры ({rw}×{rh} px, точность {:.0}%)",
+                        reg.confidence * 100.0
+                    )
+                };
+                neural_cands.push(RedrawCandidate {
+                    id: make_redraw_candidate_id(reg.kind, source, reg.rect),
+                    kind: reg.kind,
+                    reason,
+                    source: source.to_string(),
+                    rect: reg.rect,
+                    state: RedrawCandidateState::Proposed,
+                    confidence: reg.confidence,
+                    ocr_text: None,
+                    requires_adult_manual_confirm: true,
+                    speculative_reconstruction: true,
+                    crosses_strip_seam: false,
+                    sfx_protect_suggested: false,
+                    art_class_hint: Some(art_hint),
+                    seg_mask_b64,
+                });
+            }
+        }
+        let cv_cands = detect_visual_candidates(&rgb, &blocks, &manifest_cands);
+        if neural_cands.is_empty() {
+            return Ok::<_, String>((cv_cands, neural_error));
+        }
+        let mut combined = neural_cands;
+        let neural_count = combined.len();
+        for c in cv_cands {
+            // Skip redundant CV censor/mosaic boxes that overlap a neural segmentation mask
+            let overlaps_neural = c.kind.is_restricted_occluded()
+                && combined[..neural_count].iter().any(|n| {
+                    let ix0 = n.rect[0].max(c.rect[0]);
+                    let iy0 = n.rect[1].max(c.rect[1]);
+                    let ix1 = n.rect[2].min(c.rect[2]);
+                    let iy1 = n.rect[3].min(c.rect[3]);
+                    ix1 > ix0 && iy1 > iy0
+                });
+            if !overlaps_neural {
+                combined.push(c);
+            }
+        }
+        Ok((combined, neural_error))
     })
     .await
     .map_err(|e| ActionError::msg(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(|e| ActionError::msg(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    // Merge with any existing user edits/dismissals in this tab session so dismissed masks stay dismissed
+    // Admission and inference may have waited behind another GPU job.
+    let live = resolve_scope(&state, &h, &req.conversation_id)?;
+    ensure_page_in_scope(&live, &page_name)?;
+    if live.src_dir != scope.src_dir || live.out_dir != scope.out_dir {
+        return Err(ActionError::status(StatusCode::CONFLICT));
+    }
+    let (_, _, _, live_sha) = validate_live_page_state(
+        &live.src_dir,
+        &live.out_dir,
+        &page_name,
+        req.expected_revision,
+    )?;
+    if live_sha != source_sha256 {
+        return Err(ActionError::msg(
+            StatusCode::CONFLICT,
+            "Исходник изменился во время поиска. Повторите сканирование.",
+        ));
+    }
+
+    // Candidate IDs contain geometry, not a source fingerprint.
     let merged = own_tab_session(&state, &h, &req.conversation_id, false, |session| {
         let key = (scope.folder.clone(), scope.lang.clone(), page_name.clone());
         let prev_list = session
             .smart
             .candidates
             .get(&key)
-            .cloned()
+            .filter(|p| p.source_sha256 == source_sha256)
+            .map(|p| p.candidates.as_slice())
             .unwrap_or_default();
         let mut out = Vec::with_capacity(detected.len() + prev_list.len());
         for mut c in detected {
             if let Some(prev) = prev_list.iter().find(|p| p.id == c.id) {
                 c.state = prev.state;
-                c.rect = prev.rect;
-                if prev.state == RedrawCandidateState::Edited {
+                if update_candidate_rect(&mut c, prev.rect).is_some()
+                    && prev.state == RedrawCandidateState::Edited
+                {
                     c.reason = prev.reason.clone();
                 }
             }
@@ -458,14 +615,51 @@ pub(crate) async fn candidates_scan(
         // Keep manually added candidates from session
         for prev in prev_list {
             if prev.source == "manual" && !out.iter().any(|c| c.id == prev.id) {
-                out.push(prev);
+                out.push(prev.clone());
             }
         }
-        session.smart.candidates.insert(key, out.clone());
+        session.smart.candidates.insert(
+            key,
+            ScannedPage {
+                source_sha256: source_sha256.clone(),
+                candidates: out.clone(),
+            },
+        );
         Ok(out)
     })?;
 
     let excls = suggested_sfx_exclusions(&merged, req.include_suggested_sfx_exclusions);
+    let neural_ran = neural_ready && neural_error.is_none();
+    if state.persist_config {
+        let neural_n = merged
+            .iter()
+            .filter(|c| c.source.starts_with("yolo11_"))
+            .count();
+        let censor_n = merged
+            .iter()
+            .filter(|c| c.kind.is_restricted_occluded())
+            .count();
+        let scan_ep = if neural_ran {
+            state.censor_detector_ep().unwrap_or_else(|| "onnx".to_string())
+        } else {
+            "cv_only".to_string()
+        };
+        crate::compat::append_log_to_disk(
+            &state.base_dir,
+            &format!(
+                "[Redraw/Scan] page={} ms={} ep={} neural_ready={} neural_ran={} neural_error={} neural_hits={} censor_total={} all_total={}",
+                page_name,
+                t_scan.elapsed().as_millis(),
+                scan_ep,
+                neural_ready,
+                neural_ran,
+                neural_error.unwrap_or("none"),
+                neural_n,
+                censor_n,
+                merged.len()
+            ),
+        );
+    }
     let mut counts = serde_json::Map::new();
     for k in [
         "free_text",
@@ -490,6 +684,9 @@ pub(crate) async fn candidates_scan(
             "candidates": merged,
             "counts_by_kind": counts,
             "suggested_sfx_exclusions": excls,
+            "neural_censor_detector_ready": neural_ran,
+            "neural_scan_ran": neural_ran,
+            "neural_scan_failed": neural_error.is_some(),
             "disk_writes": 0,
         }),
     ))
@@ -527,7 +724,7 @@ pub(crate) async fn candidates_update(
     let page_name = safe_page_key(&req.page)?.to_string();
     let scope = resolve_scope(&state, &h, &req.conversation_id)?;
     ensure_page_in_scope(&scope, &page_name)?;
-    let (src_p, _, _, _) = validate_live_page_state(
+    let (src_p, _, _, source_sha256) = validate_live_page_state(
         &scope.src_dir,
         &scope.out_dir,
         &page_name,
@@ -535,15 +732,26 @@ pub(crate) async fn candidates_update(
     )?;
     let (pw, ph) = check_image_bounds(&src_p)?;
 
-    let (updated, all_cands) =
-        own_tab_session(&state, &h, &req.conversation_id, false, |session| {
+    let (updated, all_cands) = own_tab_session(
+        &state,
+        &h,
+        &req.conversation_id,
+        false,
+        |session| {
             let key = (scope.folder.clone(), scope.lang.clone(), page_name.clone());
-            let list = session.smart.candidates.get_mut(&key).ok_or_else(|| {
+            let scan = session.smart.candidates.get_mut(&key).ok_or_else(|| {
                 ActionError::msg(
                     StatusCode::NOT_FOUND,
                     "Список кандидатов страницы не найден — выполните сканирование",
                 )
             })?;
+            if scan.source_sha256 != source_sha256 {
+                return Err(ActionError::msg(
+                    StatusCode::CONFLICT,
+                    "Исходник изменился. Повторите сканирование.",
+                ));
+            }
+            let list = &mut scan.candidates;
             let item = list
                 .iter_mut()
                 .find(|c| c.id == req.candidate_id)
@@ -555,7 +763,12 @@ pub(crate) async fn candidates_update(
                         format!("Новая область {nr:?} выходит за пределы страницы {pw}×{ph}"),
                     ));
                 }
-                item.rect = nr;
+                update_candidate_rect(item, nr).ok_or_else(|| {
+                    ActionError::msg(
+                        StatusCode::BAD_REQUEST,
+                        "Новая рамка слишком велика или не содержит пикселей маски. Уточните выделение.",
+                    )
+                })?;
                 if req.state.is_none() {
                     item.state = RedrawCandidateState::Edited;
                 }
@@ -571,7 +784,8 @@ pub(crate) async fn candidates_update(
             }
             let cloned = item.clone();
             Ok((cloned, list.clone()))
-        })?;
+        },
+    )?;
 
     let excls = suggested_sfx_exclusions(&all_cands, false);
     Ok(no_store_json(
@@ -1284,6 +1498,15 @@ async fn run_gallery_job(
                 has_holes: false,
                 page_width: pw,
                 page_height: ph,
+                auto_prompt_used: None,
+                fooocus_inpaint_used: false,
+                effective_denoise: None,
+                prep_mode: None,
+                context_crop_rect: None,
+                vpred_used: false,
+                lanpaint_used: false,
+                controlnet_used: None,
+                loras_used: Vec::new(),
             }),
         });
 
@@ -1424,4 +1647,32 @@ pub(crate) async fn gallery_cancel(
             "disk_writes": 0,
         }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_mask_stays_at_original_page_coordinates_after_rect_edit() {
+        let bars = BASE64.encode([255, 255, 255, 0, 0, 0, 255, 255, 255]);
+        let old = [10, 20, 13, 23];
+        let shifted = reframe_segmentation(&bars, old, [11, 20, 14, 23]).unwrap();
+        assert_eq!(
+            BASE64.decode(shifted).unwrap(),
+            [255, 255, 0, 0, 0, 0, 255, 255, 0]
+        );
+        let cropped = reframe_segmentation(&bars, old, [9, 21, 12, 23]).unwrap();
+        assert_eq!(BASE64.decode(cropped).unwrap(), [0, 0, 0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn candidate_mask_rejects_empty_invalid_or_oversized_edits() {
+        let old = [10, 20, 12, 22];
+        let mask = BASE64.encode([255, 0, 255, 0]);
+        assert!(reframe_segmentation(&mask, old, [11, 20, 12, 22]).is_none());
+        assert!(reframe_segmentation(&mask, old, [12, 20, 14, 22]).is_none());
+        assert!(reframe_segmentation(&mask, old, [0, 0, 2000, 2000]).is_none());
+        assert!(reframe_segmentation(&BASE64.encode([255]), old, old).is_none());
+    }
 }

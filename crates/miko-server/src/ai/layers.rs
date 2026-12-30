@@ -680,6 +680,19 @@ pub(crate) async fn restore_revision(
         let encoded = store::encode(&dest_clone, &rendered_rgb)?;
         let version = store::publish(&src_clone, &dest_clone, expected, &source_stamp, page, &encoded)?;
         store::mirror(&st_clone, &src_clone, &lang_clone, &source_stamp, &blocks);
+        if st_clone.persist_config {
+            crate::compat::append_log_to_disk(
+                &st_clone.base_dir,
+                &format!(
+                    "[Redraw] RESTORE page={} rev={}->{} target={} layers={}",
+                    page_name,
+                    expected,
+                    version["revision"].as_u64().unwrap_or(0),
+                    req.target_revision,
+                    prepared.layers_applied
+                ),
+            );
+        }
         let preview = encode_rgb_to_data_url(&rendered_rgb, "png").ok();
         let _ = file_stamp_ns(&src_clone);
         Ok(json!({

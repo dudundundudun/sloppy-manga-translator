@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod censor_seg;
 pub mod cv;
 pub mod disk_cache;
 pub mod engine;
@@ -10,6 +11,7 @@ pub mod upscale;
 pub use cache::{
     compute_clean_state_hash, compute_clean_state_hash_opts, compute_clean_state_hash_v2,
 };
+pub use censor_seg::{cluster_nearby_censor_regions, CensorSegDetector, CensorSegRegion};
 pub use cv::{
     blend_candidate_strict_a, compute_rgb_median_and_std, connected_components,
     detect_interior_holes, detect_visual_candidates, dilate_ellipse, distance_transform_l2,

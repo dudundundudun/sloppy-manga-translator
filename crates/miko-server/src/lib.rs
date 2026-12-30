@@ -29,7 +29,7 @@ pub const EMBEDDED_MASCOT_FOX_SPRITES_PNG: &[u8] =
 pub const EMBEDDED_CONFIG_EXAMPLE_JSON: &str = include_str!("../../../config.example.json");
 
 use axum::body::Body;
-use axum::extract::{Query, Request, State};
+use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -62,6 +62,16 @@ use tokio::sync::{watch, Notify};
 
 pub const APP_VERSION_RS: &str = env!("CARGO_PKG_VERSION");
 
+#[derive(Clone, Debug)]
+struct OpenJobRecord {
+    source_dir: PathBuf,
+    target_lang: String,
+    revision: String,
+    request_id: String,
+    status: String,
+    created_at: Instant,
+}
+
 pub struct AppState {
     ai_sessions: ai::Sessions,
     pub base_dir: PathBuf,
@@ -77,6 +87,7 @@ pub struct AppState {
     pub download_slot: Arc<tokio::sync::Mutex<()>>,
     pub folder_slot: Arc<tokio::sync::Mutex<()>>,
     web_jobs: web_jobs::Registry,
+    open_jobs: Mutex<std::collections::HashMap<String, OpenJobRecord>>,
     pub folder_tx: watch::Sender<u64>,
     pub allowed_roots: AllowedRoots,
     pub available_fonts: RwLock<Vec<FontInfo>>,
@@ -88,6 +99,7 @@ pub struct AppState {
     pub llamacpp_install_state: RwLock<llm_hub::LlamaInstallProgress>,
     pub ocr_engine: Arc<Mutex<Option<RustOcrEngine>>>,
     pub cleaner_engine: Arc<Mutex<Option<RustCleanerEngine>>>,
+    pub censor_detector: Arc<Mutex<Option<miko_cleaner::CensorSegDetector>>>,
     pub translator: Arc<RustTranslator>,
     pub renderer: Arc<RustRendererEngine>,
     pub folder_stop_flag: Arc<AtomicBool>,
@@ -145,6 +157,7 @@ impl AppState {
             download_slot: Default::default(),
             folder_slot: Arc::new(tokio::sync::Mutex::new(())),
             web_jobs: Default::default(),
+            open_jobs: Default::default(),
             folder_tx,
             allowed_roots,
             available_fonts: RwLock::new(fonts),
@@ -156,6 +169,7 @@ impl AppState {
             llamacpp_install_state: RwLock::new(llm_hub::LlamaInstallProgress::default()),
             ocr_engine: Default::default(),
             cleaner_engine: Default::default(),
+            censor_detector: Default::default(),
             translator,
             renderer,
             folder_stop_flag: Arc::new(AtomicBool::new(false)),
@@ -205,6 +219,7 @@ impl AppState {
             download_slot: Default::default(),
             folder_slot: Arc::new(tokio::sync::Mutex::new(())),
             web_jobs: Default::default(),
+            open_jobs: Default::default(),
             folder_tx,
             allowed_roots,
             available_fonts: RwLock::new(fonts),
@@ -216,6 +231,7 @@ impl AppState {
             llamacpp_install_state: RwLock::new(llm_hub::LlamaInstallProgress::default()),
             ocr_engine: Default::default(),
             cleaner_engine: Default::default(),
+            censor_detector: Default::default(),
             translator,
             renderer,
             folder_stop_flag: Arc::new(AtomicBool::new(false)),
@@ -471,6 +487,7 @@ struct HealthResponse {
     available_fonts: Vec<FontInfo>,
     font_status: Value,
     folder_job: FolderJobState,
+    open_job_v1: bool,
 }
 
 fn build_ui_model_entries(
@@ -712,6 +729,7 @@ async fn health_check(State(state): State<Arc<AppState>>) -> Json<HealthResponse
         available_fonts: fonts,
         font_status,
         folder_job: job,
+        open_job_v1: true,
     })
 }
 
@@ -2119,6 +2137,212 @@ async fn shutdown_server(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({"status": "shutting_down"}))
 }
 
+#[derive(Debug, Deserialize)]
+struct CreateOpenJobPayload {
+    folder_path: String,
+    #[serde(default)]
+    target_lang: Option<String>,
+    #[serde(default)]
+    revision: Option<String>,
+    #[serde(default)]
+    request_id: Option<String>,
+}
+
+const OPEN_JOB_TTL: Duration = Duration::from_secs(600);
+
+fn normalize_open_job_lang(raw: Option<&str>) -> String {
+    match raw.unwrap_or("ru").trim().to_ascii_lowercase().as_str() {
+        "en" => "en".to_string(),
+        "romaji" => "romaji".to_string(),
+        _ => "ru".to_string(),
+    }
+}
+
+fn is_valid_open_job_token(token: &str) -> bool {
+    let len = token.len();
+    (32..=128).contains(&len)
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+async fn create_open_job(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<CreateOpenJobPayload>,
+) -> Response {
+    let cleaned = payload
+        .folder_path
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim();
+    if cleaned.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"detail": "Не указан путь к папке с мангой"})),
+        )
+            .into_response();
+    }
+    if let Err(err) = reject_unc_path(Some(cleaned), "folder_path") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"detail": err.to_string()})),
+        )
+            .into_response();
+    }
+    let mut raw_dir = PathBuf::from(cleaned);
+    if raw_dir.is_file() {
+        if let Some(parent) = raw_dir.parent() {
+            raw_dir = parent.to_path_buf();
+        }
+    }
+    let src_dir = folder_job::unwrap_source_folder(&raw_dir);
+    if !src_dir.is_dir() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"detail": format!("Папка не найдена: {}", src_dir.display())})),
+        )
+            .into_response();
+    }
+    if let Err(err) = state.allowed_roots.register_root(&src_dir) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"detail": err.to_string()})),
+        )
+            .into_response();
+    }
+    if raw_dir != src_dir && raw_dir.is_dir() {
+        let _ = state.allowed_roots.register_root(&raw_dir);
+    }
+
+    let mut rand_bytes = [0u8; 24];
+    if let Err(err) = getrandom::fill(&mut rand_bytes) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"detail": format!("Не удалось сгенерировать токен: {err}")})),
+        )
+            .into_response();
+    }
+    let token = hex::encode(rand_bytes);
+    let target_lang = normalize_open_job_lang(payload.target_lang.as_deref());
+    let revision = payload.revision.unwrap_or_default().trim().to_string();
+    let request_id = payload.request_id.unwrap_or_default().trim().to_string();
+
+    if let Ok(mut guard) = state.open_jobs.lock() {
+        guard.retain(|_, rec| rec.created_at.elapsed() <= OPEN_JOB_TTL);
+        if guard.len() >= 64 {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, rec)| rec.created_at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            token.clone(),
+            OpenJobRecord {
+                source_dir: src_dir,
+                target_lang,
+                revision,
+                request_id: request_id.clone(),
+                status: "pending".to_string(),
+                created_at: Instant::now(),
+            },
+        );
+    }
+
+    Json(json!({
+        "status": "created",
+        "single_use": true,
+        "token": token,
+        "request_id": request_id,
+    }))
+    .into_response()
+}
+
+async fn get_open_job_status(
+    State(state): State<Arc<AppState>>,
+    AxumPath(token): AxumPath<String>,
+) -> Response {
+    if !is_valid_open_job_token(&token) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"detail": "Недопустимый токен открытия"})),
+        )
+            .into_response();
+    }
+    let record = match state.open_jobs.lock() {
+        Ok(mut guard) => {
+            guard.retain(|_, rec| rec.created_at.elapsed() <= OPEN_JOB_TTL);
+            guard.get(&token).cloned()
+        }
+        Err(_) => None,
+    };
+    let Some(rec) = record else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"detail": "Токен открытия не найден или истёк"})),
+        )
+            .into_response();
+    };
+    Json(json!({
+        "status": rec.status,
+        "request_id": rec.request_id,
+        "target_lang": rec.target_lang,
+        "revision": rec.revision,
+        "source_dir": rec.source_dir.to_string_lossy(),
+    }))
+    .into_response()
+}
+
+async fn consume_open_job(
+    State(state): State<Arc<AppState>>,
+    AxumPath(token): AxumPath<String>,
+) -> Response {
+    if !is_valid_open_job_token(&token) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"detail": "Недопустимый токен открытия"})),
+        )
+            .into_response();
+    }
+    let consumed = match state.open_jobs.lock() {
+        Ok(mut guard) => {
+            guard.retain(|_, rec| rec.created_at.elapsed() <= OPEN_JOB_TTL);
+            match guard.get_mut(&token) {
+                None => Err((StatusCode::NOT_FOUND, "Ссылка открытия устарела или не найдена")),
+                Some(rec) if rec.status != "pending" => {
+                    Err((StatusCode::GONE, "Ссылка открытия уже использована"))
+                }
+                Some(rec) => {
+                    rec.status = "opened".to_string();
+                    Ok((rec.source_dir.clone(), rec.target_lang.clone()))
+                }
+            }
+        }
+        Err(_) => Err((StatusCode::INTERNAL_SERVER_ERROR, "Внутренняя ошибка состояния")),
+    };
+    let (source_dir, target_lang) = match consumed {
+        Ok(pair) => pair,
+        Err((code, msg)) => return (code, Json(json!({"detail": msg}))).into_response(),
+    };
+    if let Err(err) = state.allowed_roots.register_root(&source_dir) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"detail": err.to_string()})),
+        )
+            .into_response();
+    }
+    Json(folder_index::inspect_folder(
+        &state,
+        &source_dir,
+        &target_lang,
+        true,
+    ))
+    .into_response()
+}
+
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(serve_ui))
@@ -2509,6 +2733,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/local_image", get(studio::local_image))
         .route("/folder_inspect", post(folder_job::folder_inspect))
         .route("/open_folder_path", post(folder_job::open_folder_path))
+        .route(
+            "/open_job",
+            post(create_open_job).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route("/open_job/:token", get(get_open_job_status))
+        .route("/open_job/:token/consume", post(consume_open_job))
         .route("/pick_folder", post(folder_job::pick_folder))
         .route("/pick_file", post(folder_job::pick_file))
         .route(
@@ -2693,5 +2923,164 @@ mod ui_model_list_tests {
             env!("CARGO_PKG_VERSION"),
             default_job.message
         );
+    }
+
+    #[tokio::test]
+    async fn open_job_lifecycle_single_use_and_health_flag() {
+        use axum::http::Method;
+        use tower::ServiceExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "miko-open-job-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let manga_dir = tmp.join("[Author] Sample Manga");
+        std::fs::create_dir_all(&manga_dir).unwrap();
+        let img = image::RgbImage::from_pixel(16, 16, image::Rgb([200, 100, 50]));
+        img.save(manga_dir.join("001.png")).unwrap();
+
+        let state = AppState::init_in_memory(tmp.clone()).unwrap();
+        let app = build_router(state);
+
+        // 1) /health advertises open_job_v1 = true
+        let h_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/health")
+                    .header("host", "127.0.0.1:8000")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(h_res.status(), StatusCode::OK);
+        let h_bytes = axum::body::to_bytes(h_res.into_body(), 4 << 20)
+            .await
+            .unwrap();
+        let h_json: Value = serde_json::from_slice(&h_bytes).unwrap();
+        assert_eq!(h_json["open_job_v1"], true);
+
+        // 2) POST /open_job creates a single-use token
+        let create_body = serde_json::to_vec(&json!({
+            "folder_path": manga_dir.to_string_lossy(),
+            "target_lang": "ru",
+            "revision": "rev-123",
+            "request_id": "req-abc"
+        }))
+        .unwrap();
+        let c_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/open_job")
+                    .header("host", "127.0.0.1:8000")
+                    .header("content-type", "application/json")
+                    .body(Body::from(create_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(c_res.status(), StatusCode::OK);
+        let c_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(c_res.into_body(), 1 << 20)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(c_json["status"], "created");
+        assert_eq!(c_json["single_use"], true);
+        assert_eq!(c_json["request_id"], "req-abc");
+        let token = c_json["token"].as_str().unwrap().to_string();
+        assert!(token.len() >= 32);
+
+        // 3) GET /open_job/:token reports pending before consume
+        let s1_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/open_job/{token}"))
+                    .header("host", "127.0.0.1:8000")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(s1_res.status(), StatusCode::OK);
+        let s1_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(s1_res.into_body(), 1 << 20)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(s1_json["status"], "pending");
+        assert_eq!(s1_json["target_lang"], "ru");
+
+        // 4) POST /open_job/:token/consume returns inspected folder & marks opened
+        let cons_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/open_job/{token}/consume"))
+                    .header("host", "127.0.0.1:8000")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cons_res.status(), StatusCode::OK);
+        let cons_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(cons_res.into_body(), 1 << 20)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cons_json["status"], "ok");
+        assert_eq!(cons_json["total_pages"], 1);
+        assert_eq!(cons_json["target_lang"], "ru");
+
+        // 5) GET /open_job/:token now reports opened, and second consume returns 410 Gone
+        let s2_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/open_job/{token}"))
+                    .header("host", "127.0.0.1:8000")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(s2_res.status(), StatusCode::OK);
+        let s2_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(s2_res.into_body(), 1 << 20)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(s2_json["status"], "opened");
+
+        let cons2_res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/open_job/{token}/consume"))
+                    .header("host", "127.0.0.1:8000")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cons2_res.status(), StatusCode::GONE);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

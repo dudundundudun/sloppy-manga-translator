@@ -132,6 +132,36 @@ pub(crate) struct ComfyProbeReport {
     pub targeted_interrupt_supported: bool,
     pub targeted_interrupt_reason: String,
     pub compatible_for_sdxl_inpaint: bool,
+    #[serde(default)]
+    pub has_differential_diffusion: bool,
+    #[serde(default)]
+    pub has_clip_set_last_layer: bool,
+    #[serde(default)]
+    pub has_fooocus_inpaint: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fooocus_head_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fooocus_patch_file: Option<String>,
+    #[serde(default)]
+    pub has_wd14_tagger: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wd14_tagger_model: Option<String>,
+    #[serde(default)]
+    pub has_lora_loader: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loras: Vec<String>,
+    #[serde(default)]
+    pub has_model_sampling_discrete: bool,
+    #[serde(default)]
+    pub has_controlnet: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_controlnet_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineart_controlnet_model: Option<String>,
+    #[serde(default)]
+    pub has_lanpaint_ksampler: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vae_decode_tiled_keys: Option<Vec<String>>,
     pub limitations: Vec<String>,
     pub error: Option<String>,
 }
@@ -256,6 +286,21 @@ impl ComfyClient {
                     targeted_interrupt_supported: false,
                     targeted_interrupt_reason: "Сервис недоступен".into(),
                     compatible_for_sdxl_inpaint: false,
+                    has_differential_diffusion: false,
+                    has_clip_set_last_layer: false,
+                    has_fooocus_inpaint: false,
+                    fooocus_head_file: None,
+                    fooocus_patch_file: None,
+                    has_wd14_tagger: false,
+                    wd14_tagger_model: None,
+                    has_lora_loader: false,
+                    loras: Vec::new(),
+                    has_model_sampling_discrete: false,
+                    has_controlnet: false,
+                    tile_controlnet_model: None,
+                    lineart_controlnet_model: None,
+                    has_lanpaint_ksampler: false,
+                    vae_decode_tiled_keys: None,
                     limitations,
                     error: Some(err),
                 };
@@ -282,13 +327,75 @@ impl ComfyClient {
             );
         }
 
-        // Check /object_info for required nodes and forbidden network nodes
+        // Check /object_info for required nodes, optional quality nodes, and forbidden network nodes
         let mut present = Vec::new();
         let mut missing = Vec::new();
         let mut net_nodes = Vec::new();
         let mut fallback_ckpts: Vec<String> = Vec::new();
+        let mut has_diff_diff = false;
+        let mut has_clip_skip = false;
+        let mut fooocus_head_file: Option<String> = None;
+        let mut fooocus_patch_file: Option<String> = None;
+        let mut has_fooocus_inpaint = false;
+        let mut wd14_tagger_model: Option<String> = None;
+        let mut has_wd14_tagger = false;
+        let mut has_lora_loader = false;
+        let mut loras: Vec<String> = Vec::new();
+        let mut has_model_sampling_discrete = false;
+        let mut has_controlnet = false;
+        let mut tile_controlnet_model: Option<String> = None;
+        let mut lineart_controlnet_model: Option<String> = None;
+        let mut has_lanpaint_ksampler = false;
+        let mut vae_decode_tiled_keys: Option<Vec<String>> = None;
         match self.get_json_checked("/object_info", 8).await {
             Ok(Value::Object(map)) => {
+                has_diff_diff = map.contains_key("DifferentialDiffusion");
+                has_clip_skip = map.contains_key("CLIPSetLastLayer");
+                has_model_sampling_discrete = map.contains_key("ModelSamplingDiscrete");
+                if let Some(lora_node) = map.get("LoraLoader") {
+                    has_lora_loader = true;
+                    for s in extract_combo_options(&lora_node["input"]["required"]["lora_name"]) {
+                        if miko_core::validate_comfyui_checkpoint_id(&s).is_ok() {
+                            loras.push(s);
+                        }
+                    }
+                }
+                if map.contains_key("ControlNetApplyAdvanced") {
+                    if let Some(cn_node) = map.get("ControlNetLoader") {
+                        has_controlnet = true;
+                        let cn_opts: Vec<String> =
+                            extract_combo_options(&cn_node["input"]["required"]["control_net_name"])
+                                .into_iter()
+                                .filter(|s| miko_core::validate_comfyui_checkpoint_id(s).is_ok())
+                                .collect();
+                        tile_controlnet_model = pick_tile_controlnet(&cn_opts);
+                        lineart_controlnet_model = pick_lineart_controlnet(&cn_opts);
+                    }
+                }
+                if let Some(lp_node) = map.get("LanPaint_KSampler") {
+                    has_lanpaint_ksampler = lanpaint_ksampler_schema_compatible(lp_node);
+                }
+                if let Some(vt_node) = map.get("VAEDecodeTiled") {
+                    vae_decode_tiled_keys = extract_vae_decode_tiled_keys(vt_node);
+                }
+                if map.contains_key("INPAINT_LoadFooocusInpaint")
+                    && map.contains_key("INPAINT_ApplyFooocusInpaint")
+                    && map.contains_key("INPAINT_VAEEncodeInpaintConditioning")
+                {
+                    if let Some(node) = map.get("INPAINT_LoadFooocusInpaint") {
+                        let head_opts = extract_combo_options(&node["input"]["required"]["head"]);
+                        let patch_opts = extract_combo_options(&node["input"]["required"]["patch"]);
+                        fooocus_head_file = pick_fooocus_head_file(&head_opts);
+                        fooocus_patch_file = pick_fooocus_patch_file(&patch_opts);
+                        has_fooocus_inpaint =
+                            fooocus_head_file.is_some() && fooocus_patch_file.is_some();
+                    }
+                }
+                if let Some(wd_node) = map.get("WD14Tagger|pysssss") {
+                    let wd_opts = extract_combo_options(&wd_node["input"]["required"]["model"]);
+                    wd14_tagger_model = pick_wd14_model(&wd_opts);
+                    has_wd14_tagger = wd14_tagger_model.is_some();
+                }
                 for &rn in required_nodes {
                     if map.contains_key(rn) {
                         present.push(rn.to_string());
@@ -301,15 +408,10 @@ impl ComfyClient {
                         net_nodes.push(fn_node.to_string());
                     }
                 }
-                if let Some(arr) = map
-                    .get("CheckpointLoaderSimple")
-                    .and_then(|n| n["input"]["required"]["ckpt_name"][0].as_array())
-                {
-                    for item in arr {
-                        if let Some(s) = item.as_str() {
-                            if miko_core::validate_comfyui_checkpoint_id(s).is_ok() {
-                                fallback_ckpts.push(s.to_string());
-                            }
+                if let Some(node) = map.get("CheckpointLoaderSimple") {
+                    for s in extract_combo_options(&node["input"]["required"]["ckpt_name"]) {
+                        if miko_core::validate_comfyui_checkpoint_id(&s).is_ok() {
+                            fallback_ckpts.push(s);
                         }
                     }
                 }
@@ -377,6 +479,21 @@ impl ComfyClient {
             targeted_interrupt_supported: targeted_supported,
             targeted_interrupt_reason: targeted_reason,
             compatible_for_sdxl_inpaint: compatible,
+            has_differential_diffusion: has_diff_diff,
+            has_clip_set_last_layer: has_clip_skip,
+            has_fooocus_inpaint,
+            fooocus_head_file,
+            fooocus_patch_file,
+            has_wd14_tagger,
+            wd14_tagger_model,
+            has_lora_loader,
+            loras,
+            has_model_sampling_discrete,
+            has_controlnet,
+            tile_controlnet_model,
+            lineart_controlnet_model,
+            has_lanpaint_ksampler,
+            vae_decode_tiled_keys,
             limitations,
             error: None,
         }
@@ -573,16 +690,12 @@ impl ComfyClient {
         }
     }
 
-    /// MA-14.3 / X18: Downloads ONLY the single expected output image from `/view`, validates raw size,
-    /// magic bytes, single-frame format, decoded pixel limits, and re-encodes to metadata-free RGB PNG.
-    pub(crate) async fn download_and_sanitize_output(
+    async fn fetch_view_raw_bytes(
         &self,
         filename: &str,
         subfolder: &str,
         img_type: &str,
-        expected_w: u32,
-        expected_h: u32,
-    ) -> Result<SanitizedViewImage, String> {
+    ) -> Result<Vec<u8>, String> {
         if img_type != "output" {
             return Err(format!(
                 "Неожиданный тип файла вывода '{img_type}' (разрешён только 'output', X18)"
@@ -645,7 +758,40 @@ impl ComfyClient {
             }
             raw.extend_from_slice(&chunk);
         }
+        Ok(raw)
+    }
+
+    /// MA-14.3 / X18: Downloads ONLY the single expected output image from `/view`, validates raw size,
+    /// magic bytes, single-frame format, decoded pixel limits, and re-encodes to metadata-free RGB PNG.
+    pub(crate) async fn download_and_sanitize_output(
+        &self,
+        filename: &str,
+        subfolder: &str,
+        img_type: &str,
+        expected_w: u32,
+        expected_h: u32,
+    ) -> Result<SanitizedViewImage, String> {
+        let raw = self.fetch_view_raw_bytes(filename, subfolder, img_type).await?;
         sanitize_downloaded_image_bytes(&raw, expected_w, expected_h)
+    }
+
+    /// Fast variant of `download_and_sanitize_output` for Artist composition: validates and decodes
+    /// strictly to metadata-free `RgbImage` on a blocking thread without a redundant intermediate
+    /// lossless PNG re-encode (saves ~150-250 ms/variant and keeps async executor unblocked).
+    pub(crate) async fn download_and_sanitize_output_rgb(
+        &self,
+        filename: &str,
+        subfolder: &str,
+        img_type: &str,
+        expected_w: u32,
+        expected_h: u32,
+    ) -> Result<RgbImage, String> {
+        let raw = self.fetch_view_raw_bytes(filename, subfolder, img_type).await?;
+        tokio::task::spawn_blocking(move || {
+            sanitize_downloaded_image_rgb(&raw, expected_w, expected_h)
+        })
+        .await
+        .map_err(|e| format!("Ошибка потока декодирования выхода ComfyUI: {e}"))?
     }
 
     /// MA-14.5: Targeted interrupt ONLY when `targeted_interrupt_supported == true` and ownership verified.
@@ -714,14 +860,13 @@ impl ComfyClient {
     }
 }
 
-/// Validates raw bytes from ComfyUI `/view`: strict magic bytes (PNG/JPEG/WebP), single-frame check
-/// (rejects animated GIF/APNG/WebP), pre-decode dimension & pixel budget, exact expected dimensions,
-/// and re-encodes to clean RGB8 PNG without any PNG text/prompt/workflow metadata chunks (MA-14.3 / X18).
-pub(crate) fn sanitize_downloaded_image_bytes(
+/// Validates raw bytes from ComfyUI `/view` (magic bytes, single-frame, pre-decode pixel budget,
+/// exact expected dimensions) and decodes to a clean `RgbImage` (stripping all metadata).
+pub(crate) fn sanitize_downloaded_image_rgb(
     raw: &[u8],
     expected_w: u32,
     expected_h: u32,
-) -> Result<SanitizedViewImage, String> {
+) -> Result<RgbImage, String> {
     if raw.len() < 12 || raw.len() > MAX_VIEW_RAW_BYTES {
         return Err("Недопустимый размер выходного изображения ComfyUI".into());
     }
@@ -768,7 +913,18 @@ pub(crate) fn sanitize_downloaded_image_bytes(
 
     let dyn_img = image::load_from_memory_with_format(raw, fmt)
         .map_err(|e| format!("Ошибка декодирования выхода ComfyUI: {e}"))?;
-    let rgb = dyn_img.to_rgb8();
+    Ok(dyn_img.to_rgb8())
+}
+
+/// Validates raw bytes from ComfyUI `/view`: strict magic bytes (PNG/JPEG/WebP), single-frame check
+/// (rejects animated GIF/APNG/WebP), pre-decode dimension & pixel budget, exact expected dimensions,
+/// and re-encodes to clean RGB8 PNG without any PNG text/prompt/workflow metadata chunks (MA-14.3 / X18).
+pub(crate) fn sanitize_downloaded_image_bytes(
+    raw: &[u8],
+    expected_w: u32,
+    expected_h: u32,
+) -> Result<SanitizedViewImage, String> {
+    let rgb = sanitize_downloaded_image_rgb(raw, expected_w, expected_h)?;
 
     // Re-encode clean lossless RGB8 PNG — zero tEXt/iTXt/zTXt/EXIF/prompt/workflow metadata!
     let mut clean_png_bytes = Vec::new();
@@ -834,6 +990,90 @@ pub(crate) fn is_safe_flat_filename(name: &str) -> bool {
         && !name.contains(':')
         && !name.contains('\0')
         && name.bytes().all(|b| b >= 0x20 && b != 0x7f)
+}
+
+/// Extracts dropdown string choices from both ComfyUI V1 (`[[...], {...}]`) and
+/// ComfyUI V3 (`["COMBO", {"options": [...]}]`) `/object_info` input schemas.
+pub(crate) fn extract_combo_options(spec: &Value) -> Vec<String> {
+    if let Some(arr) = spec.get(0).and_then(Value::as_array) {
+        return arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(ToString::to_string)
+            .collect();
+    }
+    if let Some(arr) = spec
+        .get(1)
+        .and_then(|o| o.get("options"))
+        .and_then(Value::as_array)
+    {
+        return arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(ToString::to_string)
+            .collect();
+    }
+    Vec::new()
+}
+
+pub(crate) fn pick_fooocus_head_file(options: &[String]) -> Option<String> {
+    let safe: Vec<&String> = options
+        .iter()
+        .filter(|s| is_safe_flat_filename(s))
+        .collect();
+    if let Some(exact) = safe
+        .iter()
+        .find(|s| s.eq_ignore_ascii_case("fooocus_inpaint_head.pth"))
+    {
+        return Some((*exact).clone());
+    }
+    safe.iter()
+        .find(|s| {
+            let low = s.to_ascii_lowercase();
+            low.contains("head") && (low.ends_with(".pth") || low.ends_with(".pt") || low.ends_with(".safetensors"))
+        })
+        .map(|s| (*s).clone())
+}
+
+pub(crate) fn pick_fooocus_patch_file(options: &[String]) -> Option<String> {
+    let safe: Vec<&String> = options
+        .iter()
+        .filter(|s| is_safe_flat_filename(s))
+        .collect();
+    for preferred in [
+        "inpaint_v26.fooocus.patch",
+        "inpaint_v25.fooocus.patch",
+        "inpaint.fooocus.patch",
+    ] {
+        if let Some(hit) = safe.iter().find(|s| s.eq_ignore_ascii_case(preferred)) {
+            return Some((*hit).clone());
+        }
+    }
+    safe.iter()
+        .find(|s| {
+            let low = s.to_ascii_lowercase();
+            low.ends_with(".patch") && low.contains("fooocus")
+        })
+        .map(|s| (*s).clone())
+}
+
+pub(crate) fn pick_wd14_model(options: &[String]) -> Option<String> {
+    let safe: Vec<&String> = options
+        .iter()
+        .filter(|s| is_safe_flat_filename(s))
+        .collect();
+    for preferred in [
+        "wd-swinv2-tagger-v3",
+        "wd-v1-4-moat-tagger-v2",
+        "wd-convnext-tagger-v3",
+        "wd-vit-tagger-v3",
+        "wd-eva02-large-tagger-v3",
+    ] {
+        if let Some(hit) = safe.iter().find(|s| s.eq_ignore_ascii_case(preferred)) {
+            return Some((*hit).clone());
+        }
+    }
+    safe.first().map(|s| (*s).clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -1096,4 +1336,345 @@ fn compute_ws_accept(ws_key: &str) -> String {
         digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
     }
     BASE64.encode(digest)
+}
+
+/// Inspects a ComfyUI `/history/{prompt_id}` entry for execution errors (`status.status_str == "error"`
+/// or `execution_error` in `status.messages`) and formats a clear Russian diagnostic with exact node details.
+pub(crate) fn extract_comfy_history_error(hist: &Value, checkpoint: &str) -> Option<String> {
+    let status = &hist["status"];
+    let status_str = status["status_str"].as_str().unwrap_or("");
+    let mut node_type = String::new();
+    let mut exc_type = String::new();
+    let mut exc_msg = String::new();
+
+    if let Some(msgs) = status["messages"].as_array() {
+        for entry in msgs {
+            if let Some(pair) = entry.as_array() {
+                if pair.first().and_then(|v| v.as_str()) == Some("execution_error") {
+                    if let Some(obj) = pair.get(1) {
+                        node_type = obj["node_type"].as_str().unwrap_or("").trim().to_string();
+                        exc_type = obj["exception_type"]
+                            .as_str()
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        exc_msg = obj["exception_message"]
+                            .as_str()
+                            .unwrap_or("")
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                    }
+                }
+            }
+        }
+    }
+
+    if status_str != "error" && exc_msg.is_empty() && exc_type.is_empty() {
+        return None;
+    }
+
+    let short_exc: String = exc_msg.chars().take(220).collect();
+    let low_all = format!(
+        "{} {} {} {}",
+        checkpoint.to_ascii_lowercase(),
+        node_type.to_ascii_lowercase(),
+        exc_type.to_ascii_lowercase(),
+        short_exc.to_ascii_lowercase()
+    );
+
+    if low_all.contains("out of memory") || low_all.contains("outofmemoryerror") {
+        let where_txt = if node_type.is_empty() {
+            String::new()
+        } else {
+            format!(" ({node_type})")
+        };
+        return Some(format!(
+            "Не хватило видеопамяти (VRAM) в ComfyUI{where_txt}. Выделите область поменьше или закройте тяжёлые программы на GPU. Детали: {short_exc}"
+        ));
+    }
+
+    let non_sdxl_name = [
+        "anima", "flux", "sd3", "qwen", "wan", "hunyuan", "ltx", "lumina", "z-image", "z_image",
+        "zimage", "hidream", "cosmos", "svd",
+    ]
+    .iter()
+    .any(|kw| checkpoint.to_ascii_lowercase().contains(kw));
+    let arch_err = low_all.contains("could not detect model type")
+        || low_all.contains("nonetype")
+        || low_all.contains("size of tensor")
+        || low_all.contains("expected input")
+        || low_all.contains("channels")
+        || low_all.contains("mat1 and mat2")
+        || low_all.contains("shape")
+        || low_all.contains("dimension")
+        || matches!(
+            node_type.as_str(),
+            "CheckpointLoaderSimple"
+                | "CLIPTextEncode"
+                | "InpaintModelConditioning"
+                | "INPAINT_LoadFooocusInpaint"
+                | "INPAINT_ApplyFooocusInpaint"
+                | "INPAINT_VAEEncodeInpaintConditioning"
+        );
+
+    let where_txt = if node_type.is_empty() {
+        String::new()
+    } else {
+        format!(" в узле {node_type}")
+    };
+    let detail_txt = if !short_exc.is_empty() {
+        format!(" ({short_exc})")
+    } else if !exc_type.is_empty() {
+        format!(" ({exc_type})")
+    } else {
+        String::new()
+    };
+
+    if non_sdxl_name || arch_err {
+        return Some(format!(
+            "Чекпоинт «{checkpoint}» несовместим со стандартным графом SDXL Inpainting (ошибка{where_txt}). Выберите в настройках ComfyUI полноценный SDXL / Illustrious / Pony чекпоинт (а не Anima/Flux/отдельный UNET){detail_txt}"
+        ));
+    }
+
+    Some(format!(
+        "ComfyUI завершил выполнение с ошибкой{where_txt}{detail_txt}"
+    ))
+}
+
+fn pick_tile_controlnet(options: &[String]) -> Option<String> {
+    let mut best: Option<(i32, &String)> = None;
+    for opt in options {
+        let low = opt.to_ascii_lowercase();
+        if !(low.contains("tile") || low.contains("blur")) {
+            continue;
+        }
+        if low.contains("sd15") || low.contains("v11") || low.contains("flux") {
+            continue;
+        }
+        let mut score = 10;
+        if low.contains("sdxl")
+            || low.contains("xl")
+            || low.contains("noob")
+            || low.contains("illustrious")
+        {
+            score += 30;
+        }
+        if low.contains("tile") {
+            score += 10;
+        }
+        if best.is_none_or(|(bs, _)| score > bs) {
+            best = Some((score, opt));
+        }
+    }
+    best.map(|(_, s)| s.clone())
+}
+
+fn pick_lineart_controlnet(options: &[String]) -> Option<String> {
+    let mut best: Option<(i32, &String)> = None;
+    for opt in options {
+        let low = opt.to_ascii_lowercase();
+        if !low.contains("lineart") {
+            continue;
+        }
+        if low.contains("sd15") || low.contains("v11") || low.contains("flux") {
+            continue;
+        }
+        let mut score = 10;
+        if low.contains("sdxl")
+            || low.contains("xl")
+            || low.contains("noob")
+            || low.contains("illustrious")
+        {
+            score += 30;
+        }
+        if low.contains("anime") || low.contains("manga") {
+            score += 15;
+        }
+        if best.is_none_or(|(bs, _)| score > bs) {
+            best = Some((score, opt));
+        }
+    }
+    best.map(|(_, s)| s.clone())
+}
+
+fn lanpaint_ksampler_schema_compatible(node_info: &Value) -> bool {
+    let Some(req) = node_info["input"]["required"].as_object() else {
+        return false;
+    };
+    const NEEDED: &[&str] = &[
+        "model",
+        "seed",
+        "steps",
+        "cfg",
+        "sampler_name",
+        "scheduler",
+        "positive",
+        "negative",
+        "latent_image",
+        "denoise",
+        "LanPaint_NumSteps",
+        "LanPaint_PromptMode",
+        "LanPaint_Info",
+        "Inpainting_mode",
+    ];
+    NEEDED.iter().all(|k| req.contains_key(*k))
+}
+
+fn extract_vae_decode_tiled_keys(node_info: &Value) -> Option<Vec<String>> {
+    let req = node_info["input"]["required"].as_object()?;
+    if !req.contains_key("samples") || !req.contains_key("vae") || !req.contains_key("tile_size") {
+        return None;
+    }
+    const KNOWN: &[&str] = &["tile_size", "overlap", "temporal_size", "temporal_overlap"];
+    let keys: Vec<String> = KNOWN
+        .iter()
+        .filter(|&&k| req.contains_key(k))
+        .map(|&k| k.to_string())
+        .collect();
+    Some(keys)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comfy_history_error_reports_incompatible_checkpoint_and_oom() {
+        let err_hist = json!({
+            "status": {
+                "status_str": "error",
+                "completed": false,
+                "messages": [
+                    ["execution_start", {"prompt_id": "p1"}],
+                    ["execution_error", {
+                        "node_id": "6",
+                        "node_type": "InpaintModelConditioning",
+                        "exception_type": "RuntimeError",
+                        "exception_message": "The size of tensor a (16) must match the size of tensor b (4)"
+                    }]
+                ]
+            },
+            "outputs": {}
+        });
+        let msg = extract_comfy_history_error(&err_hist, "ANIMA\\Animalka_v52.safetensors")
+            .expect("must detect error");
+        assert!(msg.contains("несовместим"));
+        assert!(msg.contains("InpaintModelConditioning"));
+        assert!(msg.contains("SDXL / Illustrious / Pony"));
+
+        let oom_hist = json!({
+            "status": {
+                "status_str": "error",
+                "messages": [[
+                    "execution_error",
+                    {
+                        "node_type": "KSampler",
+                        "exception_type": "OutOfMemoryError",
+                        "exception_message": "CUDA out of memory"
+                    }
+                ]]
+            },
+            "outputs": {}
+        });
+        let oom_msg =
+            extract_comfy_history_error(&oom_hist, "waiNSFWIllustrious.safetensors").unwrap();
+        assert!(oom_msg.contains("видеопамяти"));
+
+        let ok_hist = json!({
+            "status": { "status_str": "success", "completed": true, "messages": [] },
+            "outputs": { "9": { "images": [{ "filename": "miko_art_out_1_00001_.png" }] } }
+        });
+        assert!(extract_comfy_history_error(&ok_hist, "wai.safetensors").is_none());
+    }
+
+    #[test]
+    fn combo_extract_supports_v1_and_v3_and_picks_fooocus_and_wd14() {
+        let v3 = json!(["COMBO", {
+            "multiselect": false,
+            "options": ["fooocus_inpaint_head.pth", "inpaint_v26.fooocus.patch", "../bad.patch"]
+        }]);
+        let opts = extract_combo_options(&v3);
+        assert_eq!(pick_fooocus_head_file(&opts).as_deref(), Some("fooocus_inpaint_head.pth"));
+        assert_eq!(pick_fooocus_patch_file(&opts).as_deref(), Some("inpaint_v26.fooocus.patch"));
+
+        let v1 = json!([["wd-v1-4-moat-tagger-v2", "wd-swinv2-tagger-v3"], {"default": "wd-v1-4-moat-tagger-v2"}]);
+        let wd_opts = extract_combo_options(&v1);
+        assert_eq!(pick_wd14_model(&wd_opts).as_deref(), Some("wd-swinv2-tagger-v3"));
+
+        let cn_opts = vec![
+            "control_v11f1e_sd15_tile.pth".to_string(),
+            "xinsir-controlnet-tile-sdxl-1.0.safetensors".to_string(),
+            "noob-sdxl-controlnet-lineart_anime.safetensors".to_string(),
+        ];
+        assert_eq!(
+            pick_tile_controlnet(&cn_opts).as_deref(),
+            Some("xinsir-controlnet-tile-sdxl-1.0.safetensors")
+        );
+        assert_eq!(
+            pick_lineart_controlnet(&cn_opts).as_deref(),
+            Some("noob-sdxl-controlnet-lineart_anime.safetensors")
+        );
+
+        let lp_ok = json!({
+            "input": {
+                "required": {
+                    "model": ["MODEL"],
+                    "seed": ["INT"],
+                    "steps": ["INT"],
+                    "cfg": ["FLOAT"],
+                    "sampler_name": [["euler"]],
+                    "scheduler": [["normal"]],
+                    "positive": ["CONDITIONING"],
+                    "negative": ["CONDITIONING"],
+                    "latent_image": ["LATENT"],
+                    "denoise": ["FLOAT"],
+                    "LanPaint_NumSteps": ["INT"],
+                    "LanPaint_PromptMode": [["Image First", "Text First"]],
+                    "LanPaint_Info": ["STRING"],
+                    "Inpainting_mode": [["🖼️ Image Inpainting"]]
+                }
+            }
+        });
+        assert!(lanpaint_ksampler_schema_compatible(&lp_ok));
+        assert!(!lanpaint_ksampler_schema_compatible(&json!({"input": {"required": {}}})));
+
+        let vt_modern = json!({
+            "input": {
+                "required": {
+                    "samples": ["LATENT"],
+                    "vae": ["VAE"],
+                    "tile_size": ["INT"],
+                    "overlap": ["INT"],
+                    "temporal_size": ["INT"],
+                    "temporal_overlap": ["INT"]
+                }
+            }
+        });
+        assert_eq!(
+            extract_vae_decode_tiled_keys(&vt_modern),
+            Some(vec![
+                "tile_size".to_string(),
+                "overlap".to_string(),
+                "temporal_size".to_string(),
+                "temporal_overlap".to_string(),
+            ])
+        );
+        let vt_legacy = json!({
+            "input": {
+                "required": {
+                    "samples": ["LATENT"],
+                    "vae": ["VAE"],
+                    "tile_size": ["INT"]
+                }
+            }
+        });
+        assert_eq!(
+            extract_vae_decode_tiled_keys(&vt_legacy),
+            Some(vec!["tile_size".to_string()])
+        );
+        assert_eq!(extract_vae_decode_tiled_keys(&json!({"input": {"required": {}}})), None);
+    }
 }

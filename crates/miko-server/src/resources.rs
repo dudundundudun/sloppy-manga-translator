@@ -46,7 +46,7 @@ fn now() -> u64 {
         .as_secs()
 }
 
-fn classify_error(line: &str) -> Option<&'static str> {
+pub(crate) fn classify_error(line: &str) -> Option<&'static str> {
     let lower = line.to_ascii_lowercase();
     if lower.contains("out of memory")
         || lower.contains("cudaerrormemoryallocation")
@@ -190,6 +190,7 @@ impl AppState {
         // Capture the engines weakly. Never retain AppState through its translator.
         let ocr = Arc::downgrade(&self.ocr_engine);
         let cleaner = Arc::downgrade(&self.cleaner_engine);
+        let censor = Arc::downgrade(&self.censor_detector);
         let event = self.memory_event.clone();
         self.translator.llamacpp().set_onnx_release(move || {
             let ocr = ocr
@@ -198,10 +199,13 @@ impl AppState {
             let cleaner = cleaner
                 .upgrade()
                 .and_then(|g| g.lock().unwrap_or_else(|e| e.into_inner()).take());
-            if ocr.is_none() && cleaner.is_none() {
+            let censor = censor
+                .upgrade()
+                .and_then(|g| g.lock().unwrap_or_else(|e| e.into_inner()).take());
+            if ocr.is_none() && cleaner.is_none() && censor.is_none() {
                 return false;
             }
-            miko_ort::drop_on_onnx_thread((ocr, cleaner));
+            miko_ort::drop_on_onnx_thread((ocr, cleaner, censor));
             *event.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some("Перед запуском llama.cpp освобождена память OCR и очистки");
             true
@@ -269,8 +273,16 @@ impl AppState {
             } else {
                 None
             };
-            if dropped_ocr.is_some() || dropped_cleaner.is_some() {
-                miko_ort::drop_on_onnx_thread((dropped_ocr, dropped_cleaner));
+            let dropped_censor = if engine != Engine::Cleaner {
+                self.censor_detector
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+            } else {
+                None
+            };
+            if dropped_ocr.is_some() || dropped_cleaner.is_some() || dropped_censor.is_some() {
+                miko_ort::drop_on_onnx_thread((dropped_ocr, dropped_cleaner, dropped_censor));
                 self.note_pressure("Освобождена память неактивного движка ONNX");
                 pressure = gpu::pressure(read());
             }
@@ -360,6 +372,55 @@ impl AppState {
                 *guard = Some(miko_cleaner::RustCleanerEngine::load(&base_dir, true));
             }
             f(guard.as_mut().expect("cleaner engine initialized"))
+        });
+        if result
+            .as_ref()
+            .is_err_and(|msg| miko_translator::llamacpp::admission::is_oom(msg))
+        {
+            self.release_after_oom(&device);
+        }
+        finish_onnx(work, result)
+    }
+
+    pub(crate) fn has_neural_censor_detector(&self) -> bool {
+        let model_path = self.base_dir.join("models/onnx/censor_seg_yolo11m.onnx");
+        model_path.is_file() && self.get_ort_inventory().ort_dylib_path.is_some()
+    }
+
+    pub(crate) fn censor_detector_ep(&self) -> Option<String> {
+        self.censor_detector
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|d| format!("{:?}", d.ep)))
+    }
+
+    /// Runs optional YOLOv11m-seg 2D censorship detector under `admit_onnx` on `miko-onnx-worker`.
+    pub(crate) fn detect_neural_censors(
+        &self,
+        img: image::RgbImage,
+    ) -> Result<Vec<miko_cleaner::CensorSegRegion>, String> {
+        let model_path = self.base_dir.join("models/onnx/censor_seg_yolo11m.onnx");
+        if !model_path.is_file() || self.get_ort_inventory().ort_dylib_path.is_none() {
+            return Err("Детектор цензуры недоступен".to_string());
+        }
+        let device = self.admit_onnx("Поиск цензуры (YOLO11-seg)", Engine::Cleaner)?;
+        let work = device.start(
+            miko_core::storage::operations::Resource::Onnx,
+            std::process::id(),
+        )?;
+        let det_mutex = self.censor_detector.clone();
+        let result = miko_ort::run_on_onnx_thread(move || {
+            let mut guard = det_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                let det = miko_cleaner::CensorSegDetector::load(&model_path, true)
+                    .map_err(|e| e.to_string())?;
+                *guard = Some(det);
+            }
+            guard
+                .as_mut()
+                .expect("censor detector initialized")
+                .detect(&img)
+                .map_err(|e| e.to_string())
         });
         if result
             .as_ref()

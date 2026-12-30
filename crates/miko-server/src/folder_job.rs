@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrd};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, UNIX_EPOCH};
 
 use crate::batch_plan::build_page_batch_ranges;
@@ -30,7 +30,9 @@ pub use crate::folder_index::{
     natural_cmp, output_dir_for_folder, unwrap_source_folder,
 };
 pub use crate::job_progress::push_folder_state;
-use crate::job_progress::{next_run_id, push_live_event_obj, push_live_event_only, reset_flags};
+use crate::job_progress::{
+    next_run_id, push_live_event_obj, push_live_event_only, reset_flags, ChapterProgressTracker,
+};
 
 #[derive(Clone)]
 struct PrePage {
@@ -721,6 +723,7 @@ struct RenderBatchAcc<'a> {
     missing_blocks: &'a mut usize,
     skipped_target_lang: &'a mut usize,
     stopped_early: &'a mut bool,
+    progress_tracker: &'a Arc<Mutex<ChapterProgressTracker>>,
 }
 
 /// Определяет, нужно ли отложить очистку (ONNX) и вёрстку текущей пачки до конца фазы перевода,
@@ -1179,6 +1182,10 @@ async fn render_and_publish_batch(
             }
             let pause_after = state.folder_pause_after_page.load(AtomicOrd::SeqCst);
             let done_now = *acc.processed + acc.skipped - acc.incomplete_files.len();
+            let now_ms_done = t_batch.elapsed().as_millis() as u64;
+            if let Ok(mut tr) = acc.progress_tracker.lock() {
+                tr.record_rendered_page(&fname, now_ms_done);
+            }
             push_folder_state(state, |j| {
                 j.done = done_now;
                 j.elapsed_sec = el_done;
@@ -1215,6 +1222,9 @@ async fn render_and_publish_batch(
                     if nsfw_local_used {
                         obj.insert("nsfw_mode".into(), json!(true));
                     }
+                }
+                if let Ok(tr) = acc.progress_tracker.lock() {
+                    tr.apply_to_live(&mut j.live, done_now, now_ms_done);
                 }
             });
         }
@@ -1563,12 +1573,17 @@ async fn process_batches(
 
     // Живой 1-секундный пульс времени, чтобы во время ожидания ИИ (15–35с) таймер в интерфейсе тикал каждую секунду
     let step_started_ms = Arc::new(AtomicU64::new(0));
+    let progress_tracker = Arc::new(Mutex::new(ChapterProgressTracker::new(
+        total,
+        cfg.chapter_prepass,
+    )));
     let ticker_alive = Arc::new(AtomicBool::new(true));
     let _ticker_guard = TickerStopGuard(ticker_alive.clone());
     {
         let st_tick = state.clone();
         let step_ms_tick = step_started_ms.clone();
         let alive_tick = ticker_alive.clone();
+        let tracker_tick = progress_tracker.clone();
         tokio::spawn(async move {
             let mut iv = tokio::time::interval(std::time::Duration::from_secs(1));
             iv.tick().await;
@@ -1591,6 +1606,9 @@ async fn process_batches(
                     j.elapsed_sec = total_sec;
                     if let Some(obj) = j.live.as_object_mut() {
                         obj.insert("step_elapsed_sec".to_string(), json!(step_sec));
+                    }
+                    if let Ok(tr) = tracker_tick.lock() {
+                        tr.apply_to_live(&mut j.live, j.done, total_ms_now);
                     }
                 });
             }
@@ -1959,6 +1977,10 @@ async fn process_batches(
                     &opts.target_lang,
                 );
                 let el = t_batch.elapsed().as_secs();
+                let now_ms_skip = t_batch.elapsed().as_millis() as u64;
+                if let Ok(mut tr) = progress_tracker.lock() {
+                    tr.record_skipped_page();
+                }
                 push_folder_state(&state, |j| {
                     j.done = processed + skipped - incomplete_files.len();
                     j.elapsed_sec = el;
@@ -1977,6 +1999,9 @@ async fn process_batches(
                         cloud_only,
                         None,
                     );
+                    if let Ok(tr) = progress_tracker.lock() {
+                        tr.apply_to_live(&mut j.live, j.done, now_ms_skip);
+                    }
                 });
                 continue;
             }
@@ -1989,6 +2014,14 @@ async fn process_batches(
                         if dirty_prepass.is_multiple_of(8) {
                             store::metadata(&opts.output_dir, &manifest)?;
                         }
+                    }
+                    let page_phrases = pre_page
+                        .blocks
+                        .iter()
+                        .filter(|b| !b.is_deleted && !b.original_text.trim().is_empty())
+                        .count();
+                    if let Ok(mut tr) = progress_tracker.lock() {
+                        tr.record_prepass_page(page_phrases);
                     }
                     prepass_pages_all.push(pre_page);
                 }
@@ -2024,6 +2057,9 @@ async fn process_batches(
         }
 
         if !stopped_early && !prepass_pages_all.is_empty() {
+            if let Ok(mut tr) = progress_tracker.lock() {
+                tr.enter_pass0();
+            }
             // Build the chapter from the source list even on a selected-files retry.
             let by_name: HashMap<_, _> = prepass_pages_all
                 .iter()
@@ -2260,6 +2296,9 @@ async fn process_batches(
     };
     let batches_total = batch_ranges.len().max(1);
     let num_batches_iter = batch_ranges.len();
+    if let Ok(mut tr) = progress_tracker.lock() {
+        tr.set_batches_total(batches_total);
+    }
 
     let collect_lookahead = |tail: &[PrePage], cap: usize| -> Vec<String> {
         let mut out = Vec::new();
@@ -2678,7 +2717,16 @@ async fn process_batches(
                 }
                 active_model = "mock-rust".to_string();
             } else if !to_translate_indices.is_empty() {
-                step_started_ms.store(t_batch.elapsed().as_millis() as u64, AtomicOrd::SeqCst);
+                let now_ms_tr = t_batch.elapsed().as_millis() as u64;
+                step_started_ms.store(now_ms_tr, AtomicOrd::SeqCst);
+                let batch_translatable_total = combined_blocks
+                    .iter()
+                    .filter(|b| !b.is_deleted && !b.original_text.trim().is_empty())
+                    .count();
+                let batch_cached_cnt = batch_translatable_total.saturating_sub(b_cnt);
+                if let Ok(mut tr) = progress_tracker.lock() {
+                    tr.start_llm_batch(b_cnt, batch_cached_cnt, now_ms_tr);
+                }
                 let el_tr = t_batch.elapsed().as_secs();
                 push_folder_state(&state, |j| {
                     j.elapsed_sec = el_tr;
@@ -2705,6 +2753,9 @@ async fn process_batches(
                     if let Some(obj) = j.live.as_object_mut() {
                         obj.insert("batch_index".into(), json!(b_num));
                         obj.insert("batches_total".into(), json!(batches_total));
+                    }
+                    if let Ok(tr) = progress_tracker.lock() {
+                        tr.apply_to_live(&mut j.live, j.done, now_ms_tr);
                     }
                 });
 
@@ -2935,6 +2986,7 @@ async fn process_batches(
                 let range_lbl_prog = range_lbl.clone();
                 let t_batch_prog = t_batch;
                 let step_ms_prog = step_started_ms.clone();
+                let tracker_prog = progress_tracker.clone();
                 let progress_cb: miko_translator::TranslateProgressCallback =
                     Arc::new(move |ev: miko_translator::TranslateProgressEvent| {
                         if let Some((ref pf_flag, ref pf_trig)) = pf_signal {
@@ -2947,6 +2999,11 @@ async fn process_batches(
                         let now_ms = t_batch_prog.elapsed().as_millis() as u64;
                         if ev.reset_step_timer {
                             step_ms_prog.store(now_ms, AtomicOrd::SeqCst);
+                        }
+                        if ev.stage == "llm" {
+                            if let Ok(mut tr) = tracker_prog.lock() {
+                                tr.on_llm_progress(ev.completed_phrases, ev.total_phrases, now_ms);
+                            }
                         }
                         let st_ref_ms = step_ms_prog.load(AtomicOrd::SeqCst);
                         let step_el_sec = now_ms.saturating_sub(st_ref_ms) / 1000;
@@ -2990,6 +3047,9 @@ async fn process_batches(
                                     "nsfw_mode".into(),
                                     json!(ev.nsfw_local_active || preflight_force_local),
                                 );
+                            }
+                            if let Ok(tr) = tracker_prog.lock() {
+                                tr.apply_to_live(&mut j.live, j.done, now_ms);
                             }
                         });
                     });
@@ -3418,6 +3478,19 @@ async fn process_batches(
             stop_requested_before_render || pause_after_this,
         );
 
+        let now_ms_batch_done = t_batch.elapsed().as_millis() as u64;
+        if let Ok(mut tr) = progress_tracker.lock() {
+            if to_translate_indices.is_empty() {
+                let cached_batch_phrases = prepared_pages
+                    .iter()
+                    .flat_map(|p| p.blocks.iter())
+                    .filter(|b| !b.is_deleted && !b.original_text.trim().is_empty())
+                    .count();
+                tr.start_llm_batch(0, cached_batch_phrases, now_ms_batch_done);
+            }
+            tr.finish_llm_batch(now_ms_batch_done);
+        }
+
         let deferred_pages_cnt = prepared_pages.len();
         let render_job = RenderBatchJob {
             b_num,
@@ -3435,7 +3508,16 @@ async fn process_batches(
 
         if defer_this_batch {
             sync_deferred_manifest_context(&mut manifest, &render_job.prepared_pages);
+            let drafted_batch_names: Vec<String> = render_job
+                .prepared_pages
+                .iter()
+                .map(|p| p.fname.clone())
+                .collect();
             deferred_render_batches.push(render_job);
+            let now_ms_def = t_batch.elapsed().as_millis() as u64;
+            if let Ok(mut tr) = progress_tracker.lock() {
+                tr.add_drafted_pages(drafted_batch_names);
+            }
             let el_def = t_batch.elapsed().as_secs();
             let def_msg = format!(
                 "📦 Пачка {b_num}/{batches_total} переведена ({deferred_pages_cnt} стр., черновик сохранён) · очистка и вёрстка пойдут после перевода всей главы"
@@ -3461,17 +3543,24 @@ async fn process_batches(
                     obj.insert("batch_index".into(), json!(b_num));
                     obj.insert("batches_total".into(), json!(batches_total));
                 }
+                if let Ok(tr) = progress_tracker.lock() {
+                    tr.apply_to_live(&mut j.live, j.done, now_ms_def);
+                }
             });
             continue 'batch_loop;
         }
 
         deferred_render_batches.push(render_job);
         let phased_drain = deferred_render_batches.len() > 1;
+        let pages_queued: usize = deferred_render_batches
+            .iter()
+            .map(|b| b.prepared_pages.len())
+            .sum();
+        let now_ms_render_start = t_batch.elapsed().as_millis() as u64;
+        if let Ok(mut tr) = progress_tracker.lock() {
+            tr.start_render_pass(pages_queued, now_ms_render_start);
+        }
         if phased_drain {
-            let pages_queued: usize = deferred_render_batches
-                .iter()
-                .map(|b| b.prepared_pages.len())
-                .sum();
             let phase3_msg = format!(
                 "🎨 Фаза 3: очистка и вёрстка всех переведённых страниц ({pages_queued} стр. за один проход)"
             );
@@ -3479,6 +3568,9 @@ async fn process_batches(
                 j.phase = "render".to_string();
                 j.message = phase3_msg.clone();
                 j.logs.push(phase3_msg.clone());
+                if let Ok(tr) = progress_tracker.lock() {
+                    tr.apply_to_live(&mut j.live, j.done, now_ms_render_start);
+                }
             });
         }
         let jobs_to_render = std::mem::take(&mut deferred_render_batches);
@@ -3495,6 +3587,7 @@ async fn process_batches(
                 missing_blocks: &mut missing_blocks,
                 skipped_target_lang: &mut skipped_target_lang,
                 stopped_early: &mut stopped_early,
+                progress_tracker: &progress_tracker,
             };
             if render_and_publish_batch(
                 &state,
@@ -3536,12 +3629,19 @@ async fn process_batches(
             .iter()
             .map(|b| b.prepared_pages.len())
             .sum();
+        let now_ms_tail = t_batch.elapsed().as_millis() as u64;
+        if let Ok(mut tr) = progress_tracker.lock() {
+            tr.start_render_pass(pages_queued, now_ms_tail);
+        }
         let phase3_msg =
             format!("🎨 Фаза 3: дорисовываю уже переведённые страницы ({pages_queued} стр.)");
         push_folder_state(&state, |j| {
             j.phase = "render".to_string();
             j.message = phase3_msg.clone();
             j.logs.push(phase3_msg.clone());
+            if let Ok(tr) = progress_tracker.lock() {
+                tr.apply_to_live(&mut j.live, j.done, now_ms_tail);
+            }
         });
         let tail_jobs = std::mem::take(&mut deferred_render_batches);
         let tail_count = tail_jobs.len();
@@ -3557,6 +3657,7 @@ async fn process_batches(
                 missing_blocks: &mut missing_blocks,
                 skipped_target_lang: &mut skipped_target_lang,
                 stopped_early: &mut stopped_early,
+                progress_tracker: &progress_tracker,
             };
             if render_and_publish_batch(
                 &state,
@@ -3682,6 +3783,18 @@ async fn process_batches(
         );
         j.live["memory_paused"] = json!(memory_pause.is_some());
         j.live["memory_retries"] = json!(memory_retries);
+        if let Ok(mut tr) = progress_tracker.lock() {
+            if final_status == "completed" {
+                tr.mark_done();
+            } else {
+                tr.drafted_files.clear();
+            }
+            tr.apply_to_live(&mut j.live, ready, total_ms as u64);
+        }
+        j.live["eta_sec"] = Value::Null;
+        if final_status == "completed" {
+            j.live["progress_pct"] = json!(100);
+        }
     });
 
     let report_body = format!(

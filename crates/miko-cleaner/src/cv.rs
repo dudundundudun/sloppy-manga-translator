@@ -1452,6 +1452,7 @@ fn detect_censor_bars_in_window(
                 crosses_strip_seam: false,
                 sfx_protect_suggested: false,
                 art_class_hint: Some(art_hint),
+                seg_mask_b64: None,
             });
         }
     }
@@ -1673,6 +1674,7 @@ fn detect_mosaic_in_window(
             crosses_strip_seam: false,
             sfx_protect_suggested: false,
             art_class_hint: Some(art_hint),
+            seg_mask_b64: None,
         });
     }
     out
@@ -1819,6 +1821,7 @@ fn detect_scan_defects_in_window(
                                 crosses_strip_seam: false,
                                 sfx_protect_suggested: false,
                                 art_class_hint: Some("flat".to_string()),
+                                seg_mask_b64: None,
                             });
                             x += 4;
                             break;

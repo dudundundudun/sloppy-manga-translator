@@ -462,26 +462,7 @@ async fn ma15_1_artist_unified_contract_vision_hint_and_ma05_layer_publish() {
         );
     }
 
-    // Missing consent_comfyui_disclosure -> 400
-    let (st_nc, _, _) = post_json(
-        &app,
-        "/ai/redraw/start",
-        Some(&secret),
-        Some(json!({
-            "conversation_id": conv_id,
-            "page": "01.png",
-            "expected_revision": 1,
-            "mask_version": 1,
-            "method": "artist",
-            "variants": 1,
-            "strokes": strokes,
-            "consent_comfyui_disclosure": false
-        })),
-    )
-    .await;
-    assert_eq!(st_nc, StatusCode::BAD_REQUEST);
-
-    // 6. Run 2 sequential Artist variants inside unified RedrawJob!
+    // 6. Run 2 sequential Artist variants inside unified RedrawJob directly (no consent checkbox needed)!
     let (st_run, started, _) = post_json(
         &app,
         "/ai/redraw/start",
@@ -497,8 +478,7 @@ async fn ma15_1_artist_unified_contract_vision_hint_and_ma05_layer_publish() {
             "prompt": hint["prompt_draft"],
             "denoise": 0.75,
             "steps": 12,
-            "seed": 100,
-            "consent_comfyui_disclosure": true
+            "seed": 100
         })),
     )
     .await;
@@ -605,6 +585,130 @@ async fn ma15_1_artist_unified_contract_vision_hint_and_ma05_layer_publish() {
 }
 
 #[tokio::test]
+async fn ma15_1_artist_publishes_two_distant_bars_as_one_exact_layer() {
+    let dir = TempDir::new("artist_bars");
+    let state = setup_state(dir.path());
+    let mock = Arc::new(MockComfy::default());
+    let (port, handle) = spawn_mock_comfy(mock.clone()).await;
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.comfyui_enabled = true;
+        cfg.comfyui_port = port;
+        cfg.comfyui_checkpoint = "sdxl_inpaint_v1.safetensors".into();
+    }
+    let app = build_router(state);
+    let src_dir = dir.path().join("bars");
+    let out_dir = dir.path().join("bars_RU");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&out_dir).unwrap();
+    let src = src_dir.join("01.png");
+    let out = out_dir.join("01.png");
+
+    // The bars span more than the single-crop limit of 1536 px. Distinct backgrounds
+    // let us detect a replay of the first crop's output at the second location.
+    let mut img = RgbImage::from_fn(240, 1680, |_, y| Rgb([if y < 840 { 100 } else { 200 }; 3]));
+    let bars = [(40, 48, 0), (124, 1628, 255)];
+    let mut runs = Vec::new();
+    for (left, top, tone) in bars {
+        for y in top..top + 4 {
+            runs.push([y * img.width() + left, 76]);
+            for x in left..left + 76 {
+                img.put_pixel(x, y, Rgb([tone; 3]));
+            }
+        }
+    }
+    img.save(&src).unwrap();
+    publish_page(&src, &out, &img, &[]);
+    let (secret, conv_id) = open_session_and_scope(&app, &src_dir, "ru").await;
+    let (st, started, _) = post_json(
+        &app,
+        "/ai/redraw/start",
+        Some(&secret),
+        Some(json!({
+            "conversation_id": conv_id, "page": "01.png", "expected_revision": 1,
+            "mask_version": 1, "method": "artist", "variants": 1, "feather_px": 0,
+            "bars_only": true, "explicit_mask_rect": [0, 0, img.width(), img.height()],
+            "explicit_mask_runs": runs
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "start failed: {started}");
+    let job_id = &started["job_id"];
+    let done = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let (st, v, _) = post_json(
+                &app,
+                "/ai/redraw/status",
+                Some(&secret),
+                Some(json!({ "conversation_id": conv_id, "job_id": job_id })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "status failed: {v}");
+            if !matches!(v["phase"].as_str(), Some("queued" | "running")) {
+                break v;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for the two crops");
+    assert_eq!(done["phase"], "done", "Artist failed: {done}");
+    assert_eq!(mock.prompt_calls.load(Ordering::Acquire), 2);
+    assert_eq!(done["variants"].as_array().unwrap().len(), 1);
+    assert_eq!(done["variants"][0]["mask_a_nonzero"], 2 * 4 * 76);
+    assert_eq!(done["variants"][0]["changed_outside_a"], 0);
+    assert!(
+        image::open(&out).unwrap().to_rgb8() == img,
+        "Artist modified the published page before confirmation"
+    );
+
+    let (st, proposal, _) = post_json(
+        &app,
+        "/ai/actions/propose",
+        Some(&secret),
+        Some(json!({
+            "conversation_id": conv_id, "intent_source": "user_ui", "action": "apply_redraw_layer",
+            "args": { "page": "01.png", "expected_revision": 1, "mask_version": 1,
+                      "job_id": job_id, "variant_id": "v1", "reason": "Two distant bars" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "propose failed: {proposal}");
+    let (st, conf, _) = post_json(
+        &app,
+        "/ai/actions/confirm",
+        Some(&secret),
+        Some(json!({ "conversation_id": conv_id, "proposal_id": proposal["proposal_id"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "confirm failed: {conf}");
+    assert_eq!(conf["result"]["revision"], 2);
+    assert_eq!(conf["result"]["layer"]["method"], "artist");
+    assert_eq!(conf["result"]["layers_applied"], 1);
+    handle.abort();
+
+    // Check the decoded final PNG independently of the server's own outside-A metric.
+    let published = image::open(&out).unwrap().to_rgb8();
+    assert_eq!(published.dimensions(), img.dimensions());
+    for (x, y, original) in img.enumerate_pixels() {
+        let pixel = published.get_pixel(x, y);
+        if bars
+            .iter()
+            .any(|&(left, top, _)| (left..left + 76).contains(&x) && (top..top + 4).contains(&y))
+        {
+            assert_ne!(pixel, original, "missing change at {x},{y}");
+            assert_eq!(pixel[0] < 150, y < 840, "wrong crop at {x},{y}");
+        } else {
+            assert_eq!(pixel, original, "unexpected change at {x},{y}");
+        }
+    }
+    assert!(
+        image::open(&src).unwrap().to_rgb8() == img,
+        "Artist modified the source"
+    );
+}
+
+#[tokio::test]
 async fn ma15_2_benchmark_r035_inferior_rejection_and_realesrgan_honest_check() {
     let dir = TempDir::new("bench");
     let state = setup_state(dir.path());
@@ -642,31 +746,7 @@ async fn ma15_2_benchmark_r035_inferior_rejection_and_realesrgan_honest_check() 
 
     let strokes = json!([{ "tool": "brush", "radius": 22, "points": [[90, 80], [130, 100]] }]);
 
-    // Without disclosure consent -> Artist reports honest "no_data"
-    let (st_b1, b1, _) = post_json(
-        &app,
-        "/ai/redraw/benchmark",
-        Some(&secret),
-        Some(json!({
-            "conversation_id": conv_id,
-            "page": "01.png",
-            "expected_revision": 1,
-            "strokes": strokes,
-            "methods": ["fast_cv", "smart_restore_bg", "artist"],
-            "consent_comfyui_disclosure": false
-        })),
-    )
-    .await;
-    assert_eq!(st_b1, StatusCode::OK, "bench1 failed: {b1}");
-    let art_row1 = b1["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| r["method"] == "artist")
-        .unwrap();
-    assert_eq!(art_row1["status"], "no_data");
-
-    // With disclosure consent -> Artist runs, produces harsh dark seam -> rejected_inferior=true!
+    // Artist runs directly without checkbox consent, produces harsh dark seam -> rejected_inferior=true!
     let (st_b2, b2, _) = post_json(
         &app,
         "/ai/redraw/benchmark",
@@ -677,7 +757,6 @@ async fn ma15_2_benchmark_r035_inferior_rejection_and_realesrgan_honest_check() 
             "expected_revision": 1,
             "strokes": strokes,
             "methods": ["fast_cv", "smart_restore_bg", "artist"],
-            "consent_comfyui_disclosure": true,
             "auto_reject_inferior": true
         })),
     )

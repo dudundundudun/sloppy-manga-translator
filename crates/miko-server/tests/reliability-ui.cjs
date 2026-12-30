@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const ui = fs.readFileSync("web_studio.html", "utf8");
+require("./retouch-bars.cjs");
 for (const match of ui.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) new vm.Script(match[1]);
 for (const name of ["background","content","grant"]) new vm.Script(fs.readFileSync("extension/" + name + ".js", "utf8"));
 const ids = [...ui.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi,"").matchAll(/\sid="([^"]+)"/g)].map(m=>m[1]);
@@ -422,6 +423,35 @@ async function testMonitor() {
   }
   dom.renderLiveMonitor({status:"running",live:stalled});
   assert.equal(widgets["lm-stall-banner"].style.display,"block");
+  // Verify compact monitor defaults (drawer collapsed), ETA, deferred chapter status, and local cloud-only hiding
+  const extraIds = ["lm-total-elapsed","lm-time-row","lm-time-elapsed","lm-time-eta","lm-chapter-status","lm-model-short","lm-btn-open-output","lm-btn-cloud-only","lm-btn-toggle-expand"];
+  for (const id of extraIds) widgets[id] = {style:{},classList:{toggle:noop}};
+  const dom2 = {document:{getElementById:id=>widgets[id],querySelectorAll:()=>[]},currentOutputDir:"C:\\Manga\\ch01_RU"};
+  vm.runInNewContext(excerpt("    let lmUserHidden =", "    function syncActivePageRowInList("),dom2);
+  dom2.renderLiveMonitor({
+    status:"running", done:0, total:50, elapsed_sec:3180,
+    live:{
+      run_id:"r1", stage:"llm", activity:"awaiting_response",
+      model:"llamacpp::gemma-4-31b-it-heretic-ara.i1-Q6_K.gguf",
+      batch_index:3, batches_total:3, step_elapsed_sec:322,
+      expected_keys:208, received_keys:0,
+      chapter_phrases_total:608, chapter_phrases_done:400,
+      drafted_pages:30, progress_pct:61, eta_sec:840
+    }
+  });
+  assert.equal(widgets["lm-btn-toggle-expand"].textContent, "Управление ▾", "monitor controls drawer should start collapsed by default");
+  assert.equal(widgets["lm-total-elapsed"].textContent, "61%");
+  assert.match(widgets["lm-time-elapsed"].textContent, /53м/);
+  assert.match(widgets["lm-time-eta"].textContent, /Осталось: ~14м/);
+  assert.match(widgets["lm-chapter-status"].textContent, /Текст готов: 30 из 50 стр\./);
+  assert.equal(widgets["lm-model-short"].textContent, "Модель: gemma-4-31b-it-heretic-ara.i1-Q6_K");
+  assert.equal(widgets["lm-btn-cloud-only"].style.display, "none");
+  assert.equal(widgets["lm-btn-open-output"].hidden, true);
+  dom2.renderLiveMonitor({status:"completed", done:50, total:50, elapsed_sec:4200, live:{run_id:"r1", stage:"completed", progress_pct:100}});
+  assert.equal(widgets["lm-btn-open-output"].hidden, false);
+  assert.equal(widgets["lm-total-elapsed"].textContent, "100%");
+  assert(ui.includes('id="btn-open-output-folder"'), "main sidebar must include open output folder button");
+  assert(!ui.includes('id="lm-analysis-badge"'), "analysis badge should be removed from main monitor card");
   for(const activity of ["queued","loading_model","awaiting_response","received","saving","saved"]) {
     assert.equal(monitor.monitorActivity({...stalled,activity},true).delayed,false);
   }
@@ -1839,14 +1869,14 @@ async function testAiRedrawManualMask() {
     assert(ui.includes(`id="${id}"`), `Missing MA-12 DOM element #${id}`);
   }
 
-  // Adult guard bar toggles on smart_reconstruct_occluded and stays hidden for fast_auto
+  // Adult guard bar stays hidden even on smart_reconstruct_occluded (Rule 26: zero click-bureaucracy)
   rctx.aiRedraw.methodsCatalog = [
     { id: "fast_auto", resolved_executor: "cv_laplace", resolved_executor_label: "CV", supports_prompt: false },
     { id: "smart_reconstruct_occluded", resolved_executor: "smart_local", resolved_executor_label: "Smart", supports_prompt: false, requires_adult_manual_confirm: true },
   ];
   rctx.document.getElementById("redraw-method-sel").value = "smart_reconstruct_occluded";
   rctx.aiRedrawOnMethodChange();
-  assert.equal(rctx.document.getElementById("redraw-adult-guard-bar").hidden, false);
+  assert.equal(rctx.document.getElementById("redraw-adult-guard-bar").hidden, true);
   rctx.document.getElementById("redraw-method-sel").value = "fast_auto";
   rctx.aiRedrawOnMethodChange();
   assert.equal(rctx.document.getElementById("redraw-adult-guard-bar").hidden, true);
@@ -2095,5 +2125,645 @@ async function testMikoChatAutoRetell() {
   assert.equal(chatStartCalls, 1, "specific page question must stay on regular /ai/chat/start");
 }
 
+async function testMinimalMikoAndRetouchStudio() {
+  for (const id of [
+    "miko-tab-chat", "miko-tab-tools", "miko-scope-hint", "miko-open-retouch-btn",
+    "miko-chip-1", "miko-chip-2", "miko-chip-3",
+    "btn-open-retouch-studio", "retouch-studio-modal", "rst-pages-list",
+    "rst-tool-rect", "rst-tool-brush", "rst-tool-erase", "rst-tool-context", "rst-clear-context-btn",
+    "rst-zoom-rng", "rst-zoom-pct-lbl", "rst-zoom-fit-btn", "rst-zoom-mask-btn",
+    "rst-scan-btn", "rst-auto-page-btn",
+    "rst-auto-isolate-bars-chk", "rst-keep-full-rect-btn", "rst-tool-snap", "rst-mode-mosaic", "rst-mode-translucent", "rst-mode-free",
+    "rst-auto-run-mode", "rst-cf-caps", "rst-auto-meta-lbl",
+    "rst-eng-fast", "rst-eng-smart", "rst-eng-comfyui",
+    "rst-bar-trim-wrap", "rst-trim-black-btn", "rst-trim-white-btn", "rst-smart-uncensor-chk",
+    "rst-cf-opts", "rst-cf-host", "rst-cf-port", "rst-cf-ckpt", "rst-cf-check-btn", "rst-cf-save-btn",
+    "rst-cf-prompt", "rst-cf-denoise", "rst-cf-tr-en-btn", "rst-cf-lora-row", "rst-cf-lora-1", "rst-cf-lora-1-w",
+    "rst-run-btn", "rst-cancel-btn", "rst-result-box", "rst-apply-btn", "rst-rollback-btn",
+    "rst-cmp-mode-diff", "rst-restore-brush-btn", "rst-restore-reset-btn", "rst-prev-after-canvas", "rst-prev-diff-canvas",
+  ]) {
+    assert(ui.includes(`id="${id}"`), `Missing minimalist Miko / Retouch Studio element #${id}`);
+  }
+  const rstCode = excerpt(
+    "    /* ==================== RETOUCH & UNCENSOR STUDIO WINDOW ==================== */",
+    "  </script>"
+  );
+  const map = new Map();
+  const mk = () => ({
+    hidden: false, disabled: false, checked: false, value: "", textContent: "", src: "", style: {},
+    dataset: {}, open: false,
+    children: [],
+    classList: { set: new Set(), toggle(c, v) { if (v) this.set.add(c); else this.set.delete(c); } },
+    setAttribute() {},
+    replaceChildren() { this.children = []; },
+    append(...els) { this.children.push(...els); },
+    appendChild(c) { this.children.push(c); },
+    close() { this.open = false; },
+    scrollTo() {},
+    getBoundingClientRect() { return { width: 500, height: 700, left: 0, top: 0 }; },
+  });
+  // Canvas subset for the rectangular ROI and pixel-mask paths. Draw a
+  // synthetic page and capture the actual /start body, including tight bounds.
+  const canvas = () => ({
+    getContext() {
+      const w = this.width;
+      const rgba = this.rgba = new Uint8Array(w * this.height * 4);
+      function paint(x,y,width,height,gray) {
+        for (let row=y; row<y+height; row++) {
+          const start=(row*w+x)*4;
+          rgba.fill(gray,start,start+width*4);
+        }
+      }
+      return {
+        createImageData: (width,height) => ({data:new Uint8Array(width*height*4)}),
+        putImageData: data => rgba.set(data.data),
+        fillRect: (x,y,width,height) => paint(x,y,width,height,255),
+        getImageData: () => ({data:rgba}),
+        drawImage(src,x,y) {
+          if (src.rgba) {
+            for(let j=0;j<src.height;j++) for(let i=0;i<src.width;i++) {
+              if(src.rgba[(j*src.width+i)*4+3]) rgba[((y+j)*w+x+i)*4+3]=255;
+            }
+            return;
+          }
+          rgba.fill(175);
+          if (src.bars) {
+            paint(160-x,300-y,180,4,0);
+            paint(160-x,340-y,180,4,0);
+          }
+          paint(170-x,380-y,60,60,0);
+        }
+      };
+    },
+  });
+  const rctx = {
+    atob, btoa, setTimeout, clearTimeout,
+    confirm: () => true,
+    document: {
+      createElement: tag => tag === "canvas" ? canvas() : mk(),
+      getElementById: id => {
+        if (id === "rst-mask-canvas") return null;
+        if (!map.has(id)) map.set(id, mk());
+        return map.get(id);
+      },
+      querySelectorAll: sel => sel === "#rst-thumbs .rst-thumb" ? (map.get("rst-thumbs")?.children || []) : [],
+    },
+  };
+  vm.runInNewContext(rstCode + "\nthis.rstState = rstState;", rctx);
+  const origPollJob = rctx.rstPollJob;
+  rctx.rstState.natW = 1000;
+  rctx.rstState.natH = 1400;
+  rctx.rstState.shapes = [{ kind: "rect", x0: 100, y0: 200, x1: 300, y1: 450 }];
+  assert.equal(JSON.stringify(rctx.rstComputeSelectionBounds(rctx.rstState.shapes, 2)), "[98,198,302,452]");
+
+  const control = id => rctx.document.getElementById("rst-"+id);
+  const state = rctx.rstState;
+  const roi = {kind:"rect",x0:100,y0:200,x1:400,y1:500};
+  const img = control("page-img");
+  img.naturalWidth=1000;
+  state.page={filename:"test.png",version:{revision:1}};
+  state.shapes=[];
+  const requests=[];
+  rctx.rstEnsureCtx=async()=>({conversationId:"test",request:async (route,body)=>{
+    requests.push({route,body});
+    return {json:async()=>({job_id:"job",phase:"done"})};
+  }});
+  rctx.rstPollJob=async()=>{};
+  assert(!ui.includes('id="rst-verify-adult"') && !ui.includes('id="rst-comfy-consent"'), "no bureaucratic checkboxes in Retouch Studio");
+  await rctx.rstResolveStroke(roi,false);
+  await rctx.rstStartGeneration();
+  assert.equal(state.shapes.length,0,"failed detection must leave no rectangle");
+  assert.equal(requests.length,0,"no automatic fallback or manual dispatch on failure");
+  state.shapes=[roi];
+  rctx.rstSelectionChanged();
+  await rctx.rstStartGeneration();
+  assert.equal(requests.length,0,"a stale solid frame cannot be sent in bars mode");
+  rctx.rstClearSelection();
+  img.bars=true;
+  await rctx.rstResolveStroke(roi,false);
+  assert.equal(control("run-btn").disabled,false,"valid bar mask enables run immediately with zero checkboxes");
+  await rctx.rstStartGeneration();
+  assert.equal(requests.length,1);
+  const {route,body}=requests[0];
+  assert.equal(route,"redraw/start");
+  assert.equal(body.bars_only,true);
+  assert.deepEqual(Array.from(body.explicit_mask_rect),[160,300,340,344]);
+  const bytes=Buffer.from(body.explicit_mask_b64,"base64");
+  assert.equal(bytes.filter(Boolean).length,1440);
+  const largeMask = new Uint8Array(4194304);
+  largeMask.fill(255,0,10);
+  largeMask.fill(255,4194297);
+  assert.equal(JSON.stringify(rctx.rstEncodeMask({data:largeMask}).runs),"[[0,10],[4194297,7]]");
+  for (let i=0;i<=40000;i+=2) largeMask[600+i]=255;
+  assert.equal(rctx.rstEncodeMask({data:largeMask}).tooLarge,true);
+  assert(bytes.subarray(4*180,40*180).every(p=>p===0));
+  rctx.rstSelectEngine("smart");
+  control("smart-uncensor-chk").checked=true;
+  rctx.rstSyncControlsUi();
+  assert.equal(control("run-btn").disabled,false);
+  state.comfyReady=true;
+  rctx.rstSelectEngine("comfyui");
+  rctx.rstSyncControlsUi();
+  assert.equal(control("run-btn").disabled,false,"ready ComfyUI runs in 1 click without consent checkbox");
+  // Photoshop-style zoom clamping (25%..800%) + pixelated class at >=200%
+  rctx.rstSetZoom(10);
+  assert.equal(state.zoom, 25);
+  rctx.rstSetZoom(999);
+  assert.equal(state.zoom, 800);
+  assert(control("canvas-wrap").classList.set.has("pixelated"), "pixelated rendering enabled at >=200% zoom");
+  rctx.rstSetZoom(100);
+  assert(!control("canvas-wrap").classList.set.has("pixelated"), "pixelated rendering off at 100%");
+
+  // Manual Context Panel tool ('context' / key 5) passes context_rect without polluting mask A
+  rctx.rstSetTool("context");
+  assert.equal(state.tool, "context");
+  state.contextRect = [100, 220, 460, 480];
+  state.comfyReady = true;
+  rctx.rstSelectEngine("comfyui");
+  rctx.rstSyncControlsUi();
+  assert.equal(control("context-row").hidden, false);
+  await rctx.rstStartGeneration();
+  assert.equal(requests.length, 2);
+  assert.deepEqual(Array.from(requests[1].body.context_rect), [100, 220, 460, 480]);
+  await rctx.rstRequestVisionHint();
+  assert.equal(requests.length, 3);
+  assert.equal(requests[2].route, "redraw/artist/vision_hint");
+  assert.deepEqual(Array.from(requests[2].body.context_rect), [100, 220, 460, 480]);
+  rctx.rstClearContextRect();
+  assert.equal(state.contextRect, null);
+  assert.equal(control("context-row").hidden, true);
+  state.comfyReady = false;
+  rctx.rstSyncControlsUi();
+  assert.equal(control("run-btn").disabled, true);
+
+  // Non-SDXL checkpoints (Anima/Flux/Krea/LTX) and photoreal checkpoints are flagged & deprioritized vs Illustrious
+  assert.equal(rctx.rstIsNonSdxlCheckpoint("ANIMA\\Animalka_v52.safetensors"), true);
+  assert.equal(rctx.rstIsNonSdxlCheckpoint("KREA\\finepornV5INT8FP8_v5FP8.safetensors"), true);
+  assert.equal(rctx.rstIsNonSdxlCheckpoint("ltx-2.3-22b-dev-fp8.safetensors"), true);
+  assert.equal(rctx.rstIsNonSdxlCheckpoint("SDXL\\waiIllustriousSDXL_v170.safetensors"), false);
+  assert(rctx.rstScoreSdxlCheckpoint("SDXL\\waiIllustriousSDXL_v170.safetensors") > rctx.rstScoreSdxlCheckpoint("KREA\\finepornV5INT8FP8_v5FP8.safetensors"));
+  assert(rctx.rstScoreSdxlCheckpoint("SDXL\\waiIllustriousSDXL_v170.safetensors") > rctx.rstScoreSdxlCheckpoint("ILLUSTRIOUS\\animePopCute_v70f.fp16.safetensors"));
+
+  // Badge never says "Не подключён" when ComfyUI is already reachable
+  rctx.rstState.comfyReady = false;
+  rctx.rstState.comfyProbe = { reachable: true, checkpoints: ["waiNSFWIllustrious_v14.safetensors"] };
+  rctx.rstSyncComfyBadgeUi();
+  assert.equal(rctx.document.getElementById("rst-cf-badge").textContent, "Выберите модель");
+
+  // Bar extractor isolates thick 16px black censor bar while preserving thin 2px manga ink lineart
+  const bw = 80, bh = 80;
+  const rgba = new Uint8Array(bw * bh * 4).fill(245);
+  for (let i = 3; i < rgba.length; i += 4) rgba[i] = 255;
+  // Thin 2px ink line at y=10..11 (must NOT be masked!)
+  for (let y = 10; y <= 11; y++) {
+    for (let x = 5; x < 75; x++) {
+      const o = (y * bw + x) * 4;
+      rgba[o] = 10; rgba[o + 1] = 10; rgba[o + 2] = 10;
+    }
+  }
+  // Thick 16px censor bar at y=40..55, x=15..65 (MUST be masked!)
+  for (let y = 40; y <= 55; y++) {
+    for (let x = 15; x <= 65; x++) {
+      const o = (y * bw + x) * 4;
+      rgba[o] = 12; rgba[o + 1] = 12; rgba[o + 2] = 12;
+    }
+  }
+  const barRes = rctx.rstExtractBarMaskPixels(rgba, null, bw, bh, "black", 3);
+  assert(barRes.count > 400, "censor bar must be extracted");
+  assert.equal(barRes.data[10 * bw + 40], 0, "thin 2px manga ink outline must stay protected");
+  assert.equal(barRes.data[48 * bw + 40], 255, "center of thick black censor bar must be masked");
+
+  // Zero-VRAM RU -> EN prompt tag helper
+  const enTags = rctx.rstConvertRuPromptToEnTags("рука держит пенис");
+  assert.match(enTags, /hand holding/i);
+  assert.match(enTags, /penis/i);
+  assert.match(enTags, /uncensored/i);
+
+  // Neural YOLOv11m-seg candidate pixel mask decoding keeps exact pixels between bars protected
+  const maskBytes = new Uint8Array(10 * 10);
+  maskBytes[0] = 255;
+  maskBytes[99] = 255;
+  const b64Mask = Buffer.from(maskBytes).toString("base64");
+  rctx.atob = s => Buffer.from(s, "base64").toString("binary");
+  const yolo = {id:"c_yolo_1",kind:"censor_bar",rect:[10,20,20,30],seg_mask_b64:b64Mask};
+  assert.deepEqual(Array.from(rctx.rstCandidatePixels(yolo).data),Array.from(maskBytes));
+  rctx.rstClearSelection();
+  rctx.rstSelectCandidate({...yolo,seg_mask_b64:"YQ=="});
+  assert.equal(state.shapes.length,0,"invalid segmentation never turns into a rectangle");
+  img.bars=false;
+  rctx.rstSelectCandidate({kind:"censor_bar",id:"cv",rect:[100,200,400,500]});
+  assert.equal(state.shapes.length,0,"no pixel evidence in CV box");
+  const hint=Buffer.alloc(300*300);
+  hint.fill(255,100*300,104*300);
+  img.bars=true;
+  state.neuralDetectorReady=true;
+  rctx.rstScanCandidates=async()=>{
+    state.scanRevision=1;
+    state.scanCandidates=[{...yolo,rect:[100,200,400,500],seg_mask_b64:hint.toString("base64")}];
+    return state.scanCandidates;
+  };
+  await rctx.rstResolveStroke(roi,false);
+  assert.equal(rctx.rstCurrentMask().nonzero,720,"neural hints select just the intersecting bar");
+  // A false-positive neural hint on empty/non-bar pixels must not hide real thin bars inside the frame
+  const missHint=Buffer.alloc(300*300);
+  missHint.fill(255,0,30*300);
+  rctx.rstClearSelection();
+  state.scanRevision=1;
+  state.scanCandidates=[{...yolo,rect:[100,200,400,500],seg_mask_b64:missHint.toString("base64")}];
+  await rctx.rstResolveStroke(roi,false);
+  assert.equal(rctx.rstCurrentMask().nonzero,1440,"non-matching neural hint falls back to geometric bars inside frame");
+  const reqBeforeScan = requests.length;
+  await rctx.rstSelectPageBars();
+  assert.equal(requests.length, reqBeforeScan, "scanning only creates a draft");
+  state.scanRevision=null;
+  rctx.rstScanCandidates=async()=>{ state.maskVersion++; };
+  await rctx.rstResolveStroke(roi,false);
+  assert.equal(state.shapes.length,1,"discard stale scan responses");
+
+  // RT-1: Preview & save race protection (A -> B -> resp B -> resp A, A -> B -> A, poll/error/cancel/close/page/mask)
+  rctx.rstPollJob = origPollJob;
+  const flush = () => new Promise(r => setImmediate(r));
+  const defer = () => {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  };
+  const previewCalls = [];
+  const proposeCalls = [];
+  const confirmCalls = [];
+  let statusResp = null;
+  rctx.rstEnsureCtx = async () => ({
+    conversationId: "conv-rt1",
+    request: async (route, body) => {
+      if (route === "redraw/preview") {
+        const d = defer();
+        previewCalls.push({ route, body, ...d });
+        return { json: () => d.promise };
+      }
+      if (route === "redraw/status") {
+        return { json: async () => statusResp };
+      }
+      if (route === "actions/propose") {
+        proposeCalls.push(body);
+        return { json: async () => ({ status: "ready", proposal_id: "prop-" + proposeCalls.length }) };
+      }
+      if (route === "actions/confirm") {
+        confirmCalls.push(body);
+        return { json: async () => ({ status: "done", result: { revision: 2 } }) };
+      }
+      if (route === "redraw/cancel") {
+        return { json: async () => ({ status: "cancelled" }) };
+      }
+      throw new Error("Unexpected RT-1 route: " + route);
+    },
+  });
+  const afterImg = control("prev-after-img");
+  const beforeImg = control("prev-before-img");
+  const applyBtn = control("apply-btn");
+  const makeJob = (id = "job-rt1") => ({
+    id,
+    conversationId: "conv-rt1",
+    page: "test.png",
+    revision: 1,
+    maskVersion: state.maskVersion,
+    phase: "done",
+    variantsRequested: 2,
+    variants: [
+      { variant_id: "vA", index: 0, speculative_reconstruction: false },
+      { variant_id: "vB", index: 1, speculative_reconstruction: true },
+    ],
+    selectedVariantId: null,
+    loadedVariantId: null,
+    thumbCache: new Map(),
+    baseLoaded: false,
+    stale: false,
+    pollTimer: null,
+  });
+
+  // Case 1: Select A (request in flight), then select B; B resolves first, then stale A resolves later.
+  // Button must stay disabled during loading, screen must keep B, and apply must save B.
+  state.natW = 1000;
+  state.natH = 1400;
+  state.page = { filename: "test.png", version: { revision: 1 } };
+  state.job = makeJob("job-race");
+  afterImg.src = "";
+  beforeImg.src = "";
+  const selA = rctx.rstSelectVariant("vA");
+  assert.equal(applyBtn.disabled, true, "RT-1: apply must be disabled while A is loading");
+  await flush();
+  const selB = rctx.rstSelectVariant("vB");
+  assert.equal(applyBtn.disabled, true, "RT-1: apply must stay disabled while B is loading");
+  await flush();
+  const reqA = previewCalls.find(c => c.body.view === "variant_full" && c.body.variant_id === "vA");
+  const reqBase = previewCalls.find(c => c.body.view === "base_full");
+  const reqB = previewCalls.find(c => c.body.view === "variant_full" && c.body.variant_id === "vB");
+  assert(reqA && reqB && reqBase, "RT-1: both variant_full and base_full requests dispatched");
+  reqBase.resolve({ image_data_url: "data:image/png;base64,BASE" });
+  reqB.resolve({ image_data_url: "data:image/png;base64,VB" });
+  await selB;
+  assert.equal(afterImg.src, "data:image/png;base64,VB", "RT-1: B rendered when B arrives");
+  assert.equal(applyBtn.disabled, false, "RT-1: apply enabled once B is loaded");
+  // Now late A arrives! It MUST NOT overwrite B on screen or alter saved variant!
+  reqA.resolve({ image_data_url: "data:image/png;base64,VA" });
+  await selA;
+  assert.equal(afterImg.src, "data:image/png;base64,VB", "RT-1: late A response must not overwrite B");
+  assert.equal(applyBtn.disabled, false, "RT-1: apply remains enabled for loaded B");
+  await rctx.rstApplySelectedVariant();
+  assert.equal(proposeCalls.length, 1, "RT-1: propose sent once");
+  assert.equal(proposeCalls[0].args.variant_id, "vB", "RT-1: saved variant_id matches visible B");
+
+  // Case 2: A -> B -> A repeat selection (all 3 in flight); stale B and first A must not overwrite second A.
+  previewCalls.length = 0;
+  proposeCalls.length = 0;
+  state.natW = 1000;
+  state.natH = 1400;
+  state.page = { filename: "test.png", version: { revision: 1 } };
+  state.job = makeJob("job-aba");
+  afterImg.src = "";
+  const pA1 = rctx.rstSelectVariant("vA");
+  await flush();
+  const pB1 = rctx.rstSelectVariant("vB");
+  await flush();
+  const pA2 = rctx.rstSelectVariant("vA");
+  await flush();
+  const vReqs = previewCalls.filter(c => c.body.view === "variant_full");
+  assert.equal(vReqs.length, 3, "RT-1: A->B->A dispatched 3 preview requests");
+  previewCalls.filter(c => c.body.view === "base_full").forEach(c => c.resolve({ image_data_url: "data:image/png;base64,BASE" }));
+  vReqs[2].resolve({ image_data_url: "data:image/png;base64,VA_SECOND" });
+  await pA2;
+  assert.equal(afterImg.src, "data:image/png;base64,VA_SECOND");
+  vReqs[1].resolve({ image_data_url: "data:image/png;base64,VB_STALE" });
+  vReqs[0].resolve({ image_data_url: "data:image/png;base64,VA_FIRST_STALE" });
+  await Promise.all([pA1, pB1]);
+  assert.equal(afterImg.src, "data:image/png;base64,VA_SECOND", "RT-1: stale B and first A must not overwrite second A");
+  await rctx.rstApplySelectedVariant();
+  assert.equal(proposeCalls[0].args.variant_id, "vA", "RT-1: A->B->A saves A");
+
+  // Case 2b: Slow img.decode() keeps apply disabled until decoding completes, and page switch invalidates it.
+  previewCalls.length = 0;
+  proposeCalls.length = 0;
+  state.natW = 1000;
+  state.natH = 1400;
+  state.page = { filename: "test.png", version: { revision: 1 } };
+  state.job = makeJob("job-decode");
+  const decGate = defer();
+  afterImg.decode = () => decGate.promise;
+  const pDec = rctx.rstSelectVariant("vA");
+  await flush();
+  previewCalls.filter(c => c.body.view === "base_full").forEach(c => c.resolve({ image_data_url: "data:image/png;base64,BASE" }));
+  previewCalls.find(c => c.body.view === "variant_full").resolve({ image_data_url: "data:image/png;base64,VA_DEC" });
+  await flush();
+  assert.equal(applyBtn.disabled, true, "RT-1: apply stays disabled while img.decode() is pending");
+  // Switch page while decode is pending -> must discard when decode finishes
+  state.page = { filename: "other_page.png", version: { revision: 1 } };
+  decGate.resolve();
+  await pDec;
+  assert.equal(applyBtn.disabled, true, "RT-1: page switch during decode blocks apply");
+  await rctx.rstApplySelectedVariant();
+  assert.equal(proposeCalls.length, 0, "RT-1: cannot apply after page switch");
+  delete afterImg.decode;
+  state.natW = 1000;
+  state.natH = 1400;
+  state.page = { filename: "test.png", version: { revision: 1 } };
+
+  // Case 3: Polling reports phase=done while variant preview is STILL loading -> apply stays disabled until loaded.
+  previewCalls.length = 0;
+  state.natW = 1000;
+  state.natH = 1400;
+  state.page = { filename: "test.png", version: { revision: 1 } };
+  state.job = makeJob("job-poll");
+  state.job.phase = "running";
+  state.job.variants = [];
+  afterImg.src = "";
+  applyBtn.disabled = true;
+  statusResp = {
+    phase: "done",
+    stale: false,
+    variants: [
+      { variant_id: "vA", index: 0, speculative_reconstruction: false },
+      { variant_id: "vB", index: 1, speculative_reconstruction: false },
+    ],
+  };
+  const pollP = rctx.rstPollJob();
+  await flush();
+  assert.equal(applyBtn.disabled, true, "RT-1: poll done must not enable apply before variant_full loads");
+  const pollVarReq = previewCalls.find(c => c.body.view === "variant_full" && c.body.variant_id === "vA");
+  const pollBaseReq = previewCalls.find(c => c.body.view === "base_full");
+  assert(pollVarReq, "RT-1: poll triggered initial variant_full load");
+  if (pollBaseReq) pollBaseReq.resolve({ image_data_url: "data:image/png;base64,BASE" });
+  pollVarReq.resolve({ image_data_url: "data:image/png;base64,VA_POLL" });
+  await pollP;
+  assert.equal(afterImg.src, "data:image/png;base64,VA_POLL");
+  assert.equal(applyBtn.disabled, false, "RT-1: apply enabled after poll's initial variant finishes loading");
+
+  // Case 4: Load error on B keeps apply disabled (cannot save old A), retry B succeeds.
+  previewCalls.length = 0;
+  proposeCalls.length = 0;
+  const errB = rctx.rstSelectVariant("vB");
+  assert.equal(applyBtn.disabled, true, "RT-1: switching to B disables apply immediately");
+  await flush();
+  const errReqB = previewCalls.find(c => c.body.view === "variant_full" && c.body.variant_id === "vB");
+  assert(errReqB, "RT-1: B preview dispatched");
+  errReqB.reject(new Error("network fail"));
+  await errB;
+  assert.equal(applyBtn.disabled, true, "RT-1: failed B preview keeps apply disabled");
+  await rctx.rstApplySelectedVariant();
+  assert.equal(proposeCalls.length, 0, "RT-1: cannot apply when selected variant failed to load");
+  const retryB = rctx.rstSelectVariant("vB");
+  await flush();
+  const retryReqB = previewCalls.filter(c => c.body.view === "variant_full" && c.body.variant_id === "vB").pop();
+  retryReqB.resolve({ image_data_url: "data:image/png;base64,VB_RETRY" });
+  await retryB;
+  assert.equal(afterImg.src, "data:image/png;base64,VB_RETRY");
+  assert.equal(applyBtn.disabled, false, "RT-1: retry B re-enables apply");
+
+  // Case 5: Mask drift / page change / cancel / modal close invalidate in-flight preview and block apply.
+  previewCalls.length = 0;
+  proposeCalls.length = 0;
+  const driftSel = rctx.rstSelectVariant("vA");
+  await flush();
+  const driftReq = previewCalls.find(c => c.body.view === "variant_full" && c.body.variant_id === "vA");
+  state.maskVersion++;
+  driftReq.resolve({ image_data_url: "data:image/png;base64,VA_DRIFT" });
+  await driftSel;
+  assert.notEqual(afterImg.src, "data:image/png;base64,VA_DRIFT", "RT-1: maskVersion drift discards late preview");
+  assert.equal(applyBtn.disabled, true, "RT-1: maskVersion drift keeps apply disabled");
+  await rctx.rstApplySelectedVariant();
+  assert.equal(proposeCalls.length, 0, "RT-1: maskVersion drift blocks apply");
+
+  // Cancel invalidates in-flight preview
+  previewCalls.length = 0;
+  state.job = makeJob("job-cancel");
+  const cancelSel = rctx.rstSelectVariant("vA");
+  await flush();
+  const cancelReq = previewCalls.find(c => c.body.view === "variant_full" && c.body.variant_id === "vA");
+  await rctx.rstCancelGeneration();
+  cancelReq.resolve({ image_data_url: "data:image/png;base64,VA_CANCELLED" });
+  await cancelSel;
+  assert.notEqual(afterImg.src, "data:image/png;base64,VA_CANCELLED", "RT-1: cancel discards late preview");
+  assert.equal(applyBtn.disabled, true, "RT-1: cancel keeps apply disabled");
+
+  // Closing Retouch Studio modal invalidates finished job & in-flight preview
+  previewCalls.length = 0;
+  state.job = makeJob("job-close");
+  const modalEl = rctx.document.getElementById("retouch-studio-modal");
+  modalEl.open = true;
+  const closeSel = rctx.rstSelectVariant("vA");
+  await flush();
+  const closeReq = previewCalls.find(c => c.body.view === "variant_full" && c.body.variant_id === "vA");
+  rctx.closeRetouchStudio();
+  closeReq.resolve({ image_data_url: "data:image/png;base64,VA_CLOSED" });
+  await closeSel;
+  assert.equal(state.job, null, "RT-1: closeRetouchStudio clears job");
+  assert.notEqual(afterImg.src, "data:image/png;base64,VA_CLOSED", "RT-1: close discards late preview");
+  // RT-4: Mosaic & Translucent modes set appropriate denoise defaults and send explicit censor_prep_mode
+  const rt4Reqs = [];
+  rctx.rstPollJob = async () => {};
+  rctx.rstEnsureCtx = async () => ({
+    conversationId: "conv-rt4",
+    request: async (route, body) => {
+      rt4Reqs.push({ route, body });
+      return { json: async () => ({ job_id: "job-rt4", phase: "done" }) };
+    },
+  });
+  state.natW = 1000;
+  state.natH = 1400;
+  state.page = { filename: "test.png", version: { revision: 1 } };
+  state.comfyReady = true;
+  rctx.rstSelectEngine("comfyui");
+  rctx.rstSetMode("mosaic");
+  assert.equal(control("cf-denoise").value, "0.70", "RT-4: mosaic suggests denoise 0.70");
+  state.shapes = [{ kind: "rect", x0: 120, y0: 220, x1: 220, y1: 320 }];
+  rctx.rstSelectionChanged();
+  await rctx.rstStartGeneration();
+  assert.equal(rt4Reqs[0].body.censor_prep_mode, "mosaic", "RT-4: mosaic sends censor_prep_mode=mosaic");
+  assert.equal(rt4Reqs[0].body.occluded_region, true, "RT-4: mosaic sets occluded_region=true");
+  assert.equal(rt4Reqs[0].body.denoise, 0.7, "RT-4: mosaic sends honest denoise 0.70");
+
+  rctx.rstSetMode("translucent");
+  assert.equal(control("cf-denoise").value, "0.60", "RT-4: translucent suggests denoise 0.60");
+  state.shapes = [{ kind: "rect", x0: 120, y0: 220, x1: 220, y1: 320 }];
+  rctx.rstSelectionChanged();
+  await rctx.rstStartGeneration();
+  assert.equal(rt4Reqs[1].body.censor_prep_mode, "translucent", "RT-4: translucent sends censor_prep_mode=translucent");
+  assert.equal(rt4Reqs[1].body.occluded_region, true, "RT-4: translucent sets occluded_region=true");
+  assert.equal(rt4Reqs[1].body.denoise, 0.6, "RT-4: translucent sends honest denoise 0.60");
+
+  rctx.rstSetMode("bars");
+  assert.equal(control("cf-denoise").value, "0.90", "RT-4: bars restores denoise 0.90 without Fooocus");
+  // P0-1: Honest denoise slider — Fooocus defaults bars to 1.00 when switching to bars, and label matches slider honestly
+  state.comfyProbe = { reachable: true, has_fooocus_inpaint: true, checkpoints: ["waiIllustriousSDXL.safetensors"] };
+  rctx.rstSyncDenoiseLabel();
+  assert.equal(control("cf-denoise-lbl").textContent, "0.90", "P0-1: denoise label honestly matches slider (no hidden override)");
+  rctx.rstSetMode("mosaic");
+  assert.equal(control("cf-denoise-lbl").textContent, "0.70", "RT-5: mosaic keeps honest 0.70 label");
+  rctx.rstSetMode("bars");
+  assert.equal(control("cf-denoise").value, "1.00", "P0-1: switching to bars with Fooocus defaults slider to 1.00");
+  assert.equal(control("cf-denoise-lbl").textContent, "1.00", "P0-1: denoise label reflects 1.00");
+
+  // P0-1 & P0-4: Seed randomization + lock toggle + prompt clear button + page switch reset
+  assert.equal(typeof rt4Reqs[0].body.seed, "number", "P0-1: Artist request includes explicit seed");
+  assert(rt4Reqs[0].body.seed > 0, "P0-1: seed is positive integer");
+  state.lastSeed = 777777;
+  rctx.rstToggleSeedLock();
+  assert.equal(state.seedLocked, true, "P0-1: seed lock enabled");
+  state.shapes = [{ kind: "rect", x0: 120, y0: 220, x1: 220, y1: 320 }];
+  rctx.rstSetMode("mosaic");
+  state.shapes = [{ kind: "rect", x0: 120, y0: 220, x1: 220, y1: 320 }];
+  rctx.rstSelectionChanged();
+  await rctx.rstStartGeneration();
+  assert.equal(rt4Reqs[2].body.seed, 777777, "P0-1: locked seed is reused");
+  rctx.rstToggleSeedLock();
+  assert.equal(state.seedLocked, false, "P0-1: seed lock toggled back off");
+  control("cf-prompt").value = "manual test prompt";
+  rctx.rstSyncComfyLangHint();
+  assert.equal(control("cf-clear-prompt-btn").hidden, false, "P0-4: clear prompt button visible when prompt non-empty");
+  rctx.rstClearComfyPrompt();
+  assert.equal(control("cf-prompt").value, "", "P0-4: clear prompt resets textarea for WD14");
+  assert.equal(control("cf-clear-prompt-btn").hidden, true, "P0-4: clear prompt button hidden when empty");
+  rctx.rstSetMode("bars");
+
+  // RT-6: Diff compare mode and Restore-Original partial undo strokes forwarded in actions/propose
+  rctx.rstSetCompareMode("diff");
+  assert.equal(control("prev-diff-card").hidden, false, "RT-6: diff card shown in diff mode");
+  assert.equal(control("prev-after-card").hidden, true, "RT-6: after card hidden in diff mode");
+  rctx.rstSetCompareMode("after");
+  const rt6Proposes = [];
+  rctx.rstEnsureCtx = async () => ({
+    conversationId: "conv-rt6",
+    request: async (route, body) => {
+      if (route === "actions/propose") {
+        rt6Proposes.push(body);
+        return { json: async () => ({ status: "ready", proposal_id: "prop-rt6" }) };
+      }
+      if (route === "actions/confirm") return { json: async () => ({ status: "done", result: { revision: 3 } }) };
+      return { json: async () => ({ pages: [] }) };
+    },
+  });
+  state.natW = 1000;
+  state.natH = 1400;
+  state.page = { filename: "test.png", version: { revision: 2 } };
+  state.job = {
+    id: "job-rt6",
+    conversationId: "conv-rt6",
+    page: "test.png",
+    revision: 2,
+    maskVersion: state.maskVersion,
+    phase: "done",
+    variantsRequested: 1,
+    variants: [{ variant_id: "v1", index: 0, speculative_reconstruction: false }],
+    selectedVariantId: "v1",
+    loadedVariantId: "v1",
+    selectSeq: 1,
+    compareRect: [100, 100, 300, 300],
+    restoreStrokes: [{ radius: 14, points: [[150, 160], [170, 165]] }],
+    thumbCache: new Map(),
+    baseLoaded: true,
+    stale: false,
+    pollTimer: null,
+  };
+  await rctx.rstApplySelectedVariant();
+  assert.equal(rt6Proposes.length, 1, "RT-6: apply sent propose");
+  assert.equal(rt6Proposes[0].args.restore_strokes.length, 1, "RT-6: restore_strokes forwarded to apply_redraw_layer");
+  assert.deepEqual(rt6Proposes[0].args.restore_strokes[0].points, [[150, 160], [170, 165]]);
+
+  // RT-8: Optional LoRA selector populates from probe and forwards loras[] in redraw/start
+  state.comfyProbe = {
+    reachable: true,
+    checkpoints: ["SDXL\\NoobAI-XL-Vpred-1.0.safetensors"],
+    loras: ["SDXL\\decensor_v2.safetensors"],
+    has_model_sampling_discrete: true,
+    has_lanpaint_ksampler: true,
+    tile_controlnet_model: "xinsir-controlnet-tile-sdxl-1.0.safetensors",
+  };
+  rctx.rstSyncComfyBadgeUi("SDXL\\NoobAI-XL-Vpred-1.0.safetensors");
+  assert.equal(control("cf-lora-row").hidden, false, "RT-8: LoRA row shown when ComfyUI reports LoRAs");
+  control("cf-lora-1").value = "SDXL\\decensor_v2.safetensors";
+  control("cf-lora-1-w").value = "0.85";
+  const rt8Reqs = [];
+  rctx.rstPollJob = async () => {};
+  rctx.rstEnsureCtx = async () => ({
+    conversationId: "conv-rt8",
+    request: async (route, body) => {
+      rt8Reqs.push({ route, body });
+      return { json: async () => ({ job_id: "job-rt8", phase: "done" }) };
+    },
+  });
+  state.natW = 1000;
+  state.natH = 1400;
+  state.page = { filename: "test.png", version: { revision: 3 } };
+  state.comfyReady = true;
+  rctx.rstSelectEngine("comfyui");
+  rctx.rstSetMode("mosaic");
+  state.shapes = [{ kind: "rect", x0: 120, y0: 220, x1: 220, y1: 320 }];
+  rctx.rstSelectionChanged();
+  await rctx.rstStartGeneration();
+  assert.equal(rt8Reqs[0].route, "redraw/start");
+  assert.equal(
+    JSON.stringify(rt8Reqs[0].body.loras),
+    JSON.stringify([{ name: "SDXL\\decensor_v2.safetensors", strength: 0.85 }]),
+  );
+}
+
 const watchdog=setTimeout(()=>{throw Error("UI test timeout");},15000);
-Promise.all([testMikoReadiness(), testMikoStory(), testMikoChatAutoRetell(), testSavedPage(), testMonitor(), testFolderRecovery(), testModelCatalogAndQwen4(), testEditor(), testChapterEditor(), testChapterFont(), testReadings(), testExtension(), testUiAccessibilityAndModals(), testAiRedrawManualMask()]).then(()=>console.log("OK: Miko readiness and chat, auto full-chapter retelling, Story scopes, drafts and export, SSE and polling, folder recovery, Qwen4 catalog, draft protection, editor, AI Redraw & Smart/SFX/Upscale, kana and kanji, chapter import and render, find, reports, extension, UI accessibility, modals, syntax and unique IDs")).catch(e=>{console.error(e);process.exitCode=1}).finally(()=>clearTimeout(watchdog));
+Promise.all([testMikoReadiness(), testMikoStory(), testMikoChatAutoRetell(), testMinimalMikoAndRetouchStudio(), testSavedPage(), testMonitor(), testFolderRecovery(), testModelCatalogAndQwen4(), testEditor(), testChapterEditor(), testChapterFont(), testReadings(), testExtension(), testUiAccessibilityAndModals(), testAiRedrawManualMask()]).then(()=>console.log("OK: Miko readiness and chat, auto full-chapter retelling, minimalist Miko & Retouch Studio, Story scopes, drafts and export, SSE and polling, folder recovery, Qwen4 catalog, draft protection, editor, AI Redraw & Smart/SFX/Upscale, kana and kanji, chapter import and render, find, reports, extension, UI accessibility, modals, syntax and unique IDs")).catch(e=>{console.error(e);process.exitCode=1}).finally(()=>clearTimeout(watchdog));

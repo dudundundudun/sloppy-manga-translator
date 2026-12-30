@@ -1579,6 +1579,9 @@ pub struct RedrawCandidate {
     pub sfx_protect_suggested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub art_class_hint: Option<String>,
+    /// Optional tight row-major base64 mask (`0`/`255`, width*height == rect) from neural segmentation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seg_mask_b64: Option<String>,
 }
 
 /// Deterministic stable ID for a redraw candidate from kind, source, and coordinates.

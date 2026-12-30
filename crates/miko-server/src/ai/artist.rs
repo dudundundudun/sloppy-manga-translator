@@ -7,19 +7,26 @@ use super::{
     actions::{parse_strict_body, ActionError, ActionResult},
     comfyui::{
         graph::{
-            build_sdxl_inpaint_graph, compose_comfy_output, prepare_comfy_inputs,
-            validate_comfy_graph, ComfyInpaintParams, EXPECTED_OUTPUT_NODE_ID,
-            FORBIDDEN_NETWORK_NODES, PROFILE_SDXL_INPAINT_V1, REQUIRED_GRAPH_NODES,
+            build_sdxl_inpaint_graph_full, build_wd14_tagger_graph, clean_wd14_tags_for_decensor,
+            compose_comfy_output, enforce_monochrome_inside_mask, is_vpred_checkpoint,
+            prepare_comfy_inputs, prepare_comfy_inputs_detailed, split_mask_into_comfy_clusters,
+            validate_comfy_graph, validate_wd14_tagger_graph, CensorPrepMode, ComfyInpaintParams,
+            ControlNetOpt, FooocusInpaintFiles, LoraSlot, PreparedComfyInputs, SdxlGraphOptions,
+            EXPECTED_OUTPUT_NODE_ID, FORBIDDEN_NETWORK_NODES, PROFILE_SDXL_INPAINT_V1,
+            REQUIRED_GRAPH_NODES,
         },
         hex32_to_uuid_v4, load_calibrations, read_comfy_cfg, release_idle_onnx_engines,
-        transport::{resolve_loopback_endpoint, ComfyClient, ComfyWsEvent, SubmitPromptOutcome},
+        transport::{
+            extract_comfy_history_error, resolve_loopback_endpoint, ComfyClient, ComfyProbeReport,
+            ComfyWsEvent, SubmitPromptOutcome,
+        },
         MIN_FREE_RAM_MIB, MIN_FREE_VRAM_MIB, SAFETY_HEADROOM_MIB, SDXL_UNLOAD_IDLE_THRESHOLD_MIB,
     },
     redraw::{
         check_disk_still_matches, check_image_bounds, detect_lama_capability, ensure_page_in_scope,
         job_still_active_for_tab, no_store_json, resolve_scope, safe_page_key,
-        validate_live_page_state, validate_mask_input, RedrawJob, RedrawJobPhase,
-        RedrawVariantRecord,
+        validate_live_page_state, validate_mask_input, validate_mask_with_runs, RedrawJob,
+        RedrawJobPhase, RedrawVariantRecord,
     },
     selection,
     smart::{load_verified_profiles, record_profile_observation_with_key, reject_inferior_profile},
@@ -37,9 +44,9 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use image::{codecs::jpeg::JpegEncoder, GrayImage, Luma};
 use miko_cleaner::{
-    analyze_art_ring, preview_redraw_mask_a, ArtClass, CleanOptions, R035Metrics,
-    RedrawCandidateRequest, RedrawExecutor, RedrawMaskInput, RedrawMethod, RedrawStrokeInput,
-    RedrawTransform, RustCleanerEngine, CLEAN_ALGO_VERSION,
+    analyze_art_ring, compute_r035_metrics, preview_redraw_mask_a, ArtClass, CleanOptions,
+    R035Metrics, RedrawCandidateRequest, RedrawExecutor, RedrawMaskInput, RedrawMethod,
+    RedrawStrokeInput, RedrawTransform, RustCleanerEngine, CLEAN_ALGO_VERSION,
 };
 use miko_core::{
     compute_rgb_pixels_sha256, compute_sfx_exclusion_hash,
@@ -58,7 +65,7 @@ use std::{
 };
 
 const MAX_ARTIST_PROMPT_CHARS: usize = 800;
-const ARTIST_POLL_TICKS: usize = 360;
+const ARTIST_POLL_TICKS: usize = 900;
 
 /// Explicit graph capability report for the single pinned `sdxl_inpaint_v1` graph (MA-15.1).
 /// Never advertises unsupported monochrome or ControlNet preservation switches!
@@ -134,33 +141,26 @@ pub(crate) fn artist_availability(state: &AppState) -> (bool, Option<String>, St
 }
 
 /// Deterministic prompt suggestion derived strictly from the unmasked context ring (`ArtClass`),
-/// guaranteeing full Artist functionality even when local Vision is disabled or absent (MA-15.1).
+/// guaranteeing clean manga/anatomy-aware Illustrious tags even without Vision (MA-15.1).
 fn deterministic_prompt_for_art_class(art_class: ArtClass, is_occluded: bool) -> (String, String) {
-    let pos = match art_class {
-        ArtClass::Flat => {
-            "clean manga background fill, smooth uniform tone matching surrounding paper, no text"
-        }
-        ArtClass::Screentone => {
-            "clean manga background art, consistent dot screentone halftone pattern, crisp ink, no text"
-        }
-        ArtClass::Hatching => {
-            "clean manga background art, consistent fine parallel hatching ink lines, no text"
-        }
-        ArtClass::Lineart => {
-            "clean manga lineart continuation, crisp black ink strokes matching surrounding artwork, no text"
-        }
-        ArtClass::Mixed => {
-            "clean manga illustration background, consistent ink lines and shading matching context, no text"
-        }
+    let style = match art_class {
+        ArtClass::Flat => "clean manga ink lineart, smooth shading",
+        ArtClass::Screentone => "clean manga ink lineart, subtle screentone shading",
+        ArtClass::Hatching => "clean manga ink lineart, fine hatching shading",
+        ArtClass::Lineart => "crisp black ink manga lineart, natural continuation",
+        ArtClass::Mixed => "clean manga illustration, consistent ink lines and natural shading",
     };
     let pos_full = if is_occluded {
-        format!("{pos}, natural anatomical/clothing continuation matching surrounding manga style")
+        format!(
+            "masterpiece, best quality, amazing quality, uncensored, {style}, natural anime anatomy, seamless continuation"
+        )
     } else {
-        pos.to_string()
+        format!(
+            "masterpiece, best quality, amazing quality, uncensored, {style}, seamless continuation"
+        )
     };
-    let neg =
-        "text, letters, kanji, katakana, hiragana, watermark, speech bubble, blurry, smeared edges"
-            .to_string();
+    let neg = "bad quality, worst quality, worst detail, sketch, bad anatomy, deformed, ugly, blurry, jpeg artifacts, bar censor, black bar, white bar, mosaic censoring, censor, text, watermark"
+        .to_string();
     (pos_full, neg)
 }
 
@@ -184,6 +184,11 @@ struct ArtistVisionHintRequest {
     explicit_mask_rect: Option<[i32; 4]>,
     #[serde(default)]
     explicit_mask_b64: Option<String>,
+    #[serde(default)]
+    explicit_mask_runs: Option<Vec<[u32; 2]>>,
+    /// Optional manual panel frame `[x0, y0, x1, y1]` for WD14/Vision context crop.
+    #[serde(default)]
+    context_rect: Option<[i32; 4]>,
     /// When `false`, skips Vision LLM completely and builds deterministic ring-based draft (0 GPU!).
     #[serde(default = "default_true")]
     use_vision: bool,
@@ -227,13 +232,27 @@ pub(crate) async fn vision_hint(
         req.expected_revision,
     )?;
     let (pw, ph) = check_image_bounds(&src_p)?;
-    let mask_input = validate_mask_input(
+    let mask_input = validate_mask_with_runs(
+        (pw, ph),
         &req.strokes,
         req.explicit_mask_rect,
         req.explicit_mask_b64.as_deref(),
+        req.explicit_mask_runs.as_deref(),
     )?;
     let preview = preview_redraw_mask_a(pw, ph, &mask_input, req.expand_px, req.requested_rect)
         .map_err(|e| ActionError::msg(StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    let explicit_ctx: Option<[u32; 4]> = if let Some([x0, y0, x1, y1]) = req.context_rect {
+        if x0 < 0 || y0 < 0 || x1 <= x0 || y1 <= y0 || x1 as u32 > pw || y1 as u32 > ph {
+            return Err(ActionError::msg(
+                StatusCode::BAD_REQUEST,
+                "context_rect выходит за границы страницы или пуст",
+            ));
+        }
+        Some([x0 as u32, y0 as u32, x1 as u32, y1 as u32])
+    } else {
+        None
+    };
 
     // Compute art-ring analysis + clean cropped JPEG (stripped of all EXIF/XMP/tEXt!) on blocking thread
     let src_p_bg = src_p.clone();
@@ -244,11 +263,21 @@ pub(crate) async fn vision_hint(
             .map_err(|e| format!("Не открыть страницу: {e}"))?
             .to_rgb8();
         let (ow, oh) = orig.dimensions();
-        let pad = 64i32;
-        let cx0 = (rect[0] - pad).clamp(0, ow as i32) as u32;
-        let cy0 = (rect[1] - pad).clamp(0, oh as i32) as u32;
-        let cx1 = (rect[2] + pad).clamp(cx0 as i32 + 1, ow as i32) as u32;
-        let cy1 = (rect[3] + pad).clamp(cy0 as i32 + 1, oh as i32) as u32;
+        let (cx0, cy0, cx1, cy1) = if let Some([ux0, uy0, ux1, uy1]) = explicit_ctx {
+            let mx0 = (rect[0] - 8).clamp(0, ow as i32) as u32;
+            let my0 = (rect[1] - 8).clamp(0, oh as i32) as u32;
+            let mx1 = (rect[2] + 8).clamp(mx0 as i32 + 1, ow as i32) as u32;
+            let my1 = (rect[3] + 8).clamp(my0 as i32 + 1, oh as i32) as u32;
+            (ux0.min(mx0), uy0.min(my0), ux1.max(mx1), uy1.max(my1))
+        } else {
+            let mask_max = (rect[2] - rect[0]).max(rect[3] - rect[1]).max(1);
+            let pad = (mask_max * 2).clamp(64, 224);
+            let x0 = (rect[0] - pad).clamp(0, ow as i32) as u32;
+            let y0 = (rect[1] - pad).clamp(0, oh as i32) as u32;
+            let x1 = (rect[2] + pad).clamp(x0 as i32 + 1, ow as i32) as u32;
+            let y1 = (rect[3] + pad).clamp(y0 as i32 + 1, oh as i32) as u32;
+            (x0, y0, x1, y1)
+        };
         let cw = (cx1 - cx0) as usize;
         let ch = (cy1 - cy0) as usize;
         let mut ctx_rgb = vec![0u8; cw * ch * 3];
@@ -292,7 +321,62 @@ pub(crate) async fn vision_hint(
     let mut vision_note =
         "Использован локальный анализ контекстного кольца без Vision.".to_string();
 
-    if req.use_vision {
+    // Fast path (~0.3s, 0 VRAM): if local ComfyUI has WD14 Tagger installed, auto-tag the crop directly!
+    let (cf_en, cf_host, cf_port, _, _) = read_comfy_cfg(&state);
+    if req.use_vision && state.comfyui_adapter_enabled() && cf_en {
+        if let Ok(ep) = resolve_loopback_endpoint(&cf_host, cf_port).await {
+            let ep_key = ep.endpoint_key();
+            if let Ok(client) = ComfyClient::new(ep) {
+                let probe = match state.ai_sessions.comfy.cached_probe(&ep_key) {
+                    Some(p) => p,
+                    None => {
+                        let p = client
+                            .probe(REQUIRED_GRAPH_NODES, FORBIDDEN_NETWORK_NODES)
+                            .await;
+                        state.ai_sessions.comfy.store_probe(&ep_key, &p);
+                        p
+                    }
+                };
+                if probe.reachable && probe.has_wd14_tagger {
+                    if let Some(wd_model) = probe.wd14_tagger_model.as_deref() {
+                        if let Ok(raw_jpeg) = BASE64.decode(&crop_jpeg_b64) {
+                            if let Ok(dyn_im) = image::load_from_memory(&raw_jpeg) {
+                                let mut png_buf = Vec::new();
+                                if dyn_im
+                                    .to_rgb8()
+                                    .write_to(&mut std::io::Cursor::new(&mut png_buf), image::ImageFormat::Png)
+                                    .is_ok()
+                                {
+                                    let tag_id = super::chat::id()
+                                        .unwrap_or_else(|_| "0123456789abcdef0123456789abcdef".into());
+                                    if let Ok(up_name) = client
+                                        .upload_image(&format!("miko_wd14_hint_{}.png", &tag_id[..12]), png_buf)
+                                        .await
+                                    {
+                                        if let Some((_raw_tags, tags)) =
+                                            run_wd14_tagger_once(&client, &up_name, wd_model, &tag_id).await
+                                        {
+                                            prompt_draft = tags
+                                                .chars()
+                                                .take(MAX_ARTIST_PROMPT_CHARS)
+                                                .collect();
+                                            observations.push(format!("WD14 ({wd_model}): {prompt_draft}"));
+                                            vision_used = true;
+                                            vision_note = format!(
+                                                "Авто-промпт определён по картинке через WD14 Tagger ({wd_model}) — цензурные теги автоматически удалены."
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if req.use_vision && !vision_used {
         if !state.vision_enabled() {
             vision_note =
                 "Vision отключён (--no-ai-vision); сформирован локальный шаблон задания для Artist."
@@ -428,15 +512,87 @@ fn extract_json_object(raw: &str) -> Option<Value> {
 #[derive(Clone, Debug)]
 pub(super) struct ArtistRunOptions {
     pub positive_prompt: String,
+    pub user_supplied_prompt: bool,
     pub negative_prompt: String,
     pub steps: u32,
     pub cfg: f32,
+    pub user_supplied_cfg: bool,
     pub denoise: f32,
+    pub user_supplied_denoise: bool,
+    pub bars_only: bool,
     pub base_seed: u64,
     pub checkpoint: String,
     pub host: String,
     pub port: u16,
     pub profile_id: String,
+    pub context_rect: Option<[u32; 4]>,
+    pub prep_mode: CensorPrepMode,
+    pub loras: Vec<LoraSlot>,
+}
+
+fn graph_opts_from_probe(probe: &ComfyProbeReport) -> SdxlGraphOptions {
+    let fooocus = if probe.has_fooocus_inpaint {
+        match (&probe.fooocus_head_file, &probe.fooocus_patch_file) {
+            (Some(head), Some(patch)) => Some(FooocusInpaintFiles {
+                head: head.clone(),
+                patch: patch.clone(),
+            }),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    SdxlGraphOptions {
+        use_differential_diffusion: probe.has_differential_diffusion,
+        use_clip_skip_2: probe.has_clip_set_last_layer,
+        fooocus,
+        ..Default::default()
+    }
+}
+
+/// Runs the local 2-node `WD14Tagger|pysssss` mini-graph on an already-uploaded crop image
+/// (~0.2-0.5s on CPU, 0 VRAM) and returns `(raw_tags, inpaint_safe_tags)`.
+async fn run_wd14_tagger_once(
+    client: &ComfyClient,
+    uploaded_image_name: &str,
+    wd14_model: &str,
+    tag_hex_id: &str,
+) -> Option<(String, String)> {
+    let graph = build_wd14_tagger_graph(uploaded_image_name, wd14_model).ok()?;
+    validate_wd14_tagger_graph(&graph).ok()?;
+    let local_uuid = hex32_to_uuid_v4(tag_hex_id);
+    let client_id = format!("miko_wd14_{}", &tag_hex_id[..tag_hex_id.len().min(16)]);
+    let prompt_id = match client
+        .submit_prompt_once(&graph, &client_id, &local_uuid)
+        .await
+    {
+        SubmitPromptOutcome::Accepted { prompt_id } => prompt_id,
+        _ => return None,
+    };
+    for _ in 0..75 {
+        if let Ok(Some(hist)) = client.get_history(&prompt_id).await {
+            if hist["status"]["status_str"].as_str() == Some("error") {
+                return None;
+            }
+            if let Some(raw) = hist["outputs"]["2"]["tags"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+            {
+                let cleaned = clean_wd14_tags_for_decensor(raw);
+                return Some((raw.to_string(), cleaned));
+            }
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    None
+}
+
+fn log_redraw_line(state: &AppState, msg: &str) {
+    if state.persist_config {
+        crate::compat::append_log_to_disk(&state.base_dir, msg);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -461,6 +617,10 @@ pub(super) async fn run_artist_redraw_job(
     }
 
     let mark_failed = |msg: String| {
+        log_redraw_line(
+            &state,
+            &format!("[Redraw/ComfyUI] ERROR job={} page={} err={msg}", job.id, job.page),
+        );
         if let Ok(mut g) = job.inner.lock() {
             if !matches!(g.phase, RedrawJobPhase::Cancelled | RedrawJobPhase::Stale) {
                 g.phase = RedrawJobPhase::Failed;
@@ -617,7 +777,7 @@ pub(super) async fn run_artist_redraw_job(
         }
     }
 
-    // 2. Resolve loopback ComfyUI endpoint & prepare crop/mask inputs once for the series
+    // 2. Resolve loopback ComfyUI endpoint & analyze art ring once for the series
     let endpoint = match resolve_loopback_endpoint(&artist_opts.host, artist_opts.port).await {
         Ok(e) => e,
         Err(e) => {
@@ -625,7 +785,7 @@ pub(super) async fn run_artist_redraw_job(
             return;
         }
     };
-    let ep_key = endpoint.ws_host_header.clone();
+    let ep_key = endpoint.endpoint_key();
     let client = match ComfyClient::new(endpoint) {
         Ok(c) => c,
         Err(e) => {
@@ -634,16 +794,7 @@ pub(super) async fn run_artist_redraw_job(
         }
     };
 
-    let prep_inputs =
-        match prepare_comfy_inputs(&work_canvas_rgb, &mask_full, job.feather_px as u32) {
-            Ok(p) => p,
-            Err(e) => {
-                mark_failed(e);
-                return;
-            }
-        };
-
-    // Analyze art ring once for the crop so each Artist variant carries full R03.5 metrics
+    // Analyze art ring once for the mask area so each Artist variant carries full R03.5 metrics
     let rect = preview.visible_rect;
     let rw = (rect[2] - rect[0]).max(1) as usize;
     let rh = (rect[3] - rect[1]).max(1) as usize;
@@ -669,6 +820,13 @@ pub(super) async fn run_artist_redraw_job(
         }
     }
     let art_analysis = analyze_art_ring(&ctx_rgb, &ctx_mask, acw, ach);
+    let is_monochrome_page = detect_monochrome_context(&ctx_rgb, &ctx_mask);
+    let (base_pos_prompt, base_neg_prompt) = condition_artist_prompts(
+        &artist_opts.positive_prompt,
+        &artist_opts.negative_prompt,
+        is_monochrome_page,
+        &artist_opts.checkpoint,
+    );
 
     // 3. Wait for any foreign ComfyUI queue WITHOUT holding DeviceLease (X04)
     for _ in 0..180 {
@@ -736,11 +894,23 @@ pub(super) async fn run_artist_redraw_job(
             ));
             return;
         }
+    } else if mem_before.free_mib.is_some_and(|f| f < 5500) {
+        // P1-3: Proactively free idle studio ONNX (~700 MiB) when VRAM is below 5.5 GiB
+        // so ComfyUI's VAEDecode peak does not trigger limited-VRAM pressure.
+        release_idle_onnx_engines(&state);
+        mem_before = miko_translator::gpu::sample();
     }
 
-    let probe = client
-        .probe(REQUIRED_GRAPH_NODES, FORBIDDEN_NETWORK_NODES)
-        .await;
+    let probe = match state.ai_sessions.comfy.cached_probe(&ep_key) {
+        Some(p) => p,
+        None => {
+            let p = client
+                .probe(REQUIRED_GRAPH_NODES, FORBIDDEN_NETWORK_NODES)
+                .await;
+            state.ai_sessions.comfy.store_probe(&ep_key, &p);
+            p
+        }
+    };
     if !probe.reachable || !probe.compatible_for_sdxl_inpaint {
         drop(lease);
         mark_failed(probe.error.unwrap_or_else(|| {
@@ -749,6 +919,355 @@ pub(super) async fn run_artist_redraw_job(
         return;
     }
     let targeted_supported = probe.targeted_interrupt_supported;
+    let mut graph_opts = graph_opts_from_probe(&probe);
+    // RT-8.1: Optional LoRAs (strictly verified against probed ComfyUI LoRA list)
+    if !artist_opts.loras.is_empty() {
+        if !probe.has_lora_loader {
+            drop(lease);
+            mark_failed("В локальном ComfyUI отсутствует узел LoraLoader".into());
+            return;
+        }
+        for l in &artist_opts.loras {
+            if !probe.loras.iter().any(|x| x == &l.name) {
+                drop(lease);
+                mark_failed(format!(
+                    "Выбранная LoRA '{}' не найдена в списке моделей ComfyUI",
+                    l.name
+                ));
+                return;
+            }
+        }
+        graph_opts.loras = artist_opts.loras.clone();
+    }
+    // RT-8.1: Auto-detect NoobAI-XL v-pred checkpoints -> enable ModelSamplingDiscrete(v_prediction, zsnr=true)
+    // and disable eps-pred Fooocus Inpaint Head which breaks v-pred latents.
+    let vpred_used =
+        is_vpred_checkpoint(&artist_opts.checkpoint) && probe.has_model_sampling_discrete;
+    if vpred_used {
+        graph_opts.use_vpred_sampling = true;
+        graph_opts.fooocus = None;
+    }
+    // RT-4: Fooocus Inpaint Head is built for opaque-hole regeneration at denoise=1.0.
+    // For Mosaic and Translucent bars we preserve the underlying color/line signal in the VAE
+    // latent via standard InpaintModelConditioning + DifferentialDiffusion at honest denoise!
+    let preserve_signal_mode = matches!(
+        artist_opts.prep_mode,
+        CensorPrepMode::Mosaic | CensorPrepMode::Translucent
+    );
+    if preserve_signal_mode {
+        graph_opts.fooocus = None;
+    }
+    // RT-8.2: Auto-attach ControlNet Tile/Blur on Mosaic when installed in ComfyUI!
+    let mut controlnet_used: Option<String> = None;
+    if artist_opts.prep_mode == CensorPrepMode::Mosaic && probe.has_controlnet {
+        if let Some(ref tile_cn) = probe.tile_controlnet_model {
+            graph_opts.controlnet = Some(ControlNetOpt {
+                model_name: tile_cn.clone(),
+                strength: 0.55,
+                start_percent: 0.0,
+                end_percent: 0.65,
+            });
+            controlnet_used = Some(tile_cn.clone());
+        }
+    }
+    // RT-8.3: Auto-enable LanPaint_KSampler when installed and Fooocus is not active (NoobAI v-pred / Mosaic / no Fooocus).
+    let lanpaint_used = probe.has_lanpaint_ksampler && graph_opts.fooocus.is_none();
+    graph_opts.use_lanpaint = lanpaint_used;
+
+    let fooocus_used = graph_opts.fooocus.is_some();
+    let effective_cfg = if vpred_used && !artist_opts.user_supplied_cfg {
+        4.5
+    } else {
+        artist_opts.cfg
+    };
+    // P0-1: Always honor an explicitly requested denoise slider value! Only default to 1.0 under
+    // Fooocus Inpaint Head when the caller did not pass an explicit denoise.
+    let effective_denoise = if fooocus_used && !artist_opts.user_supplied_denoise {
+        1.0
+    } else {
+        artist_opts.denoise
+    };
+    // P0-3: On sharp censor bars (bars_only && feather==0) under Fooocus at denoise>=0.99,
+    // disable DifferentialDiffusion + soft mask blur so pixels outside mask A stay crisp and
+    // never fight Fooocus Inpaint Head or corrupt the VAE color-match ring!
+    if fooocus_used && artist_opts.bars_only && job.feather_px == 0 && effective_denoise >= 0.99 {
+        graph_opts.use_differential_diffusion = false;
+    }
+    let soft_diff_mask = graph_opts.use_differential_diffusion || (fooocus_used && job.feather_px > 0);
+    // P1-3: Use VAEDecodeTiled when VRAM headroom is below 4.5 GiB to avoid the ~2.3 GB decode spike.
+    let mut vae_tiled_used = false;
+    if let Some(ref tiled_keys) = probe.vae_decode_tiled_keys {
+        if mem_before.free_mib.is_some_and(|f| f < 4500) {
+            graph_opts.vae_decode_tiled_keys = Some(tiled_keys.clone());
+            vae_tiled_used = true;
+        }
+    }
+
+    // Split distant panels into independent clusters (up to 6) unless user drew a manual panel frame
+    let cluster_masks = split_mask_into_comfy_clusters(&mask_full, artist_opts.context_rect);
+    struct ClusterPlan {
+        mask: GrayImage,
+        prep: PreparedComfyInputs,
+        pos_prompt: String,
+        neg_prompt: String,
+        uploaded_in: String,
+        uploaded_mask: String,
+    }
+    let tight_sdxl_zoom = artist_opts.prep_mode == CensorPrepMode::OpaqueBar;
+    let mut clusters: Vec<ClusterPlan> = Vec::with_capacity(cluster_masks.len());
+    for cm in cluster_masks {
+        let prep = match prepare_comfy_inputs_detailed(
+            &work_canvas_rgb,
+            &cm,
+            job.feather_px as u32,
+            artist_opts.context_rect,
+            soft_diff_mask,
+            artist_opts.prep_mode,
+            tight_sdxl_zoom,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                drop(lease);
+                mark_failed(e);
+                return;
+            }
+        };
+        clusters.push(ClusterPlan {
+            mask: cm,
+            prep,
+            pos_prompt: base_pos_prompt.clone(),
+            neg_prompt: base_neg_prompt.clone(),
+            uploaded_in: String::new(),
+            uploaded_mask: String::new(),
+        });
+    }
+
+    let total_a_px: usize = clusters.iter().map(|c| c.prep.active_a_pixels).sum();
+    let total_g_px: usize = clusters.iter().map(|c| c.prep.active_g_pixels).sum();
+    let first_prep = &clusters[0].prep;
+    let rect_area = (rw.saturating_mul(rh)).max(1);
+    let fill_pct = (total_a_px as f64 * 100.0) / (rect_area as f64);
+    let crop_area = (first_prep.transform.crop_w as f64 * first_prep.transform.crop_h as f64).max(1.0);
+    let crop_pct = (first_prep.active_a_pixels as f64 * 100.0) / crop_area;
+    let (sw_log, sh_log) = first_prep.transform.expected_comfy_dims();
+    if !vae_tiled_used && (sw_log as u64) * (sh_log as u64) >= 950_000 {
+        if let Some(ref tiled_keys) = probe.vae_decode_tiled_keys {
+            if mem_before.free_mib.is_some_and(|f| f < 6500) {
+                graph_opts.vae_decode_tiled_keys = Some(tiled_keys.clone());
+                vae_tiled_used = true;
+            }
+        }
+    }
+    log_redraw_line(
+        &state,
+        &format!(
+            "[Redraw/ComfyUI] START job={} page={} ckpt={} rect={:?} ({}x{}) mask_px={} (fill={:.1}%, crop_cov={:.1}%) crop={}x{}->send={}x{} clusters={} ctx_manual={} soft_diff={} soft_blur_px={} mono={} variants={} user_prompt={} mask_g_px={} dilate_px={} vae_tiled={}",
+            job.id,
+            job.page,
+            artist_opts.checkpoint,
+            rect,
+            rw,
+            rh,
+            total_a_px,
+            fill_pct,
+            crop_pct,
+            first_prep.transform.crop_w,
+            first_prep.transform.crop_h,
+            sw_log,
+            sh_log,
+            clusters.len(),
+            artist_opts.context_rect.is_some(),
+            soft_diff_mask,
+            first_prep.soft_blur_px,
+            is_monochrome_page,
+            job.variants_requested,
+            artist_opts.user_supplied_prompt,
+            total_g_px,
+            first_prep.generator_dilate_px,
+            vae_tiled_used,
+        ),
+    );
+    if fill_pct >= 80.0 && rw >= 120 && rh >= 120 {
+        log_redraw_line(
+            &state,
+            &format!(
+                "[Redraw/ComfyUI] WARN job={} сплошная прямоугольная маска ({}x{}, fill={:.1}%, {:.1}% кропа) — внутри рамки стёрт весь рисунок!",
+                job.id, rw, rh, fill_pct, crop_pct
+            ),
+        );
+    }
+
+    log_redraw_line(
+        &state,
+        &format!(
+            "[Redraw/ComfyUI] PROBE job={} prep_mode={} fooocus={} vpred={} lanpaint={} loras={} cn={} diff_diff={} clip_skip={} vae_tiled={} wd14={} ({})",
+            job.id,
+            artist_opts.prep_mode.as_str(),
+            fooocus_used,
+            vpred_used,
+            lanpaint_used,
+            graph_opts.loras.len(),
+            controlnet_used.as_deref().unwrap_or("-"),
+            graph_opts.use_differential_diffusion,
+            probe.has_clip_set_last_layer,
+            vae_tiled_used,
+            probe.has_wd14_tagger,
+            probe.wd14_tagger_model.as_deref().unwrap_or("-")
+        ),
+    );
+
+    // Auto-Prompt via local WD14 Tagger per cluster on its UN-ERASED context crop, cached by
+    // `(page, source_sha256, wd14_crop_rect, wd_model)` so retries never evict SDXL from VRAM!
+    let mut wd14_collected: Vec<String> = Vec::new();
+    if !artist_opts.user_supplied_prompt && probe.has_wd14_tagger {
+        if let Some(wd_model) = probe.wd14_tagger_model.as_deref() {
+            let n_cl = clusters.len();
+            for (cl_idx, cl) in clusters.iter_mut().enumerate() {
+                let cache_key = format!(
+                    "{}|{}|{:?}|{}",
+                    job.page, job.source_sha256, cl.prep.wd14_crop_rect, wd_model
+                );
+                let wd_res = if let Some(hit) = state.ai_sessions.comfy.cached_wd14(&cache_key) {
+                    Some((hit.0, hit.1, true))
+                } else {
+                    let tag_hex = super::chat::id()
+                        .unwrap_or_else(|_| "abcdef0123456789abcdef0123456789".into());
+                    let tag_fname = format!("miko_wd14_{}_c{}.png", &tag_hex[..14], cl_idx);
+                    if let Ok(up_tag) = client
+                        .upload_image(&tag_fname, cl.prep.raw_crop_rgb_png.clone())
+                        .await
+                    {
+                        run_wd14_tagger_once(&client, &up_tag, wd_model, &tag_hex)
+                            .await
+                            .map(|(raw, safe)| {
+                                state.ai_sessions.comfy.store_wd14(
+                                    cache_key,
+                                    raw.clone(),
+                                    safe.clone(),
+                                );
+                                (raw, safe, false)
+                            })
+                    } else {
+                        None
+                    }
+                };
+                if let Some((raw_tags, tags, from_cache)) = wd_res {
+                    log_redraw_line(
+                        &state,
+                        &format!(
+                            "[Redraw/ComfyUI] WD14 job={} cl={}/{} cached={} raw=\"{}\" -> safe=\"{}\"",
+                            job.id,
+                            cl_idx + 1,
+                            n_cl,
+                            from_cache,
+                            raw_tags,
+                            tags
+                        ),
+                    );
+                    if !tags.is_empty() {
+                        // P0-4: Pure Danbooru tags (no prose) for Illustrious/NoobAI checkpoints!
+                        let base_tags = format!("{tags}, detailed anatomy, uncensored");
+                        let (p2, n2) = condition_artist_prompts(
+                            &base_tags,
+                            &artist_opts.negative_prompt,
+                            is_monochrome_page,
+                            &artist_opts.checkpoint,
+                        );
+                        cl.pos_prompt = p2;
+                        cl.neg_prompt = n2;
+                        if !wd14_collected.iter().any(|s| s == &tags) {
+                            wd14_collected.push(tags);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let auto_prompt_used = (!wd14_collected.is_empty()).then(|| wd14_collected.join(" | "));
+    // P0-1: Prevent bit-identical duplicate retries if user clicks Generate twice with same params+seed
+    let run_sig = format!(
+        "{}|{}|{:?}|{}|{}|{}|{:.3}|{:.3}|{}|{}",
+        job.page,
+        job.source_sha256,
+        rect,
+        total_a_px,
+        artist_opts.checkpoint,
+        clusters[0].pos_prompt,
+        effective_denoise,
+        effective_cfg,
+        artist_opts.steps,
+        artist_opts.prep_mode.as_str(),
+    );
+    let (effective_base_seed, seed_bumped) = state
+        .ai_sessions
+        .comfy
+        .dedup_or_bump_seed(&run_sig, artist_opts.base_seed);
+    log_redraw_line(
+        &state,
+        &format!(
+            "[Redraw/ComfyUI] PROMPT job={} pos=\"{}\" neg=\"{}\" steps={} cfg={:.2} denoise={:.2} (req={:.2}) seed={} (bumped={})",
+            job.id,
+            clusters[0].pos_prompt,
+            clusters[0].neg_prompt,
+            artist_opts.steps,
+            effective_cfg,
+            effective_denoise,
+            artist_opts.denoise,
+            effective_base_seed,
+            seed_bumped
+        ),
+    );
+    // P1-2: Upload crop + mask ONCE per cluster before the variant loop so ComfyUI caches
+    // LoadImage + VAEEncodeInpaintConditioning + ApplyFooocusInpaint across variants 2..4!
+    for (cl_idx, cl) in clusters.iter_mut().enumerate() {
+        let in_name = format!("miko_art_in_{}_c{}.png", &job.id[..job.id.len().min(16)], cl_idx);
+        let mask_name = format!("miko_art_mask_{}_c{}.png", &job.id[..job.id.len().min(16)], cl_idx);
+        cl.uploaded_in = match client
+            .upload_image(&in_name, cl.prep.crop_rgb_png.clone())
+            .await
+        {
+            Ok(n) => n,
+            Err(e) => {
+                state.ai_sessions.comfy.invalidate_probe(&ep_key);
+                drop(lease);
+                mark_failed(e);
+                return;
+            }
+        };
+        cl.uploaded_mask = match client
+            .upload_image(&mask_name, cl.prep.comfy_mask_rgba_png.clone())
+            .await
+        {
+            Ok(n) => n,
+            Err(e) => {
+                state.ai_sessions.comfy.invalidate_probe(&ep_key);
+                drop(lease);
+                mark_failed(e);
+                return;
+            }
+        };
+    }
+    let union_crop_rect = clusters.iter().fold(
+        [u32::MAX, u32::MAX, 0u32, 0u32],
+        |acc, cl| {
+            let r = cl.prep.transform.crop_rect;
+            [acc[0].min(r[0]), acc[1].min(r[1]), acc[2].max(r[2]), acc[3].max(r[3])]
+        },
+    );
+    let sent_context_rect = (union_crop_rect[2] > union_crop_rect[0]
+        && union_crop_rect[3] > union_crop_rect[1])
+        .then_some(union_crop_rect);
+    if let Ok(mut g) = job.inner.lock() {
+        g.auto_prompt_used = auto_prompt_used.clone();
+        g.fooocus_inpaint_used = fooocus_used;
+        g.effective_denoise = Some(effective_denoise);
+        g.prep_mode = Some(artist_opts.prep_mode.as_str().to_string());
+        g.context_crop_rect = sent_context_rect;
+        g.vpred_used = vpred_used;
+        g.lanpaint_used = lanpaint_used;
+        g.controlnet_used = controlnet_used.clone();
+        g.loras_used = graph_opts.loras.iter().map(|l| l.name.clone()).collect();
+    }
 
     for v_idx in 0..job.variants_requested {
         if !job_still_active_for_tab(&state, &tab, &job) {
@@ -768,54 +1287,86 @@ pub(super) async fn run_artist_redraw_job(
         }
 
         let t_var = Instant::now();
-        let params = ComfyInpaintParams {
-            profile_id: artist_opts.profile_id.clone(),
-            checkpoint: artist_opts.checkpoint.clone(),
-            positive_prompt: artist_opts.positive_prompt.clone(),
-            negative_prompt: artist_opts.negative_prompt.clone(),
-            steps: artist_opts.steps,
-            cfg: artist_opts.cfg,
-            denoise: artist_opts.denoise,
-            seed: artist_opts.base_seed.wrapping_add(v_idx as u64),
-            sampler_name: "dpmpp_2m".into(),
-            scheduler: "karras".into(),
-            feather_px: job.feather_px as u32,
-        };
-        if let Err(e) = params.validate() {
-            drop(lease);
-            mark_failed(e);
-            return;
-        }
-        let params_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&params).unwrap_or_default(),
-        ));
+        let mut running_full = work_canvas_rgb.clone();
+        let mut agg_metrics: Option<R035Metrics> = None;
+        let mut total_outside_a = 0usize;
+        let n_clusters = clusters.len();
 
-        // Persist durable FULL-sync intent BEFORE upload & /prompt (MA-14.3)
-        let intent_rec = match state.db.operations.begin_comfy_intent(&ComfyIntentInput {
-            operation_key: format!("artist_{}_{}", job.id, v_idx),
-            params_hash,
-            endpoint: ep_key.clone(),
-            profile_id: params.profile_id.clone(),
-            targeted_interrupt_supported: targeted_supported,
-        }) {
-            Ok((rec, _)) => rec,
-            Err(e) => {
+        for (cl_idx, cl) in clusters.iter().enumerate() {
+            if !job_still_active_for_tab(&state, &tab, &job) {
                 drop(lease);
-                mark_failed(format!("Сбой FULL-журнала ComfyUI: {e}"));
                 return;
             }
-        };
-        let intent_id = intent_rec.id;
+            let params = ComfyInpaintParams {
+                profile_id: artist_opts.profile_id.clone(),
+                checkpoint: artist_opts.checkpoint.clone(),
+                positive_prompt: cl.pos_prompt.clone(),
+                negative_prompt: cl.neg_prompt.clone(),
+                steps: artist_opts.steps,
+                cfg: effective_cfg,
+                denoise: effective_denoise,
+                seed: effective_base_seed
+                    .wrapping_add(v_idx as u64)
+                    .wrapping_add((cl_idx as u64).wrapping_mul(10_007)),
+                sampler_name: "euler_ancestral".into(),
+                scheduler: "normal".into(),
+                feather_px: job.feather_px as u32,
+            };
+            if let Err(e) = params.validate() {
+                drop(lease);
+                mark_failed(e);
+                return;
+            }
+            let params_hash = hex::encode(Sha256::digest(
+                serde_json::to_vec(&params).unwrap_or_default(),
+            ));
 
-        let in_name = format!("miko_art_in_{}.png", &intent_id[..16]);
-        let mask_name = format!("miko_art_mask_{}.png", &intent_id[..16]);
-        let out_prefix = format!("miko_art_out_{}", &intent_id[..16]);
-        let up_in = match client
-            .upload_image(&in_name, prep_inputs.crop_rgb_png.clone())
-            .await
-        {
-            Ok(n) => n,
-            Err(e) => {
+            // Persist durable FULL-sync intent BEFORE /prompt (MA-14.3)
+            let op_key = if n_clusters == 1 {
+                format!("artist_{}_{}", job.id, v_idx)
+            } else {
+                format!("artist_{}_{}_c{}", job.id, v_idx, cl_idx)
+            };
+            let intent_rec = match state.db.operations.begin_comfy_intent(&ComfyIntentInput {
+                operation_key: op_key,
+                params_hash,
+                endpoint: ep_key.clone(),
+                profile_id: params.profile_id.clone(),
+                targeted_interrupt_supported: targeted_supported,
+            }) {
+                Ok((rec, _)) => rec,
+                Err(e) => {
+                    drop(lease);
+                    mark_failed(format!("Сбой FULL-журнала ComfyUI: {e}"));
+                    return;
+                }
+            };
+            let intent_id = intent_rec.id;
+
+            let out_prefix = format!("miko_art_out_{}", &intent_id[..16]);
+            let graph = match build_sdxl_inpaint_graph_full(
+                &params,
+                &cl.uploaded_in,
+                &cl.uploaded_mask,
+                &out_prefix,
+                &graph_opts,
+            ) {
+                Ok(g) => g,
+                Err(e) => {
+                    let _ = state.db.operations.update_comfy_stage(
+                        &intent_id,
+                        ComfyIntentStage::Failed,
+                        None,
+                        Some(targeted_supported),
+                        None,
+                        Some(&e),
+                    );
+                    drop(lease);
+                    mark_failed(e);
+                    return;
+                }
+            };
+            if let Err(e) = validate_comfy_graph(&graph, &probe.checkpoints) {
                 let _ = state.db.operations.update_comfy_stage(
                     &intent_id,
                     ComfyIntentStage::Failed,
@@ -828,324 +1379,381 @@ pub(super) async fn run_artist_redraw_job(
                 mark_failed(e);
                 return;
             }
-        };
-        let up_mask = match client
-            .upload_image(&mask_name, prep_inputs.comfy_mask_rgba_png.clone())
-            .await
-        {
-            Ok(n) => n,
-            Err(e) => {
-                let _ = state.db.operations.update_comfy_stage(
-                    &intent_id,
-                    ComfyIntentStage::Failed,
-                    None,
-                    Some(targeted_supported),
-                    None,
-                    Some(&e),
-                );
-                drop(lease);
-                mark_failed(e);
-                return;
-            }
-        };
-        let graph = match build_sdxl_inpaint_graph(&params, &up_in, &up_mask, &out_prefix) {
-            Ok(g) => g,
-            Err(e) => {
-                let _ = state.db.operations.update_comfy_stage(
-                    &intent_id,
-                    ComfyIntentStage::Failed,
-                    None,
-                    Some(targeted_supported),
-                    None,
-                    Some(&e),
-                );
-                drop(lease);
-                mark_failed(e);
-                return;
-            }
-        };
-        if let Err(e) = validate_comfy_graph(&graph, &probe.checkpoints) {
+
+            let client_uuid = format!("miko_art_{intent_id}");
+            let mut ws_opt = client.connect_ws(&client_uuid).await.ok();
             let _ = state.db.operations.update_comfy_stage(
                 &intent_id,
-                ComfyIntentStage::Failed,
+                ComfyIntentStage::Submitting,
                 None,
                 Some(targeted_supported),
                 None,
-                Some(&e),
+                None,
             );
-            drop(lease);
-            mark_failed(e);
-            return;
-        }
+            let local_uuid = hex32_to_uuid_v4(&intent_id);
+            let prompt_id = match client
+                .submit_prompt_once(&graph, &client_uuid, &local_uuid)
+                .await
+            {
+                SubmitPromptOutcome::Accepted { prompt_id } => prompt_id,
+                SubmitPromptOutcome::Rejected { detail } => {
+                    let _ = state.db.operations.update_comfy_stage(
+                        &intent_id,
+                        ComfyIntentStage::Failed,
+                        None,
+                        Some(targeted_supported),
+                        None,
+                        Some(&detail),
+                    );
+                    drop(lease);
+                    mark_failed(detail);
+                    return;
+                }
+                SubmitPromptOutcome::AmbiguousLost { detail } => {
+                    let _ = state.db.operations.update_comfy_stage(
+                        &intent_id,
+                        ComfyIntentStage::Unknown,
+                        None,
+                        Some(targeted_supported),
+                        None,
+                        Some(&detail),
+                    );
+                    drop(lease);
+                    mark_failed(detail);
+                    return;
+                }
+            };
 
-        let client_uuid = format!("miko_art_{intent_id}");
-        let mut ws_opt = client.connect_ws(&client_uuid).await.ok();
-        let _ = state.db.operations.update_comfy_stage(
-            &intent_id,
-            ComfyIntentStage::Submitting,
-            None,
-            Some(targeted_supported),
-            None,
-            None,
-        );
-        let local_uuid = hex32_to_uuid_v4(&intent_id);
-        let prompt_id = match client
-            .submit_prompt_once(&graph, &client_uuid, &local_uuid)
-            .await
-        {
-            SubmitPromptOutcome::Accepted { prompt_id } => prompt_id,
-            SubmitPromptOutcome::Rejected { detail } => {
-                let _ = state.db.operations.update_comfy_stage(
-                    &intent_id,
-                    ComfyIntentStage::Failed,
-                    None,
-                    Some(targeted_supported),
-                    None,
-                    Some(&detail),
-                );
-                drop(lease);
-                mark_failed(detail);
-                return;
-            }
-            SubmitPromptOutcome::AmbiguousLost { detail } => {
-                let _ = state.db.operations.update_comfy_stage(
-                    &intent_id,
-                    ComfyIntentStage::Unknown,
-                    None,
-                    Some(targeted_supported),
-                    None,
-                    Some(&detail),
-                );
-                drop(lease);
-                mark_failed(detail);
-                return;
-            }
-        };
+            let _ = state.db.operations.update_comfy_stage(
+                &intent_id,
+                ComfyIntentStage::Submitted,
+                Some(&prompt_id),
+                Some(targeted_supported),
+                None,
+                None,
+            );
 
-        let _ = state.db.operations.update_comfy_stage(
-            &intent_id,
-            ComfyIntentStage::Submitted,
-            Some(&prompt_id),
-            Some(targeted_supported),
-            None,
-            None,
-        );
-
-        let mut hist_entry = None;
-        let mut interrupt_sent = false;
-        let mut discard_only = false;
-        let mut poll_errors = 0u32;
-        for _ in 0..ARTIST_POLL_TICKS {
-            if job.cancel_flag.load(Ordering::Acquire) && !interrupt_sent && !discard_only {
-                if let Ok(q) = client.get_queue().await {
-                    if q.contains_pending(&prompt_id)
-                        && client.delete_own_pending_prompt(&prompt_id).await.is_ok()
-                    {
-                        let _ = state.db.operations.update_comfy_stage(
-                            &intent_id,
-                            ComfyIntentStage::Cancelled,
-                            Some(&prompt_id),
-                            None,
-                            None,
-                            Some("Снято из очереди ComfyUI"),
-                        );
-                        drop(lease);
-                        return;
-                    } else if q.contains_running(&prompt_id) && targeted_supported {
-                        let _ = client.send_targeted_interrupt(&prompt_id).await;
-                        interrupt_sent = true;
-                        discard_only = true;
+            let mut hist_entry = None;
+            let mut interrupt_sent = false;
+            let mut discard_only = false;
+            let mut poll_errors = 0u32;
+            for tick in 0..ARTIST_POLL_TICKS {
+                if job.cancel_flag.load(Ordering::Acquire) && !interrupt_sent && !discard_only {
+                    if let Ok(q) = client.get_queue().await {
+                        if q.contains_pending(&prompt_id)
+                            && client.delete_own_pending_prompt(&prompt_id).await.is_ok()
+                        {
+                            let _ = state.db.operations.update_comfy_stage(
+                                &intent_id,
+                                ComfyIntentStage::Cancelled,
+                                Some(&prompt_id),
+                                None,
+                                None,
+                                Some("Снято из очереди ComfyUI"),
+                            );
+                            drop(lease);
+                            return;
+                        } else if q.contains_running(&prompt_id) && targeted_supported {
+                            let _ = client.send_targeted_interrupt(&prompt_id).await;
+                            interrupt_sent = true;
+                            discard_only = true;
+                        } else {
+                            discard_only = true;
+                        }
                     } else {
                         discard_only = true;
                     }
+                }
+                let mut should_poll_history = ws_opt.is_none() || discard_only || interrupt_sent || (tick % 10 == 9);
+                if let Some(ref mut ws) = ws_opt {
+                    match ws.next_event(Duration::from_millis(160)).await {
+                        Ok(Some(ComfyWsEvent::ExecutionInterrupted { prompt_id: pid }))
+                            if pid == prompt_id =>
+                        {
+                            let _ = state.db.operations.update_comfy_stage(
+                                &intent_id,
+                                ComfyIntentStage::Cancelled,
+                                Some(&prompt_id),
+                                None,
+                                None,
+                                Some("Прервано адресно в ComfyUI"),
+                            );
+                            drop(lease);
+                            return;
+                        }
+                        Ok(Some(ComfyWsEvent::ExecutionError {
+                            prompt_id: pid,
+                            message,
+                        })) if pid == prompt_id => {
+                            let _ = state.db.operations.update_comfy_stage(
+                                &intent_id,
+                                ComfyIntentStage::Failed,
+                                Some(&prompt_id),
+                                None,
+                                None,
+                                Some(&message),
+                            );
+                            drop(lease);
+                            mark_failed(message);
+                            return;
+                        }
+                        Ok(Some(ComfyWsEvent::Executing { node: None, prompt_id: ref pid }))
+                            if pid.as_deref().is_none() || pid.as_deref() == Some(prompt_id.as_str()) =>
+                        {
+                            should_poll_history = true;
+                        }
+                        Ok(Some(ComfyWsEvent::Executed)) => {
+                            should_poll_history = true;
+                        }
+                        Err(_) => {
+                            ws_opt = None;
+                            should_poll_history = true;
+                        }
+                        _ => {}
+                    }
                 } else {
-                    discard_only = true;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                if !should_poll_history {
+                    continue;
+                }
+                match client.get_history(&prompt_id).await {
+                    Ok(Some(h)) => {
+                        hist_entry = Some(h);
+                        break;
+                    }
+                    Ok(None) => {
+                        poll_errors = 0;
+                        if (discard_only || interrupt_sent)
+                            && client.get_queue().await.is_ok_and(|q| {
+                                !q.contains_running(&prompt_id) && !q.contains_pending(&prompt_id)
+                            })
+                        {
+                            let _ = state.db.operations.update_comfy_stage(
+                                &intent_id,
+                                ComfyIntentStage::Cancelled,
+                                Some(&prompt_id),
+                                None,
+                                None,
+                                Some("Отменено пользователем"),
+                            );
+                            drop(lease);
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        poll_errors += 1;
+                        if poll_errors >= 3 {
+                            let msg = format!(
+                                "Потеряна связь с ComfyUI после prompt_id={prompt_id} ({e}); требуется сверка (X06)"
+                            );
+                            let _ = state.db.operations.update_comfy_stage(
+                                &intent_id,
+                                ComfyIntentStage::Unknown,
+                                Some(&prompt_id),
+                                None,
+                                None,
+                                Some(&msg),
+                            );
+                            drop(lease);
+                            mark_failed(msg);
+                            return;
+                        }
+                    }
                 }
             }
-            if let Some(ref mut ws) = ws_opt {
-                match ws.next_event(Duration::from_millis(160)).await {
-                    Ok(Some(ComfyWsEvent::ExecutionInterrupted { prompt_id: pid }))
-                        if pid == prompt_id =>
-                    {
-                        let _ = state.db.operations.update_comfy_stage(
-                            &intent_id,
-                            ComfyIntentStage::Cancelled,
-                            Some(&prompt_id),
-                            None,
-                            None,
-                            Some("Прервано адресно в ComfyUI"),
-                        );
-                        drop(lease);
-                        return;
-                    }
-                    Ok(Some(ComfyWsEvent::ExecutionError {
-                        prompt_id: pid,
-                        message,
-                    })) if pid == prompt_id => {
-                        let _ = state.db.operations.update_comfy_stage(
-                            &intent_id,
-                            ComfyIntentStage::Failed,
-                            Some(&prompt_id),
-                            None,
-                            None,
-                            Some(&message),
-                        );
-                        drop(lease);
-                        mark_failed(message);
-                        return;
-                    }
-                    Err(_) => ws_opt = None,
-                    _ => {}
-                }
-            } else {
-                tokio::time::sleep(Duration::from_millis(200)).await;
+
+            if discard_only || job.cancel_flag.load(Ordering::Acquire) {
+                let _ = state.db.operations.update_comfy_stage(
+                    &intent_id,
+                    ComfyIntentStage::Cancelled,
+                    Some(&prompt_id),
+                    None,
+                    None,
+                    Some("Отменено: результат отброшен"),
+                );
+                drop(lease);
+                return;
             }
-            match client.get_history(&prompt_id).await {
-                Ok(Some(h)) => {
-                    hist_entry = Some(h);
-                    break;
-                }
-                Ok(None) => {
-                    poll_errors = 0;
-                    if (discard_only || interrupt_sent)
-                        && client.get_queue().await.is_ok_and(|q| {
-                            !q.contains_running(&prompt_id) && !q.contains_pending(&prompt_id)
-                        })
-                    {
-                        let _ = state.db.operations.update_comfy_stage(
-                            &intent_id,
-                            ComfyIntentStage::Cancelled,
-                            Some(&prompt_id),
-                            None,
-                            None,
-                            Some("Отменено пользователем"),
-                        );
-                        drop(lease);
-                        return;
-                    }
-                }
+            let Some(hist) = hist_entry else {
+                let msg = "Таймаут ожидания генерации Artist в ComfyUI".to_string();
+                let _ = state.db.operations.update_comfy_stage(
+                    &intent_id,
+                    ComfyIntentStage::Unknown,
+                    Some(&prompt_id),
+                    None,
+                    None,
+                    Some(&msg),
+                );
+                drop(lease);
+                mark_failed(msg);
+                return;
+            };
+
+            if let Some(err_msg) = extract_comfy_history_error(&hist, &artist_opts.checkpoint) {
+                let _ = state.db.operations.update_comfy_stage(
+                    &intent_id,
+                    ComfyIntentStage::Failed,
+                    Some(&prompt_id),
+                    None,
+                    None,
+                    Some(&err_msg),
+                );
+                drop(lease);
+                mark_failed(err_msg);
+                return;
+            }
+
+            let img_meta = &hist["outputs"][EXPECTED_OUTPUT_NODE_ID]["images"][0];
+            let out_fname = img_meta["filename"].as_str().unwrap_or("");
+            let out_sub = img_meta["subfolder"].as_str().unwrap_or("");
+            let out_type = img_meta["type"].as_str().unwrap_or("");
+            if out_fname.is_empty() {
+                let msg = format!(
+                    "ComfyUI завершил задание для «{}» без выходного изображения (проверьте, что чекпоинт — SDXL / Illustrious / Pony со встроенным CLIP и VAE, и загляните в консоль ComfyUI)",
+                    artist_opts.checkpoint
+                );
+                let _ = state.db.operations.update_comfy_stage(
+                    &intent_id,
+                    ComfyIntentStage::Failed,
+                    Some(&prompt_id),
+                    None,
+                    None,
+                    Some(&msg),
+                );
+                drop(lease);
+                mark_failed(msg);
+                return;
+            }
+            if !out_fname.starts_with(&out_prefix) {
+                let msg =
+                    format!("Подмена выхода ComfyUI (X18): '{out_fname}' != '{out_prefix}*'");
+                let _ = state.db.operations.update_comfy_stage(
+                    &intent_id,
+                    ComfyIntentStage::Failed,
+                    Some(&prompt_id),
+                    None,
+                    None,
+                    Some(&msg),
+                );
+                drop(lease);
+                mark_failed(msg);
+                return;
+            }
+            let (exp_w, exp_h) = cl.prep.transform.expected_comfy_dims();
+            let sanitized_rgb = match client
+                .download_and_sanitize_output_rgb(out_fname, out_sub, out_type, exp_w, exp_h)
+                .await
+            {
+                Ok(s) => s,
                 Err(e) => {
-                    poll_errors += 1;
-                    if poll_errors >= 3 {
-                        let msg = format!(
-                            "Потеряна связь с ComfyUI после prompt_id={prompt_id} ({e}); требуется сверка (X06)"
-                        );
-                        let _ = state.db.operations.update_comfy_stage(
-                            &intent_id,
-                            ComfyIntentStage::Unknown,
-                            Some(&prompt_id),
-                            None,
-                            None,
-                            Some(&msg),
-                        );
-                        drop(lease);
-                        mark_failed(msg);
-                        return;
-                    }
+                    let _ = state.db.operations.update_comfy_stage(
+                        &intent_id,
+                        ComfyIntentStage::Failed,
+                        Some(&prompt_id),
+                        None,
+                        None,
+                        Some(&e),
+                    );
+                    drop(lease);
+                    mark_failed(e);
+                    return;
+                }
+            };
+
+            let cl_sha = hex::encode(Sha256::digest(sanitized_rgb.as_raw()));
+            let cl_mask_bg = cl.mask.clone();
+            let cl_xform_bg = cl.prep.transform.clone();
+            let feather_bg = job.feather_px as u32;
+            let composed = match tokio::task::spawn_blocking(move || {
+                compose_comfy_output(
+                    &running_full,
+                    &cl_mask_bg,
+                    &cl_xform_bg,
+                    &sanitized_rgb,
+                    feather_bg,
+                )
+            })
+            .await
+            .map_err(|e| format!("Ошибка потока композиции ComfyUI: {e}"))
+            .and_then(|r| r)
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = state.db.operations.update_comfy_stage(
+                        &intent_id,
+                        ComfyIntentStage::Failed,
+                        Some(&prompt_id),
+                        None,
+                        None,
+                        Some(&e),
+                    );
+                    drop(lease);
+                    mark_failed(e);
+                    return;
+                }
+            };
+            running_full = composed.composed_full;
+            total_outside_a = total_outside_a.saturating_add(composed.changed_outside_a);
+            match agg_metrics.as_mut() {
+                None => agg_metrics = Some(composed.metrics),
+                Some(acc) => {
+                    acc.seam_ring_lum_diff =
+                        acc.seam_ring_lum_diff.max(composed.metrics.seam_ring_lum_diff);
+                    acc.seam_ring_grad_energy_diff = acc
+                        .seam_ring_grad_energy_diff
+                        .max(composed.metrics.seam_ring_grad_energy_diff);
+                    acc.boundary_stroke_breaks = acc
+                        .boundary_stroke_breaks
+                        .saturating_add(composed.metrics.boundary_stroke_breaks);
+                    acc.boundary_endpoints_total = acc
+                        .boundary_endpoints_total
+                        .saturating_add(composed.metrics.boundary_endpoints_total);
+                    acc.residual_ink_ratio =
+                        acc.residual_ink_ratio.max(composed.metrics.residual_ink_ratio);
+                    acc.changed_outside_a = total_outside_a;
+                    acc.doubtful_result |= composed.metrics.doubtful_result;
                 }
             }
+            let _ = state.db.operations.update_comfy_stage(
+                &intent_id,
+                ComfyIntentStage::Done,
+                Some(&prompt_id),
+                None,
+                Some(&cl_sha),
+                Some(""),
+            );
         }
 
-        if discard_only || job.cancel_flag.load(Ordering::Acquire) {
-            let _ = state.db.operations.update_comfy_stage(
-                &intent_id,
-                ComfyIntentStage::Cancelled,
-                Some(&prompt_id),
-                None,
-                None,
-                Some("Отменено: результат отброшен"),
-            );
-            drop(lease);
-            return;
-        }
-        let Some(hist) = hist_entry else {
-            let msg = "Таймаут ожидания генерации Artist в ComfyUI".to_string();
-            let _ = state.db.operations.update_comfy_stage(
-                &intent_id,
-                ComfyIntentStage::Unknown,
-                Some(&prompt_id),
-                None,
-                None,
-                Some(&msg),
-            );
-            drop(lease);
-            mark_failed(msg);
-            return;
-        };
-
-        let img_meta = &hist["outputs"][EXPECTED_OUTPUT_NODE_ID]["images"][0];
-        let out_fname = img_meta["filename"].as_str().unwrap_or("");
-        let out_sub = img_meta["subfolder"].as_str().unwrap_or("");
-        let out_type = img_meta["type"].as_str().unwrap_or("");
-        if !out_fname.starts_with(&out_prefix) {
-            let msg = format!("Подмена выхода ComfyUI (X18): '{out_fname}' != '{out_prefix}*'");
-            let _ = state.db.operations.update_comfy_stage(
-                &intent_id,
-                ComfyIntentStage::Failed,
-                Some(&prompt_id),
-                None,
-                None,
-                Some(&msg),
-            );
-            drop(lease);
-            mark_failed(msg);
-            return;
-        }
-        let sanitized = match client
-            .download_and_sanitize_output(
-                out_fname,
-                out_sub,
-                out_type,
-                prep_inputs.transform.padded_w,
-                prep_inputs.transform.padded_h,
-            )
-            .await
-        {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = state.db.operations.update_comfy_stage(
-                    &intent_id,
-                    ComfyIntentStage::Failed,
-                    Some(&prompt_id),
-                    None,
-                    None,
-                    Some(&e),
-                );
-                drop(lease);
-                mark_failed(e);
-                return;
+        if is_monochrome_page {
+            // RT-5.2: Strip stray VAE color tint and calibrate white-paper / black-ink anchors
+            // strictly inside mask A (outside mask A remains 100% byte-identical!) BEFORE final R03.5 metrics.
+            enforce_monochrome_inside_mask(&mut running_full, &work_canvas_rgb, &mask_full);
+            let mut cal_ctx = vec![0u8; acw * ach * 3];
+            for y in 0..ach {
+                for x in 0..acw {
+                    let p = running_full.get_pixel((rx0 + x) as u32, (ry0 + y) as u32);
+                    let o = (y * acw + x) * 3;
+                    cal_ctx[o] = p[0];
+                    cal_ctx[o + 1] = p[1];
+                    cal_ctx[o + 2] = p[2];
+                }
             }
-        };
-
-        let composed = match compose_comfy_output(
-            &work_canvas_rgb,
-            &mask_full,
-            &prep_inputs.transform,
-            &sanitized.rgb,
-            job.feather_px as u32,
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = state.db.operations.update_comfy_stage(
-                    &intent_id,
-                    ComfyIntentStage::Failed,
-                    Some(&prompt_id),
-                    None,
-                    None,
-                    Some(&e),
-                );
-                drop(lease);
-                mark_failed(e);
-                return;
-            }
-        };
+            agg_metrics = Some(compute_r035_metrics(
+                &cal_ctx,
+                &ctx_mask,
+                acw,
+                ach,
+                total_outside_a,
+                &art_analysis,
+            ));
+        }
 
         // Extract exact tight `visible_rect` RGB patch for unified RedrawVariantRecord
         let mut patch_rgb = vec![0u8; rw * rh * 3];
         for ly in 0..rh {
             for lx in 0..rw {
-                let p = composed
-                    .composed_full
+                let p = running_full
                     .get_pixel(rect[0] as u32 + lx as u32, rect[1] as u32 + ly as u32);
                 let o = (ly * rw + lx) * 3;
                 patch_rgb[o] = p[0];
@@ -1154,15 +1762,20 @@ pub(super) async fn run_artist_redraw_job(
             }
         }
         let elapsed_ms = t_var.elapsed().as_millis();
-        let res_sha = hex::encode(Sha256::digest(&patch_rgb));
-        let _ = state.db.operations.update_comfy_stage(
-            &intent_id,
-            ComfyIntentStage::Done,
-            Some(&prompt_id),
-            None,
-            Some(&res_sha),
-            Some(""),
-        );
+        let metrics = agg_metrics.unwrap_or(R035Metrics {
+            art_class: art_analysis.art_class,
+            changed_outside_a: total_outside_a,
+            seam_ring_lum_diff: 0.0,
+            seam_ring_grad_energy_diff: 0.0,
+            line_continuity_score: None,
+            boundary_stroke_breaks: 0,
+            boundary_endpoints_total: 0,
+            texture_period_px: None,
+            texture_phase_match: None,
+            residual_ink_ratio: 0.0,
+            doubtful_result: false,
+            doubtful_reason: None,
+        });
 
         let mem_after = miko_translator::gpu::sample();
         if let (Some(b), Some(a)) = (mem_before.free_mib, mem_after.free_mib) {
@@ -1180,19 +1793,20 @@ pub(super) async fn run_artist_redraw_job(
             }
         }
 
+        let (first_exp_w, first_exp_h) = clusters[0].prep.transform.expected_comfy_dims();
         let xform = RedrawTransform {
             page_width: pw,
             page_height: ph,
             visible_rect: rect,
-            context_rect: prep_inputs.transform.crop_rect.map(|v| v as i32),
+            context_rect: clusters[0].prep.transform.crop_rect.map(|v| v as i32),
             padding: [
-                prep_inputs.transform.pad_left as i32,
-                prep_inputs.transform.pad_top as i32,
-                prep_inputs.transform.pad_right as i32,
-                prep_inputs.transform.pad_bottom as i32,
+                clusters[0].prep.transform.pad_left as i32,
+                clusters[0].prep.transform.pad_top as i32,
+                clusters[0].prep.transform.pad_right as i32,
+                clusters[0].prep.transform.pad_bottom as i32,
             ],
-            scale_x: 1.0,
-            scale_y: 1.0,
+            scale_x: f64::from(first_exp_w) / f64::from(clusters[0].prep.transform.padded_w),
+            scale_y: f64::from(first_exp_h) / f64::from(clusters[0].prep.transform.padded_h),
         };
         let profile_key = format!("{}:{}", artist_opts.profile_id, artist_opts.checkpoint);
         let _ = record_profile_observation_with_key(
@@ -1200,10 +1814,33 @@ pub(super) async fn run_artist_redraw_job(
             art_analysis.art_class.as_str(),
             "artist",
             &profile_key,
-            &composed.metrics,
+            &metrics,
             elapsed_ms,
             &format!("ComfyUI({})", ep_key),
             None,
+        );
+
+        log_redraw_line(
+            &state,
+            &format!(
+                "[Redraw/ComfyUI] VARIANT job={} v={} seed={} clusters={} ms={} seam_lum={:.2} grad={:.2} breaks={}/{} doubtful={} outside_a={} ep={}",
+                job.id,
+                v_idx + 1,
+                effective_base_seed.wrapping_add(v_idx as u64),
+                n_clusters,
+                elapsed_ms,
+                metrics.seam_ring_lum_diff,
+                metrics.seam_ring_grad_energy_diff,
+                metrics.boundary_stroke_breaks,
+                metrics.boundary_endpoints_total,
+                metrics.doubtful_result,
+                total_outside_a,
+                if fooocus_used {
+                    format!("{}+Fooocus", artist_opts.checkpoint)
+                } else {
+                    artist_opts.checkpoint.clone()
+                }
+            ),
         );
 
         let rec = RedrawVariantRecord {
@@ -1213,19 +1850,23 @@ pub(super) async fn run_artist_redraw_job(
             patch_rgb,
             mask_a: preview.mask_a.clone(),
             mask_a_nonzero: preview.nonzero_a,
-            mask_g_nonzero: preview.nonzero_a,
+            mask_g_nonzero: total_g_px,
             executor: RedrawExecutor::ArtistComfyUi,
-            executor_ep: format!("ComfyUI({})/{}", ep_key, artist_opts.checkpoint),
+            executor_ep: if fooocus_used {
+                format!("ComfyUI({})/{} + Fooocus", ep_key, artist_opts.checkpoint)
+            } else {
+                format!("ComfyUI({})/{}", ep_key, artist_opts.checkpoint)
+            },
             resolved_method: "artist".into(),
             fallback_reason: None,
             transform: xform,
             effective_context_pad_px: 64,
-            effective_generator_dilate_px: 0,
+            effective_generator_dilate_px: clusters[0].prep.generator_dilate_px,
             effective_feather_px: job.feather_px,
-            changed_outside_a: composed.changed_outside_a,
+            changed_outside_a: total_outside_a,
             art_analysis: art_analysis.clone(),
             auto_decision: None,
-            metrics: composed.metrics,
+            metrics,
             speculative_reconstruction: job.speculative_confirmed,
             speculative_label: job
                 .speculative_confirmed
@@ -1277,11 +1918,12 @@ struct BenchmarkRequest {
     /// Methods to compare on the exact same mask & scale (default: fast_auto, fast_cv, smart_remove_text, smart_restore_bg, smart_continue_lines).
     #[serde(default)]
     methods: Vec<RedrawMethod>,
-    /// Optional Artist prompt & explicit disclosure consent when `artist` is included.
+    /// Optional Artist prompt when `artist` is included.
     #[serde(default)]
     artist_prompt: Option<String>,
-    #[serde(default)]
-    consent_comfyui_disclosure: bool,
+    /// Optional legacy field kept for backward-compatible JSON parsing (Rule 26).
+    #[serde(default, rename = "consent_comfyui_disclosure")]
+    _consent_comfyui_disclosure: bool,
     /// Optional rejection threshold: mark profile `rejected_inferior` if seam_lum_diff exceeds best by > 12.0 or doubtful.
     #[serde(default = "default_true")]
     auto_reject_inferior: bool,
@@ -1467,20 +2109,6 @@ pub(crate) async fn benchmark(
                 });
                 continue;
             }
-            if !req.consent_comfyui_disclosure {
-                rows.push(BenchmarkRow {
-                    method: "artist".into(),
-                    model_profile_key: format!("{PROFILE_SDXL_INPAINT_V1}:{ckpt}"),
-                    status: "no_data".into(),
-                    executor: None,
-                    elapsed_ms: None,
-                    metrics: None,
-                    composite_score: None,
-                    rejected_inferior: false,
-                    note: "нет данных: для замера Artist требуется явное согласие передачи в локальный ComfyUI (consent_comfyui_disclosure=true)".into(),
-                });
-                continue;
-            }
             // Measure Artist via pinned ComfyUI graph under DeviceLease!
             let (_, host, port, _, prof_id) = read_comfy_cfg(&state);
             let mut mask_full = GrayImage::new(pw, ph);
@@ -1616,7 +2244,14 @@ pub(crate) async fn benchmark(
                         prep_c.comfy_mask_rgba_png,
                     )
                     .await?;
-                let graph = build_sdxl_inpaint_graph(&params, &up_in, &up_m, &out_pref)?;
+                let bench_opts = graph_opts_from_probe(&probe);
+                let graph = build_sdxl_inpaint_graph_full(
+                    &params,
+                    &up_in,
+                    &up_m,
+                    &out_pref,
+                    &bench_opts,
+                )?;
                 validate_comfy_graph(&graph, &probe.checkpoints)?;
                 let pid = match client
                     .submit_prompt_once(&graph, &format!("miko_b_{}", &bid[..12]), &uuid)
@@ -1626,16 +2261,24 @@ pub(crate) async fn benchmark(
                     SubmitPromptOutcome::Rejected { detail }
                     | SubmitPromptOutcome::AmbiguousLost { detail } => return Err(detail),
                 };
-                for _ in 0..240 {
+                let (exp_w, exp_h) = prep_c.transform.expected_comfy_dims();
+                for _ in 0..450 {
                     if let Ok(Some(h)) = client.get_history(&pid).await {
+                        if let Some(err_msg) = extract_comfy_history_error(&h, &ckpt) {
+                            return Err(err_msg);
+                        }
                         let im = &h["outputs"][EXPECTED_OUTPUT_NODE_ID]["images"][0];
+                        let fname = im["filename"].as_str().unwrap_or("");
+                        if fname.is_empty() {
+                            return Err("ComfyUI завершил бенчмарк без выходного изображения".into());
+                        }
                         let san = client
                             .download_and_sanitize_output(
-                                im["filename"].as_str().unwrap_or(""),
+                                fname,
                                 im["subfolder"].as_str().unwrap_or(""),
                                 im["type"].as_str().unwrap_or(""),
-                                prep_c.transform.padded_w,
-                                prep_c.transform.padded_h,
+                                exp_w,
+                                exp_h,
                             )
                             .await?;
                         return compose_comfy_output(
@@ -1882,4 +2525,128 @@ pub(crate) async fn benchmark(
             "manual_override_allowed": true,
         }),
     ))
+}
+
+/// Detects whether unmasked surrounding artwork is black-and-white / monochrome manga.
+pub(crate) fn detect_monochrome_context(ctx_rgb: &[u8], ctx_mask: &[u8]) -> bool {
+    let mut total = 0usize;
+    let mut low_sat = 0usize;
+    for (i, &m) in ctx_mask.iter().enumerate() {
+        if m > 0 {
+            continue;
+        }
+        let o = i * 3;
+        if o + 2 >= ctx_rgb.len() {
+            break;
+        }
+        let r = ctx_rgb[o];
+        let g = ctx_rgb[o + 1];
+        let b = ctx_rgb[o + 2];
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        total += 1;
+        if max_c.saturating_sub(min_c) <= 18 {
+            low_sat += 1;
+        }
+    }
+    total >= 32 && low_sat * 100 >= total * 92
+}
+
+/// Conditions positive & negative prompts for Illustrious/SDXL manga inpainting (adds quality tags,
+/// anti-censor & anime negative tags, and enforces monochrome/greyscale style on B&W pages within 1000 bytes).
+pub(crate) fn condition_artist_prompts(
+    pos: &str,
+    neg: &str,
+    is_monochrome: bool,
+    checkpoint: &str,
+) -> (String, String) {
+    let mut out_pos = pos.trim().to_string();
+    let mut out_neg = neg.trim().to_string();
+    let low_pos = out_pos.to_ascii_lowercase();
+    let low_neg = out_neg.to_ascii_lowercase();
+    let low_ckpt = checkpoint.to_ascii_lowercase();
+
+    let is_illustrious_like = ["illustrious", "wai", "noob", "flanime", "anime", "pony"]
+        .iter()
+        .any(|kw| low_ckpt.contains(kw));
+    if is_illustrious_like && !low_pos.contains("masterpiece") && !low_pos.contains("best quality") {
+        let q = "masterpiece, best quality, amazing quality, ";
+        if q.len() + out_pos.len() <= 940 {
+            out_pos = format!("{q}{out_pos}");
+        }
+    }
+    if is_monochrome && !low_pos.contains("monochrome") && !low_pos.contains("greyscale") {
+        let prefix = "monochrome, greyscale, manga, ink lineart, ";
+        if prefix.len() + out_pos.len() <= 960 {
+            out_pos = format!("{prefix}{out_pos}");
+        }
+    }
+    if !low_pos.contains("uncensored") {
+        let suffix = ", uncensored";
+        if out_pos.len() + suffix.len() <= 980 {
+            out_pos.push_str(suffix);
+        }
+    }
+    if !low_neg.contains("worst quality") {
+        let extra = if out_neg.is_empty() {
+            "bad quality, worst quality, worst detail, sketch, bad anatomy, deformed, ugly, blurry"
+                .to_string()
+        } else {
+            ", bad quality, worst quality, worst detail, sketch, bad anatomy, deformed, ugly"
+                .to_string()
+        };
+        if out_neg.len() + extra.len() <= 920 {
+            out_neg.push_str(&extra);
+        }
+    }
+    if !low_neg.contains("bar censor") && !low_neg.contains("censor") {
+        let extra = if out_neg.is_empty() {
+            "bar censor, black bar, white bar, mosaic censoring, censor".to_string()
+        } else {
+            ", bar censor, black bar, white bar, mosaic censoring, censor".to_string()
+        };
+        if out_neg.len() + extra.len() <= 960 {
+            out_neg.push_str(&extra);
+        }
+    }
+    if is_monochrome && !low_neg.contains("color") {
+        let extra = ", color, colored, full color";
+        if out_neg.len() + extra.len() <= 980 {
+            out_neg.push_str(extra);
+        }
+    }
+    (out_pos, out_neg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monochrome_detection_and_manga_prompt_conditioning() {
+        let bw_rgb = vec![210u8; 64 * 3];
+        let mask = vec![0u8; 64];
+        assert!(detect_monochrome_context(&bw_rgb, &mask));
+
+        let mut col_rgb = vec![0u8; 64 * 3];
+        for i in 0..64 {
+            col_rgb[i * 3] = 240;
+            col_rgb[i * 3 + 1] = 120;
+            col_rgb[i * 3 + 2] = 90;
+        }
+        assert!(!detect_monochrome_context(&col_rgb, &mask));
+
+        let (p, n) = condition_artist_prompts(
+            "hand, detailed anatomy",
+            "blurry",
+            true,
+            "SDXL\\waiIllustriousSDXL_v170.safetensors",
+        );
+        assert!(p.contains("masterpiece, best quality"));
+        assert!(p.contains("monochrome, greyscale, manga"));
+        assert!(p.contains("uncensored"));
+        assert!(n.contains("worst quality"));
+        assert!(n.contains("bar censor"));
+        assert!(n.contains("color, colored"));
+    }
 }

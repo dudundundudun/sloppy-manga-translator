@@ -677,22 +677,7 @@ async fn ma14_2_to_4_full_flow_disclosure_idempotency_x04_foreign_queue_metadata
     let pid = pv["proposal_id"].as_str().unwrap().to_owned();
     let digest = pv["request_digest"].as_str().unwrap().to_owned();
 
-    // Missing consent_disclosure=true -> 400
-    let (st_noc, _, _) = post_json(
-        &app,
-        "/ai/comfyui/start",
-        Some(&secret),
-        Some(json!({
-            "conversation_id": conv_id,
-            "proposal_id": pid,
-            "expected_request_digest": digest,
-            "consent_disclosure": false
-        })),
-    )
-    .await;
-    assert_eq!(st_noc, StatusCode::BAD_REQUEST);
-
-    // 2. Confirm start + X13 double-delivery idempotency!
+    // 2. Confirm start directly without consent_disclosure checkbox + X13 double-delivery idempotency!
     let (st_s1, s1, _) = post_json(
         &app,
         "/ai/comfyui/start",
@@ -701,8 +686,7 @@ async fn ma14_2_to_4_full_flow_disclosure_idempotency_x04_foreign_queue_metadata
             "conversation_id": conv_id,
             "proposal_id": pid,
             "expected_request_digest": digest,
-            "operation_key": "comfy_x13_key_1",
-            "consent_disclosure": true
+            "operation_key": "comfy_x13_key_1"
         })),
     )
     .await;

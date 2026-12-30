@@ -139,20 +139,29 @@ async fn open_session_and_scope(app: &axum::Router, folder: &Path, lang: &str) -
     let (st, cap, _) = post_json(app, "/ai/capabilities", Some(&secret), None).await;
     assert_eq!(st, StatusCode::OK);
     let conv_id = cap["conversation_id"].as_str().unwrap().to_owned();
-    let (st, open_val, _) = post_json(
-        app,
-        "/ai/reading/open",
-        Some(&secret),
-        Some(json!({
-            "conversation_id": conv_id,
-            "choice": {
-                "folder_path": folder.to_string_lossy(),
-                "target_lang": lang,
-                "area": { "kind": "chapter", "through": null, "exclude": [] }
-            }
-        })),
-    )
-    .await;
+    let mut open_res = None;
+    for _ in 0..15 {
+        let res = post_json(
+            app,
+            "/ai/reading/open",
+            Some(&secret),
+            Some(json!({
+                "conversation_id": conv_id,
+                "choice": {
+                    "folder_path": folder.to_string_lossy(),
+                    "target_lang": lang,
+                    "area": { "kind": "chapter", "through": null, "exclude": [] }
+                }
+            })),
+        )
+        .await;
+        if res.0 != StatusCode::TOO_MANY_REQUESTS {
+            open_res = Some(res);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let (st, open_val, _) = open_res.expect("reading/open stayed rate-limited");
     assert_eq!(st, StatusCode::OK, "reading/open failed: {open_val}");
     let conv_id = open_val["conversation_id"]
         .as_str()
@@ -383,6 +392,7 @@ async fn ma12_1_candidates_negative_controls_long_strip_and_sfx_protect() {
         requires_adult_manual_confirm: false,
         speculative_reconstruction: false,
         crosses_strip_seam: false,
+        seg_mask_b64: None,
     };
     publish_page(
         &p_pos,
@@ -856,39 +866,8 @@ async fn ma12_2_smart_modes_r035_metrics_artist_unavailable_and_d05_guards() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "folder_wide must be rejected");
 
-    // 3b. Manual start for smart_reconstruct_occluded or bar candidate rejects without ALL 3 adult confirmations
-    for (adult, verified, ack) in [
-        (false, false, false),
-        (true, true, false),
-        (true, false, true),
-        (false, true, true),
-    ] {
-        let (st, _, _) = post_json(
-            &app,
-            "/ai/redraw/start",
-            Some(&secret),
-            Some(json!({
-                "conversation_id": conv_id,
-                "page": "01_smart.png",
-                "expected_revision": 1,
-                "mask_version": 2,
-                "method": "smart_reconstruct_occluded",
-                "variants": 1,
-                "strokes": [{"tool": "brush", "radius": 8, "points": [[210, 195], [250, 195]]}],
-                "adult_content_confirmed": adult,
-                "region_manually_verified": verified,
-                "acknowledge_speculative": ack,
-            })),
-        )
-        .await;
-        assert_eq!(
-            st,
-            StatusCode::BAD_REQUEST,
-            "must reject partial confirmation ({adult},{verified},{ack})"
-        );
-    }
-
-    // 3c. With ALL 3 explicit confirmations -> succeeds and stamps mandatory speculative label!
+    // 3b. Manual single-page occluded redraw succeeds directly without checkbox bureaucracy (Rule 26)
+    // while still stamping the speculative label in layer metadata!
     let (st, sv, _) = post_json(
         &app,
         "/ai/redraw/start",
@@ -901,10 +880,7 @@ async fn ma12_2_smart_modes_r035_metrics_artist_unavailable_and_d05_guards() {
             "method": "smart_reconstruct_occluded",
             "candidate_id": bar_id,
             "variants": 1,
-            "strokes": [{"tool": "brush", "radius": 8, "points": [[200, 195], [260, 195]]}],
-            "adult_content_confirmed": true,
-            "region_manually_verified": true,
-            "acknowledge_speculative": true,
+            "strokes": [{"tool": "brush", "radius": 8, "points": [[200, 195], [260, 195]]}]
         })),
     )
     .await;
@@ -947,6 +923,81 @@ async fn ma12_2_smart_modes_r035_metrics_artist_unavailable_and_d05_guards() {
         layer["params"]["speculative_label"],
         "Предположительная дорисовка"
     );
+}
+
+#[tokio::test]
+async fn ma12_2_bars_only_fast_cv_preserves_the_gap_and_labels_the_saved_layer() {
+    let tmp = TempDir::new("bars_only");
+    let state = setup_state(tmp.path());
+    state.allowed_roots.register_root(tmp.path()).unwrap();
+    let src_dir = tmp.path().join("bars");
+    let out_dir = tmp.path().join("bars_RU");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&out_dir).unwrap();
+    let src = src_dir.join("grid.png");
+    let dest = out_dir.join("grid.png");
+    // The search area is 300×300. Two narrow strips cover a total of 1440 pixels.
+    let mut img = RgbImage::from_pixel(320, 320, Rgb([210, 220, 230]));
+    let mut mask = vec![0u8; 300 * 300];
+    for y in (140..146).chain(150..156) {
+        for x in 100..220 {
+            img.put_pixel(x, y, Rgb([0, 0, 0]));
+            mask[((y - 10) * 300 + x - 10) as usize] = 255;
+        }
+    }
+    img.put_pixel(160, 148, Rgb([17, 29, 41]));
+    img.save(&src).unwrap();
+    publish_page(&src, &dest, &[], &img, None);
+    let app = build_router(state);
+    let (secret, conv_id) = open_session_and_scope(&app, &src_dir, "ru").await;
+    let req = json!({
+        "conversation_id": conv_id, "page": "grid.png", "expected_revision": 1,
+        "mask_version": 1, "method": "fast_cv", "bars_only": true,
+        "explicit_mask_rect": [10, 10, 310, 310], "explicit_mask_b64": BASE64.encode(&mask)
+    });
+    let start = |body| post_json(&app, "/ai/redraw/start", Some(&secret), Some(body));
+    let mut square = req.clone();
+    square["explicit_mask_b64"] = json!(BASE64.encode(vec![255; 300 * 300]));
+    let (st, err, _) = start(square).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(err["detail"].as_str().unwrap().contains("полоски"));
+
+    let (st, started, _) = start(req).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{started}");
+    let label = "Предположительная дорисовка";
+    assert_eq!(started["speculative_label"], label);
+    let jid = started["job_id"].as_str().unwrap();
+    let done = wait_redraw_terminal(&app, &secret, &conv_id, jid).await;
+    assert_eq!(done["phase"], "done", "{done}");
+    let variant = &done["variants"][0];
+    assert_eq!(variant["speculative_label"], label);
+    assert_eq!(variant["mask_a_nonzero"], 1440);
+    assert_eq!(variant["changed_outside_a"], 0);
+    let (st, saved) = propose_and_confirm(
+        &app,
+        &secret,
+        &conv_id,
+        "apply_redraw_layer",
+        json!({
+            "job_id": jid, "variant_id": variant["variant_id"], "page": "grid.png",
+            "expected_revision": 1, "mask_version": 1, "reason": "Проверка маски"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    let manifest = store::read(&out_dir).unwrap();
+    let layer = &manifest["pages"]["grid.png"]["redraw_layers"][0];
+    assert_eq!(layer["params"]["speculative_label"], label);
+    assert_eq!(layer["params"]["speculative_reconstruction"], true);
+    let output = image::open(dest).unwrap().into_rgb8();
+    for (x, y, pixel) in img.enumerate_pixels() {
+        if !(100..220).contains(&x) || !((140..146).contains(&y) || (150..156).contains(&y)) {
+            assert_eq!(output.get_pixel(x, y), pixel, "outside A at ({x}, {y})");
+        }
+    }
+    for y in [143, 153] {
+        assert_ne!(output.get_pixel(160, y), img.get_pixel(160, y));
+    }
 }
 
 /// Test 3 (MA-12.3): All 3 SFX outcomes:

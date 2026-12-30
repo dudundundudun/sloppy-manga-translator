@@ -505,6 +505,15 @@ pub struct MemoryClearArgs {
     pub delete_series: bool,
 }
 
+/// RT-6.2: Partial-undo stroke painted on the preview to restore original/prior-layer pixels
+/// strictly inside an existing redraw candidate (shrinks mask `A`, never expands outside `A`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreStrokeArg {
+    pub radius: f32,
+    pub points: Vec<[f32; 2]>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApplyRedrawLayerArgs {
@@ -515,6 +524,8 @@ pub struct ApplyRedrawLayerArgs {
     pub mask_version: u64,
     #[serde(default)]
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restore_strokes: Vec<RestoreStrokeArg>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1370,6 +1381,36 @@ pub(crate) fn validate_action_pair(
                     "invalid_id",
                     "Некорректные идентификаторы задания, варианта или страницы ретуши",
                 ));
+            }
+            if parsed.restore_strokes.len() > 64 {
+                return Err(ParseRejection::reject(
+                    "invalid_args",
+                    "Слишком много штрихов возврата исходника (максимум 64)",
+                ));
+            }
+            let mut total_pts = 0usize;
+            for st in &parsed.restore_strokes {
+                if !st.radius.is_finite()
+                    || !(1.0..=120.0).contains(&st.radius)
+                    || st.points.is_empty()
+                {
+                    return Err(ParseRejection::reject(
+                        "invalid_args",
+                        "Некорректный радиус или пустой штрих возврата исходника",
+                    ));
+                }
+                total_pts = total_pts.saturating_add(st.points.len());
+                if total_pts > 2048
+                    || st
+                        .points
+                        .iter()
+                        .any(|p| !p[0].is_finite() || !p[1].is_finite())
+                {
+                    return Err(ParseRejection::reject(
+                        "invalid_args",
+                        "Некорректные координаты штриха возврата исходника",
+                    ));
+                }
             }
             Ok(ValidatedAction::ApplyRedrawLayer(parsed))
         }

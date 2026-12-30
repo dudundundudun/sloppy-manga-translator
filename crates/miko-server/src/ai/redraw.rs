@@ -32,7 +32,8 @@ use miko_cleaner::{
 };
 use miko_core::{
     compute_l8_pixels_sha256, compute_predecessor_chain_sha256, compute_rgb_pixels_sha256,
-    compute_sfx_exclusion_hash, CleanBaseRef, RedrawLayerRef, SfxExclusionRect, TextBlock,
+    compute_sfx_exclusion_hash, CleanBaseRef, RedrawCandidateKind, RedrawLayerRef, SfxExclusionRect,
+    TextBlock,
 };
 use miko_renderer::RenderOptions;
 use serde::{Deserialize, Serialize};
@@ -54,6 +55,7 @@ const MAX_VARIANTS: u8 = 4;
 const MAX_STROKES: usize = 512;
 const MAX_TOTAL_POINTS: usize = 65_536;
 const MAX_MASK_AREA_PIXELS: usize = 4_194_304; // 2048×2048
+const MAX_MASK_RUNS: usize = 20_000;
 const MAX_IMAGE_PIXELS: u64 = 67_108_864; // 64 MP
 const MAX_IMAGE_DIM: u32 = 16_384;
 const MAX_PROMPT_CHARS: usize = 500;
@@ -120,6 +122,15 @@ pub(crate) struct RedrawJobInner {
     pub has_holes: bool,
     pub page_width: u32,
     pub page_height: u32,
+    pub auto_prompt_used: Option<String>,
+    pub fooocus_inpaint_used: bool,
+    pub effective_denoise: Option<f32>,
+    pub prep_mode: Option<String>,
+    pub context_crop_rect: Option<[u32; 4]>,
+    pub vpred_used: bool,
+    pub lanpaint_used: bool,
+    pub controlnet_used: Option<String>,
+    pub loras_used: Vec<String>,
 }
 
 pub(crate) struct RedrawJob {
@@ -390,22 +401,93 @@ pub(super) fn detect_lama_capability(state: &AppState) -> (bool, Option<String>)
     }
 }
 
+fn explicit_mask_area(rect: [i32; 4]) -> ActionResult<usize> {
+    let rw = rect[2].saturating_sub(rect[0]).max(0) as usize;
+    let rh = rect[3].saturating_sub(rect[1]).max(0) as usize;
+    let area = rw.saturating_mul(rh);
+    if area == 0 || area > MAX_MASK_AREA_PIXELS {
+        return Err(ActionError::with(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Размер явной маски A некорректен или превышает лимит",
+        ));
+    }
+    Ok(area)
+}
+
+/// Sparse transport for /start and /artist/vision_hint. Offsets are relative to
+/// the original row-major rectangle, including any empty rows between strips.
+pub(super) fn validate_mask_with_runs(
+    page: (u32, u32),
+    strokes: &[RedrawStrokeInput],
+    explicit_rect: Option<[i32; 4]>,
+    explicit_b64: Option<&str>,
+    explicit_runs: Option<&[[u32; 2]]>,
+) -> ActionResult<RedrawMaskInput> {
+    if (explicit_runs.is_some() && explicit_b64.is_some())
+        || (!strokes.is_empty() && (explicit_runs.is_some() || explicit_b64.is_some()))
+    {
+        return Err(ActionError::with(
+            StatusCode::BAD_REQUEST,
+            "Укажите только один способ передачи маски: мазки, base64 или отрезки.",
+        ));
+    }
+    let Some(runs) = explicit_runs else {
+        return validate_mask_input(strokes, explicit_rect, explicit_b64);
+    };
+    let rect = explicit_rect.ok_or_else(|| {
+        ActionError::with(
+            StatusCode::BAD_REQUEST,
+            "Для отрезков нужен explicit_mask_rect",
+        )
+    })?;
+    if rect[0] < 0 || rect[1] < 0 || rect[2] > page.0 as i32 || rect[3] > page.1 as i32 {
+        return Err(ActionError::with(
+            StatusCode::BAD_REQUEST,
+            "Область маски выходит за границы страницы.",
+        ));
+    }
+    let area = explicit_mask_area(rect)?;
+    if runs.len() > MAX_MASK_RUNS {
+        return Err(ActionError::with(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Превышен лимит в 20 000 отрезков маски.",
+        ));
+    }
+    // Validate every interval before allocating the dense raster. Disjoint sorted
+    // intervals bounded by area also bound their total length by area.
+    let invalid = || ActionError::with(StatusCode::BAD_REQUEST, "Некорректные отрезки маски.");
+    if runs.is_empty() {
+        return Err(invalid());
+    }
+    let mut previous_end = 0;
+    for &[offset, len] in runs {
+        let end = offset.checked_add(len).ok_or_else(invalid)?;
+        if len == 0 || offset < previous_end || end as usize > area {
+            return Err(invalid());
+        }
+        previous_end = end;
+    }
+    let mut mask_a = vec![0; area];
+    for &[offset, len] in runs {
+        mask_a[offset as usize..(offset + len) as usize].fill(255);
+    }
+    Ok(RedrawMaskInput::ExplicitMask { rect, mask_a })
+}
+
 pub(super) fn validate_mask_input(
     strokes: &[RedrawStrokeInput],
     explicit_rect: Option<[i32; 4]>,
     explicit_b64: Option<&str>,
 ) -> ActionResult<RedrawMaskInput> {
     if let (Some(rect), Some(b64)) = (explicit_rect, explicit_b64) {
+        let area = explicit_mask_area(rect)?;
         let raw = BASE64.decode(b64.trim()).map_err(|_| {
             ActionError::msg(
                 StatusCode::BAD_REQUEST,
                 "Некорректная base64-кодировка explicit_mask_b64",
             )
         })?;
-        let rw = (rect[2] - rect[0]).max(0) as usize;
-        let rh = (rect[3] - rect[1]).max(0) as usize;
-        let area = rw.saturating_mul(rh);
-        if area == 0 || area > MAX_MASK_AREA_PIXELS || raw.len() != area {
+        if raw.len() != area {
             return Err(ActionError::msg(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "Размер явной маски A некорректен или превышает лимит",
@@ -806,6 +888,7 @@ pub(crate) async fn methods(
             },
             "lama_available": lama_available,
             "lama_ep": lama_ep,
+            "neural_censor_detector_ready": state.has_neural_censor_detector(),
             "verified_profiles_count": verified_profiles.iter().filter(|p| p.verified && !p.rejected_inferior).count(),
             "limits": {
                 "max_variants": MAX_VARIANTS,
@@ -833,6 +916,9 @@ struct RedrawPreviewMaskRequest {
     expand_px: u8,
     #[serde(default)]
     requested_rect: Option<[i32; 4]>,
+    /// Optional explicit manga panel context rect `[x0, y0, x1, y1]` for Artist/WD14.
+    #[serde(default, rename = "context_rect")]
+    _context_rect: Option<[i32; 4]>,
     #[serde(default)]
     strokes: Vec<RedrawStrokeInput>,
     #[serde(default)]
@@ -931,6 +1017,19 @@ pub(crate) async fn preview_mask(
     ))
 }
 
+/// RT-8.1: Optional LoRA slot passed to Artist/ComfyUI (`0..=2` items).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArtistLoraInput {
+    name: String,
+    #[serde(default = "default_lora_strength")]
+    strength: f32,
+}
+
+fn default_lora_strength() -> f32 {
+    0.75
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RedrawStartRequest {
@@ -948,12 +1047,17 @@ struct RedrawStartRequest {
     feather_px: u8,
     #[serde(default)]
     requested_rect: Option<[i32; 4]>,
+    /// Optional explicit manga panel context rect `[x0, y0, x1, y1]` for Artist/WD14.
+    #[serde(default)]
+    context_rect: Option<[i32; 4]>,
     #[serde(default)]
     strokes: Vec<RedrawStrokeInput>,
     #[serde(default)]
     explicit_mask_rect: Option<[i32; 4]>,
     #[serde(default)]
     explicit_mask_b64: Option<String>,
+    #[serde(default)]
+    explicit_mask_runs: Option<Vec<[u32; 2]>>,
     #[serde(default)]
     prompt: Option<String>,
     /// MA-15.1: Optional Artist parameters (allowed ONLY when `method == Artist`).
@@ -973,18 +1077,30 @@ struct RedrawStartRequest {
     preserve_lines: Option<bool>,
     #[serde(default)]
     preserve_screentone: Option<bool>,
-    #[serde(default)]
-    consent_comfyui_disclosure: bool,
-    /// MA-12.2: Optional candidate ID being edited (triggers bar/mosaic adult confirmation guard if restricted).
+    #[serde(default, rename = "consent_comfyui_disclosure")]
+    _consent_comfyui_disclosure: bool,
+    /// MA-12.2: Optional candidate ID being edited.
     #[serde(default)]
     candidate_id: Option<String>,
-    /// MA-12.2 / D05: Mandatory explicit user confirmations for bar/mosaic/occluded reconstruction.
+    /// The selection is a search area. Only an explicit pixel mask of the bars may be edited.
     #[serde(default)]
-    adult_content_confirmed: bool,
+    bars_only: bool,
+    /// Manually selected occlusion (e.g. mosaic) without a detector candidate.
     #[serde(default)]
-    region_manually_verified: bool,
+    occluded_region: bool,
+    /// RT-4: Optional explicit ComfyUI censor preparation mode (`opaque_bar` | `mosaic` | `translucent`).
     #[serde(default)]
-    acknowledge_speculative: bool,
+    censor_prep_mode: Option<super::comfyui::graph::CensorPrepMode>,
+    /// RT-8.1: Optional LoRA slots (up to 2) for Artist/ComfyUI.
+    #[serde(default)]
+    loras: Vec<ArtistLoraInput>,
+    /// Optional legacy confirmation fields kept for backward-compatible JSON parsing (Rule 26).
+    #[serde(default, rename = "adult_content_confirmed")]
+    _adult_content_confirmed: bool,
+    #[serde(default, rename = "region_manually_verified")]
+    _region_manually_verified: bool,
+    #[serde(default, rename = "acknowledge_speculative")]
+    _acknowledge_speculative: bool,
 }
 
 fn default_method() -> RedrawMethod {
@@ -995,6 +1111,34 @@ fn default_variants() -> u8 {
 }
 fn default_feather() -> u8 {
     2
+}
+
+impl RedrawStartRequest {
+    fn validate_occlusion(&self, candidate: Option<RedrawCandidateKind>) -> ActionResult<bool> {
+        let restricted = self.bars_only
+            || self.occluded_region
+            || self.method.is_restricted_occluded()
+            || candidate.is_some_and(RedrawCandidateKind::is_restricted_occluded);
+        // Legacy clients draw brush strokes for a candidate. The new bars-only mode
+        // must never fall back to strokes if either part of its pixel mask is absent.
+        if self.bars_only
+            && (self.explicit_mask_rect.is_none()
+                || (self.explicit_mask_b64.is_none() && self.explicit_mask_runs.is_none()))
+        {
+            return Err(ActionError::with(
+                StatusCode::BAD_REQUEST,
+                "Для удаления полосок нужна точная пиксельная маска. Уточните выделение.",
+            ));
+        }
+        Ok(restricted)
+    }
+}
+
+/// Use the tight bounds of the final A, after any expansion and clipping. A single
+/// narrow horizontal or vertical bar can legitimately fill its entire bounding box.
+/// Use the same 2.4:1 elongation threshold as the visual bar detector.
+fn dense_bar_selection(width: usize, height: usize, active: usize) -> bool {
+    width.max(height) * 10 < 24 * width.min(height) && active * 5 >= width * height * 4
 }
 
 /// `POST /ai/redraw/start` — launches sequential local calculation of 1–4 Fast candidates
@@ -1041,6 +1185,7 @@ pub(crate) async fn start(
             || req.steps.is_some()
             || req.cfg.is_some()
             || req.seed.is_some()
+            || !req.loras.is_empty()
         {
             return Err(ActionError::msg(
                 StatusCode::BAD_REQUEST,
@@ -1071,14 +1216,13 @@ pub(crate) async fn start(
                 art_reason.unwrap_or_else(|| "Режим Artist недоступен".into()),
             ));
         }
-        if !req.consent_comfyui_disclosure {
-            return Err(ActionError::msg(
-                StatusCode::BAD_REQUEST,
-                "Для запуска Artist требуется явное подтверждение передачи фрагмента в локальный ComfyUI (consent_comfyui_disclosure=true)",
-            ));
-        }
         let (_, host, port, _, prof_id) = super::comfyui::read_comfy_cfg(&state);
         let def_p = super::comfyui::graph::ComfyInpaintParams::default();
+        let user_supplied_prompt = req
+            .prompt
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
         let pos = req
             .prompt
             .as_deref()
@@ -1095,6 +1239,34 @@ pub(crate) async fn start(
             .unwrap_or(def_p.negative_prompt);
         let denoise = req.denoise.unwrap_or(def_p.denoise);
         let steps = req.steps.unwrap_or(def_p.steps);
+        if req.loras.len() > 2 {
+            return Err(ActionError::msg(
+                StatusCode::BAD_REQUEST,
+                "Поддерживается не более 2 слотов LoRA в режиме Artist",
+            ));
+        }
+        let mut parsed_loras = Vec::with_capacity(req.loras.len());
+        for l in &req.loras {
+            let trimmed = l.name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            miko_core::validate_comfyui_checkpoint_id(trimmed)
+                .map_err(|e| ActionError::msg(StatusCode::BAD_REQUEST, e))?;
+            if !l.strength.is_finite() || !(0.1..=1.2).contains(&l.strength) {
+                return Err(ActionError::msg(
+                    StatusCode::BAD_REQUEST,
+                    "Сила LoRA должна быть в пределах 0.1..=1.2",
+                ));
+            }
+            parsed_loras.push(super::comfyui::graph::LoraSlot {
+                name: trimmed.to_string(),
+                strength_model: l.strength,
+                strength_clip: l.strength,
+            });
+        }
+        let user_supplied_cfg = req.cfg.is_some();
+        let user_supplied_denoise = req.denoise.is_some();
         let cfg_v = req.cfg.unwrap_or(def_p.cfg);
         let seed = req.seed.unwrap_or(def_p.seed);
         let check_p = super::comfyui::graph::ComfyInpaintParams {
@@ -1114,15 +1286,22 @@ pub(crate) async fn start(
             .map_err(|e| ActionError::msg(StatusCode::BAD_REQUEST, e))?;
         Some(super::artist::ArtistRunOptions {
             positive_prompt: pos,
+            user_supplied_prompt,
             negative_prompt: neg,
             steps,
             cfg: cfg_v,
+            user_supplied_cfg,
             denoise,
+            user_supplied_denoise,
+            bars_only: req.bars_only,
             base_seed: seed,
             checkpoint: ckpt,
             host,
             port,
             profile_id: prof_id,
+            context_rect: None,
+            prep_mode: super::comfyui::graph::CensorPrepMode::OpaqueBar,
+            loras: parsed_loras,
         })
     } else {
         None
@@ -1148,26 +1327,16 @@ pub(crate) async fn start(
     ensure_page_in_scope(&scope, &page_name)?;
 
     // MA-12.2 / D05: Check if method or referenced candidate is restricted (censor bar / mosaic / occluded)
-    let cand_is_restricted = if let Some(ref cid) = req.candidate_id {
+    let candidate_kind = if let Some(ref cid) = req.candidate_id {
         own_tab_session(&state, &h, &req.conversation_id, false, |s| {
             Ok(s.smart
                 .find_candidate(&scope.folder, &scope.lang, &page_name, cid)
-                .is_some_and(|c| c.kind.is_restricted_occluded()))
+                .map(|c| c.kind))
         })?
     } else {
-        false
+        None
     };
-    let is_restricted_flow = req.method.is_restricted_occluded() || cand_is_restricted;
-    if is_restricted_flow
-        && !(req.adult_content_confirmed
-            && req.region_manually_verified
-            && req.acknowledge_speculative)
-    {
-        return Err(ActionError::msg(
-            StatusCode::BAD_REQUEST,
-            "Реконструкция полос/мозаики разрешена только для явно выбранной и проверенной области на допустимых рисунках со взрослыми персонажами с подтверждением пометки «предположительная дорисовка» (D05/MA-12.2)",
-        ));
-    }
+    let is_restricted_flow = req.validate_occlusion(candidate_kind)?;
     let (src_p, _dest_p, page_val, source_sha256) = validate_live_page_state(
         &scope.src_dir,
         &scope.out_dir,
@@ -1181,10 +1350,56 @@ pub(crate) async fn start(
         ));
     }
     let (pw, ph) = check_image_bounds(&src_p)?;
-    let mask_input = validate_mask_input(
+    let validated_context_rect = if let Some(cr) = req.context_rect {
+        if cr[0] < 0
+            || cr[1] < 0
+            || cr[2] <= cr[0]
+            || cr[3] <= cr[1]
+            || cr[2] > pw as i32
+            || cr[3] > ph as i32
+        {
+            return Err(ActionError::msg(
+                StatusCode::BAD_REQUEST,
+                "Рамка контекста кадра выходит за границы страницы",
+            ));
+        }
+        if (cr[2] - cr[0]) > 1536 || (cr[3] - cr[1]) > 1536 {
+            return Err(ActionError::msg(
+                StatusCode::BAD_REQUEST,
+                "Рамка контекста кадра превышает предел 1536×1536",
+            ));
+        }
+        Some([cr[0] as u32, cr[1] as u32, cr[2] as u32, cr[3] as u32])
+    } else {
+        None
+    };
+    let resolved_prep_mode = req.censor_prep_mode.unwrap_or_else(|| {
+        if candidate_kind == Some(RedrawCandidateKind::Mosaic)
+            || (req.occluded_region && !req.bars_only)
+        {
+            super::comfyui::graph::CensorPrepMode::Mosaic
+        } else {
+            super::comfyui::graph::CensorPrepMode::OpaqueBar
+        }
+    });
+    let mut artist_opts = artist_opts;
+    if let Some(ref mut ao) = artist_opts {
+        ao.context_rect = validated_context_rect;
+        ao.prep_mode = resolved_prep_mode;
+        if req.denoise.is_none() {
+            ao.denoise = match resolved_prep_mode {
+                super::comfyui::graph::CensorPrepMode::OpaqueBar => ao.denoise,
+                super::comfyui::graph::CensorPrepMode::Mosaic => 0.72,
+                super::comfyui::graph::CensorPrepMode::Translucent => 0.62,
+            };
+        }
+    }
+    let mask_input = validate_mask_with_runs(
+        (pw, ph),
         &req.strokes,
         req.explicit_mask_rect,
         req.explicit_mask_b64.as_deref(),
+        req.explicit_mask_runs.as_deref(),
     )?;
     let preview = preview_redraw_mask_a(pw, ph, &mask_input, req.expand_px, req.requested_rect)
         .map_err(|e| ActionError::msg(StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -1204,6 +1419,31 @@ pub(crate) async fn start(
         "rd_{}",
         &super::chat::id().map_err(ActionError::status)?[..20]
     );
+    let bar_selection = req.bars_only || candidate_kind == Some(RedrawCandidateKind::CensorBar);
+    let blocked = bar_selection && dense_bar_selection(vw, vh, preview.nonzero_a);
+    if state.persist_config {
+        let source = match &mask_input {
+            RedrawMaskInput::ExplicitMask { .. } if req.explicit_mask_runs.is_some() => "runs",
+            RedrawMaskInput::ExplicitMask { .. } => "explicit",
+            RedrawMaskInput::Strokes(_) => "strokes",
+        };
+        crate::compat::append_log_to_disk(
+            &state.base_dir,
+            &format!(
+                "[Redraw] MASK job={job_id} source={source} candidate={} bars_only={} occluded_region={} size={vw}x{vh} mask_px={} blocked={blocked}",
+                candidate_kind.map_or("none", RedrawCandidateKind::as_str),
+                req.bars_only,
+                req.occluded_region,
+                preview.nonzero_a,
+            ),
+        );
+    }
+    if blocked {
+        return Err(ActionError::with(
+            StatusCode::BAD_REQUEST,
+            "Маска закрывает почти всю область. Выделите только полоски и оставьте рисунок между ними открытым.",
+        ));
+    }
     let job = Arc::new(RedrawJob {
         id: job_id.clone(),
         conversation_id: req.conversation_id.clone(),
@@ -1241,6 +1481,15 @@ pub(crate) async fn start(
             has_holes: preview.has_holes,
             page_width: pw,
             page_height: ph,
+            auto_prompt_used: None,
+            fooocus_inpaint_used: false,
+            effective_denoise: None,
+            prep_mode: None,
+            context_crop_rect: None,
+            vpred_used: false,
+            lanpaint_used: false,
+            controlnet_used: None,
+            loras_used: Vec::new(),
         }),
     });
 
@@ -1294,6 +1543,8 @@ pub(crate) async fn start(
             "mask_version": req.mask_version,
             "method": req.method.as_str(),
             "variants_requested": req.variants,
+            "speculative_reconstruction": is_restricted_flow,
+            "speculative_label": is_restricted_flow.then_some("Предположительная дорисовка"),
             "visible_rect": preview.visible_rect,
             "has_holes": preview.has_holes,
             "phase": "queued",
@@ -1549,6 +1800,29 @@ async fn run_redraw_job(
 
     // Phase 2: Sequential generation of 1..=4 variants. DeviceLease is acquired per variant
     // and released immediately upon completion (never held while waiting for user choice).
+    if state.persist_config {
+        let (vr, nz) = job
+            .inner
+            .lock()
+            .map(|g| (g.visible_rect, g.mask_a_preview.iter().filter(|&&v| v > 0).count()))
+            .unwrap_or(([0; 4], 0));
+        let rw = (vr[2] - vr[0]).max(1) as f64;
+        let rh = (vr[3] - vr[1]).max(1) as f64;
+        crate::compat::append_log_to_disk(
+            &state.base_dir,
+            &format!(
+                "[Redraw] START job={} page={} method={} rect={:?} mask_px={} (fill={:.1}%) variants={}",
+                job.id,
+                job.page,
+                job.method.as_str(),
+                vr,
+                nz,
+                (nz as f64 * 100.0) / (rw * rh),
+                job.variants_requested
+            ),
+        );
+    }
+
     for vi in 0..job.variants_requested {
         if !job_still_active_for_tab(&state, &tab, &job) {
             job.cancel();
@@ -1662,6 +1936,23 @@ async fn run_redraw_job(
             &cand.executor_ep,
             None,
         );
+        if state.persist_config {
+            crate::compat::append_log_to_disk(
+                &state.base_dir,
+                &format!(
+                    "[Redraw] VARIANT job={} v={} method={} exec={} ms={} seam_lum={:.2} breaks={}/{} outside_a={}",
+                    job.id,
+                    vi + 1,
+                    cand.resolved_method,
+                    cand.executor_ep,
+                    cand.elapsed_ms,
+                    cand.metrics.seam_ring_lum_diff,
+                    cand.metrics.boundary_stroke_breaks,
+                    cand.metrics.boundary_endpoints_total,
+                    cand.changed_outside_a
+                ),
+            );
+        }
         let rec = RedrawVariantRecord {
             variant_id,
             index: vi,
@@ -1839,6 +2130,15 @@ pub(crate) async fn status(
             "variants_requested": job.variants_requested,
             "completed_variants": variants_json.len(),
             "variants": variants_json,
+            "auto_prompt_used": g.auto_prompt_used,
+            "fooocus_inpaint_used": g.fooocus_inpaint_used,
+            "effective_denoise": g.effective_denoise,
+            "prep_mode": g.prep_mode,
+            "context_crop_rect": g.context_crop_rect,
+            "vpred_used": g.vpred_used,
+            "lanpaint_used": g.lanpaint_used,
+            "controlnet_used": g.controlnet_used,
+            "loras_used": g.loras_used,
         }),
     ))
 }
@@ -2056,6 +2356,90 @@ pub(crate) async fn cancel(
     ))
 }
 
+/// RT-6.2: Applies user's "Restore Original" strokes strictly inside `variant.rect`, shrinking
+/// `variant.mask_a` (`= 0`) and restoring exact pre-layer pixels from `work_canvas_rgb` into
+/// `variant.patch_rgb`. Never adds pixels outside `A`, and rejects if 100% of `mask_a` is erased.
+pub(crate) fn apply_restore_strokes_to_variant(
+    variant: &mut RedrawVariantRecord,
+    work_canvas: &RgbImage,
+    strokes: &[super::actions::RestoreStrokeArg],
+) -> Result<usize, String> {
+    if strokes.is_empty() {
+        return Ok(0);
+    }
+    let [rx0, ry0, rx1, ry1] = variant.rect;
+    let rw = (rx1 - rx0).max(0) as usize;
+    let rh = (ry1 - ry0).max(0) as usize;
+    if rw == 0
+        || rh == 0
+        || variant.mask_a.len() != rw * rh
+        || variant.patch_rgb.len() != rw * rh * 3
+    {
+        return Err("Некорректные буферы варианта для частичного возврата исходника".into());
+    }
+    let (pw, ph) = work_canvas.dimensions();
+    let mut restored_px = 0usize;
+
+    let mut mark_disk = |cx: f32, cy: f32, r: f32| {
+        let r2 = r * r;
+        let x0 = ((cx - r).floor() as i32).max(rx0).min(rx1);
+        let x1 = ((cx + r).ceil() as i32 + 1).max(rx0).min(rx1);
+        let y0 = ((cy - r).floor() as i32).max(ry0).min(ry1);
+        let y1 = ((cy + r).ceil() as i32 + 1).max(ry0).min(ry1);
+        for gy in y0..y1 {
+            let dy = (gy as f32 + 0.5) - cy;
+            let dy2 = dy * dy;
+            let ly = (gy - ry0) as usize;
+            for gx in x0..x1 {
+                let dx = (gx as f32 + 0.5) - cx;
+                if dx * dx + dy2 <= r2 {
+                    let lx = (gx - rx0) as usize;
+                    let idx = ly * rw + lx;
+                    if variant.mask_a[idx] > 0 {
+                        variant.mask_a[idx] = 0;
+                        if (gx as u32) < pw && (gy as u32) < ph {
+                            let p = work_canvas.get_pixel(gx as u32, gy as u32);
+                            let o = idx * 3;
+                            variant.patch_rgb[o] = p[0];
+                            variant.patch_rgb[o + 1] = p[1];
+                            variant.patch_rgb[o + 2] = p[2];
+                        }
+                        restored_px += 1;
+                    }
+                }
+            }
+        }
+    };
+
+    for st in strokes {
+        let r = st.radius.clamp(1.0, 120.0);
+        if st.points.is_empty() {
+            continue;
+        }
+        mark_disk(st.points[0][0], st.points[0][1], r);
+        for pair in st.points.windows(2) {
+            let [x0, y0] = pair[0];
+            let [x1, y1] = pair[1];
+            let dist = (x1 - x0).hypot(y1 - y0);
+            let step = (r * 0.35).max(1.0);
+            let steps = (dist / step).ceil().clamp(1.0, 512.0) as usize;
+            for k in 1..=steps {
+                let t = k as f32 / steps as f32;
+                mark_disk(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, r);
+            }
+        }
+    }
+
+    variant.mask_a_nonzero = variant.mask_a.iter().filter(|&&v| v > 0).count();
+    if variant.mask_a_nonzero == 0 {
+        return Err(
+            "Вы стёрли весь вариант обратно к исходнику — нажмите «Отклонить» или сбросьте правки ластика"
+                .into(),
+        );
+    }
+    Ok(restored_px)
+}
+
 /// Builds a verified `RedrawCommitPayload` and MA-05 preview for `propose(apply_redraw_layer)`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_apply_redraw_proposal(
@@ -2070,6 +2454,7 @@ pub(super) fn prepare_apply_redraw_proposal(
     expected_revision: u64,
     mask_version: u64,
     reason: &str,
+    restore_strokes: &[super::actions::RestoreStrokeArg],
 ) -> ActionResult<(Value, RedrawCommitPayload)> {
     if !state.layers_editor_enabled() {
         return Err(ActionError::msg(
@@ -2122,8 +2507,9 @@ pub(super) fn prepare_apply_redraw_proposal(
     }
 
     let (
-        variant,
+        mut variant,
         clean_base_rgb,
+        work_canvas_rgb,
         clean_base_sha,
         existing_clean_base,
         existing_layers,
@@ -2152,9 +2538,11 @@ pub(super) fn prepare_apply_redraw_proposal(
                 "Буфер основы освобождён — пересчитайте варианты",
             )
         })?;
+        let wc_rgb = g.work_canvas_rgb.clone().unwrap_or_else(|| cb_rgb.clone());
         (
             v,
             cb_rgb,
+            wc_rgb,
             g.clean_base_pixels_sha256.clone(),
             g.existing_clean_base.clone(),
             g.existing_layers.clone(),
@@ -2163,6 +2551,11 @@ pub(super) fn prepare_apply_redraw_proposal(
             g.clean_state_hash.clone(),
         )
     };
+
+    if !restore_strokes.is_empty() {
+        apply_restore_strokes_to_variant(&mut variant, &work_canvas_rgb, restore_strokes)
+            .map_err(|e| ActionError::msg(StatusCode::BAD_REQUEST, e))?;
+    }
 
     // Verify clean base and existing layers didn't change on disk since calculation
     if page_val.is_object() {
@@ -2545,6 +2938,21 @@ pub(super) async fn commit_redraw_layer(
             &encoded,
         )?;
         store::mirror(&st_clone, &src_p, &payload.lang, &source_stamp, &blocks);
+        if st_clone.persist_config {
+            crate::compat::append_log_to_disk(
+                &st_clone.base_dir,
+                &format!(
+                    "[Redraw] APPLY page={} rev={}->{} layer={} method={} ep={} rect={:?}",
+                    payload.page,
+                    payload.expected_revision,
+                    version["revision"].as_u64().unwrap_or(0),
+                    new_layer.id,
+                    payload.variant.resolved_method,
+                    payload.variant.executor_ep,
+                    rect_u32
+                ),
+            );
+        }
         let _ = file_stamp_ns(&src_p);
         let preview = encode_rgb_to_data_url(&rendered_rgb, "png").ok();
 
@@ -2575,4 +2983,194 @@ pub(super) async fn commit_redraw_layer(
     })?;
 
     Ok(published)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_occlusions_need_no_checkboxes_and_bars_need_an_explicit_mask() {
+        let mut req: RedrawStartRequest = serde_json::from_value(json!({
+            "conversation_id": "test", "page": "grid.png",
+            "expected_revision": 1, "mask_version": 1,
+            "strokes": [{"tool": "brush", "radius": 3, "points": [[8, 8], [42, 8]]}]
+        }))
+        .unwrap();
+        assert!(!req.validate_occlusion(None).unwrap());
+        // Manual single-page occlusion works directly without bureaucratic checkboxes (Rule 26)
+        assert!(req
+            .validate_occlusion(Some(RedrawCandidateKind::CensorBar))
+            .unwrap());
+        req.occluded_region = true;
+        assert!(req.validate_occlusion(None).unwrap());
+        req.occluded_region = false;
+        // Bars-only mode still strictly requires an explicit pixel mask (never falls back to strokes)
+        req.bars_only = true;
+        assert!(req.validate_occlusion(None).is_err());
+        req.explicit_mask_rect = Some([2, 2, 42, 8]);
+        assert!(req.validate_occlusion(None).is_err());
+        req.strokes.clear();
+        req.explicit_mask_b64 = Some(BASE64.encode([255; 40 * 6]));
+        assert!(req.validate_occlusion(None).unwrap());
+        req.explicit_mask_b64 = None;
+        req.explicit_mask_runs = Some(vec![[0, 40 * 6]]);
+        assert!(req.validate_occlusion(None).unwrap());
+    }
+
+    #[test]
+    fn sparse_mask_decodes_like_base64_with_nonzero_origin_and_row_crossing() {
+        let rect = Some([4, 5, 8, 8]);
+        let pixels = [255, 255, 0, 255, 255, 255, 0, 0, 0, 255, 255, 255];
+        let b64 = BASE64.encode(pixels);
+        let runs = [[0, 2], [3, 3], [9, 3]];
+        for input in [
+            validate_mask_with_runs((10, 10), &[], rect, Some(&b64), None),
+            validate_mask_with_runs((10, 10), &[], rect, None, Some(&runs)),
+        ] {
+            let mask = preview_redraw_mask_a(10, 10, &input.unwrap(), 0, None).unwrap();
+            assert_eq!(Some(mask.visible_rect), rect);
+            assert_eq!(mask.mask_a, pixels);
+        }
+    }
+
+    #[test]
+    fn sparse_mask_rejects_invalid_ranges_oversize_and_mixed_sources() {
+        let rect = Some([0, 0, 4, 3]);
+        let decode = |r, runs: &[[u32; 2]]| {
+            validate_mask_with_runs((4096, 4096), &[], r, None, Some(runs))
+        };
+        let invalid: &[&[[u32; 2]]] = &[
+            &[],
+            &[[0, 0]],
+            &[[11, 2]],
+            &[[u32::MAX, 2]],
+            &[[5, 2], [2, 1]],
+            &[[1, 5], [5, 1]],
+        ];
+        for runs in invalid {
+            assert!(decode(rect, runs).is_err());
+        }
+        let runs = [[0, 1]];
+        assert!(decode(None, &runs).is_err());
+        assert!(decode(Some([-1, 0, 4, 3]), &runs).is_err());
+        assert!(decode(Some([4095, 0, 4097, 2]), &runs).is_err());
+        assert!(decode(Some([0, 0, 2049, 2048]), &runs).is_err());
+        let many: Vec<_> = (0..=MAX_MASK_RUNS as u32).map(|i| [i * 2, 1]).collect();
+        assert!(decode(Some([0, 0, 256, 256]), &many).is_err());
+        let b64 = BASE64.encode([255; 12]);
+        let stroke = RedrawStrokeInput {
+            tool: "brush".into(),
+            radius: 1,
+            points: vec![[0, 0]],
+        };
+        assert!(validate_mask_with_runs((4, 3), &[], rect, Some(&b64), Some(&runs)).is_err());
+        assert!(validate_mask_with_runs((4, 3), &[stroke], rect, None, Some(&runs)).is_err());
+    }
+
+    #[test]
+    fn reject_dense_square_but_allow_a_tight_bar_and_separated_bars() {
+        let invalid = [i32::MIN, 0, i32::MAX, 300];
+        assert!(validate_mask_input(&[], Some(invalid), Some("AA==")).is_err());
+        assert!(dense_bar_selection(300, 300, 90_000));
+        assert!(dense_bar_selection(300, 300, 72_000));
+        assert!(!dense_bar_selection(48, 20, 960));
+        assert!(!dense_bar_selection(200, 12, 2400));
+        assert!(!dense_bar_selection(12, 200, 2400));
+        assert!(!dense_bar_selection(300, 300, 300 * 8 * 4));
+    }
+
+    #[test]
+    fn rt6_restore_strokes_shrink_mask_a_and_restore_work_canvas_pixels() {
+        use image::Rgb;
+        use miko_cleaner::{
+            ArtClass, ArtRingAnalysis, R035Metrics, RedrawExecutor, RedrawTransform,
+        };
+        let work_canvas = RgbImage::from_pixel(100, 100, Rgb([210, 200, 190]));
+        let rw = 40usize;
+        let rh = 20usize;
+        let mut variant = RedrawVariantRecord {
+            variant_id: "v1".into(),
+            index: 0,
+            rect: [20, 30, 60, 50],
+            patch_rgb: vec![40u8; rw * rh * 3],
+            mask_a: vec![255u8; rw * rh],
+            mask_a_nonzero: rw * rh,
+            mask_g_nonzero: rw * rh,
+            executor: RedrawExecutor::AnimeLama,
+            executor_ep: "CPU".into(),
+            resolved_method: "fast_auto".into(),
+            fallback_reason: None,
+            transform: RedrawTransform {
+                page_width: 100,
+                page_height: 100,
+                visible_rect: [20, 30, 60, 50],
+                context_rect: [0, 10, 80, 70],
+                padding: [0, 0, 0, 0],
+                scale_x: 1.0,
+                scale_y: 1.0,
+            },
+            effective_context_pad_px: 20,
+            effective_generator_dilate_px: 0,
+            effective_feather_px: 0,
+            changed_outside_a: 0,
+            art_analysis: ArtRingAnalysis {
+                art_class: ArtClass::Flat,
+                ring_lum_mean: 200.0,
+                ring_lum_std: 0.0,
+                ring_grad_energy: 0.0,
+                dominant_period_x: None,
+                dominant_period_y: None,
+                periodic_score: 0.0,
+                boundary_endpoints: 0,
+                explanation_ru: String::new(),
+            },
+            auto_decision: None,
+            metrics: R035Metrics {
+                changed_outside_a: 0,
+                boundary_stroke_breaks: 0,
+                boundary_endpoints_total: 0,
+                line_continuity_score: None,
+                seam_ring_lum_diff: 0.0,
+                seam_ring_grad_energy_diff: 0.0,
+                texture_period_px: None,
+                texture_phase_match: None,
+                residual_ink_ratio: 0.0,
+                art_class: ArtClass::Flat,
+                doubtful_result: false,
+                doubtful_reason: None,
+            },
+            speculative_reconstruction: false,
+            speculative_label: None,
+            elapsed_ms: 10,
+        };
+
+        // Erase left half (around x=25, y=40, radius=6) back to work_canvas
+        let stroke = super::super::actions::RestoreStrokeArg {
+            radius: 6.0,
+            points: vec![[25.0, 40.0]],
+        };
+        let restored =
+            apply_restore_strokes_to_variant(&mut variant, &work_canvas, &[stroke]).unwrap();
+        assert!(restored > 80, "expected disk pixels restored, got {restored}");
+        assert_eq!(variant.mask_a[10 * rw + 5], 0, "erased center pixel cleared from mask_a");
+        assert_eq!(
+            &variant.patch_rgb[(10 * rw + 5) * 3..(10 * rw + 5) * 3 + 3],
+            &[210, 200, 190],
+            "erased pixel restored from work_canvas"
+        );
+        // Untouched right side stays masked & keeps generated value [40, 40, 40]
+        assert_eq!(variant.mask_a[10 * rw + 35], 255);
+        assert_eq!(
+            &variant.patch_rgb[(10 * rw + 35) * 3..(10 * rw + 35) * 3 + 3],
+            &[40, 40, 40]
+        );
+
+        // Erasing 100% of the variant returns Err so empty layer is never committed
+        let full_wipe = super::super::actions::RestoreStrokeArg {
+            radius: 60.0,
+            points: vec![[40.0, 40.0]],
+        };
+        assert!(apply_restore_strokes_to_variant(&mut variant, &work_canvas, &[full_wipe]).is_err());
+    }
 }
